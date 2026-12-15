@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "machdive": {
+      "command": "machdive",
+      "args": ["mcp"],
+      "disabled": false
+    }
+  }
+}

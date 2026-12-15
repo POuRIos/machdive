@@ -1,0 +1,35 @@
+name: MachDive CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release -p machdive-engine
+
+  skill-and-english-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify 100% English-only repository
+        run: python3 scripts/verify_english_only.py
+      - name: Run skill and config integrity tests
+        run: python3 -m unittest tests/test_skill_integrity.py -v

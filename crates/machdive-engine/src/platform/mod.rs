@@ -1,0 +1,139 @@
+use machdive_core::protocol::{DisplayInfo, Rect, UiElement, WindowInfo};
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+/// Captured frame outcome from the GPU/OS display backend.
+pub enum CaptureOutcome {
+    Frame {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        backend: &'static str,
+    },
+    Unchanged,
+}
+
+/// Platform-independent display capture interface.
+pub trait CaptureBackend: Send {
+    fn backend_name(&self) -> &'static str;
+    fn dimensions(&self) -> (u32, u32);
+    fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, String>;
+}
+
+/// Platform-independent mouse, keyboard, and clipboard injection interface.
+pub trait InputBackend: Send + Sync {
+    fn get_cursor_pos(&self) -> (i32, i32);
+    fn is_escape_pressed(&self) -> bool;
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String>;
+    fn mouse_button(&self, x: i32, y: i32, button: &str, down: bool) -> Result<(), String>;
+    fn click(&self, x: i32, y: i32, button: &str, count: u32) -> Result<(), String>;
+    fn scroll(&self, x: i32, y: i32, delta: i32) -> Result<(), String>;
+    fn type_text(&self, text: &str) -> Result<(), String>;
+    fn press_combo(&self, combo: &str) -> Result<(), String>;
+    fn key_event(&self, key: &str, down: bool) -> Result<(), String>;
+    fn get_clipboard_text(&self) -> Result<String, String>;
+    fn set_clipboard_text(&self, text: &str) -> Result<(), String>;
+    fn release_all_held(&self);
+}
+
+/// Platform-independent window & accessibility tree interface.
+pub trait A11yBackend: Send + Sync {
+    fn list_displays(&self) -> Vec<DisplayInfo>;
+    fn list_windows(&self) -> Vec<WindowInfo>;
+    fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement>;
+    fn focus_window(&self, app: &str) -> Result<(), String>;
+    fn minimize_window(&self, app: &str) -> Result<(), String>;
+    fn maximize_window(&self, app: &str) -> Result<(), String>;
+    fn restore_window(&self, app: &str) -> Result<(), String>;
+    fn close_window(&self, app: &str) -> Result<(), String>;
+    fn launch_app(&self, command: &str, args: &[String]) -> Result<(), String>;
+}
+
+/// Platform-independent live transparent desktop overlay (MachHUD).
+pub trait HudBackend: Send + Sync {
+    fn set_enabled(&self, enabled: bool);
+    fn is_enabled(&self) -> bool;
+    fn annotate(&self, rect: Rect, label: String, color: String, ttl_ms: u64);
+    fn click_ripple(&self, x: i32, y: i32);
+    fn clear(&self);
+}
+
+pub fn init_platform() {
+    #[cfg(target_os = "windows")]
+    windows::init_dpi_awareness();
+}
+
+pub fn create_capture_backend(display_index: usize) -> Result<Box<dyn CaptureBackend>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsCapturer::new(display_index)?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacCapturer::new(display_index)?))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(linux::LinuxCapturer::new(display_index)?))
+    }
+}
+
+pub fn create_input_backend() -> Box<dyn InputBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsInput::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacInput::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxInput::new())
+    }
+}
+
+pub fn create_a11y_backend() -> Box<dyn A11yBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsA11y::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacA11y::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxA11y::new())
+    }
+}
+
+pub fn create_hud_backend(initial_enabled: bool) -> Box<dyn HudBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsHud::new(initial_enabled))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = initial_enabled;
+        Box::new(NoopHud)
+    }
+}
+
+#[allow(dead_code)]
+struct NoopHud;
+
+impl HudBackend for NoopHud {
+    fn set_enabled(&self, _enabled: bool) {}
+    fn is_enabled(&self) -> bool {
+        false
+    }
+    fn annotate(&self, _rect: Rect, _label: String, _color: String, _ttl_ms: u64) {}
+    fn click_ripple(&self, _x: i32, _y: i32) {}
+    fn clear(&self) {}
+}

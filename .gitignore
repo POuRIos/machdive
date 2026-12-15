@@ -1,0 +1,31 @@
+# Rust build outputs
+target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# MachDive runtime & temp artifacts
+.machdive/
+*.mp4
+*.jpg
+*.jpeg
+*.png
+!assets/*.png
+!docs/**/*.png
+*.log
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

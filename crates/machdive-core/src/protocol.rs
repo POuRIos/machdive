@@ -1,0 +1,496 @@
+use serde::{Deserialize, Serialize};
+
+/// Axis-aligned rectangle in physical screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + (self.w as i32) / 2, self.y + (self.h as i32) / 2)
+    }
+
+    pub fn area(&self) -> u64 {
+        (self.w as u64) * (self.h as u64)
+    }
+
+    pub fn clamp_to(&self, bounds_w: u32, bounds_h: u32) -> Self {
+        let x0 = self.x.max(0).min(bounds_w as i32);
+        let y0 = self.y.max(0).min(bounds_h as i32);
+        let x1 = (self.x + self.w as i32).max(x0).min(bounds_w as i32);
+        let y1 = (self.y + self.h as i32).max(y0).min(bounds_h as i32);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+        }
+    }
+}
+
+/// Display monitor metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f32,
+    pub is_primary: bool,
+}
+
+/// Top-level visible desktop window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: u64,
+    pub title: String,
+    pub process_name: String,
+    pub pid: u32,
+    pub bounds: Rect,
+    pub is_foreground: bool,
+    pub is_minimized: bool,
+}
+
+/// Interactive UI element discovered via native accessibility tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiElement {
+    pub id: usize,
+    pub role: String,
+    pub name: String,
+    pub bounds: Rect,
+    pub center: (i32, i32),
+    pub is_focused: bool,
+    pub is_enabled: bool,
+}
+
+/// High-level motion state derived from the live video ring buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionState {
+    Idle,
+    Animating,
+    Settled,
+    PopupDetected,
+}
+
+/// Per-frame telemetry emitted by the 16x16 tile motion engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MotionMetrics {
+    pub seq: u64,
+    pub timestamp_us: u64,
+    pub changed_ratio: f32,
+    pub dirty_tiles: usize,
+    pub total_tiles: usize,
+    pub dirty_bbox: Option<Rect>,
+    pub motion_state: MotionState,
+    pub quiet_ms: u64,
+    pub fps: f32,
+    pub capture_ms: f32,
+    pub diff_ms: f32,
+    pub backend: String,
+}
+
+/// Requested observation format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserveMode {
+    #[default]
+    Foveal,
+    Filmstrip,
+    Full,
+    Annotated,
+    TelemetryOnly,
+}
+
+/// Request payload for `POST /observe` and `machdive_observe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserveRequest {
+    #[serde(default)]
+    pub mode: ObserveMode,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default = "default_quality")]
+    pub quality: u8,
+    #[serde(default)]
+    pub format: ImageFormat,
+    #[serde(default)]
+    pub include_elements: bool,
+    #[serde(default)]
+    pub app_filter: Option<String>,
+    #[serde(default = "default_filmstrip_frames")]
+    pub filmstrip_frames: usize,
+    #[serde(default = "default_filmstrip_seconds")]
+    pub filmstrip_seconds: f32,
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default = "default_grid")]
+    pub draw_grid: bool,
+}
+
+impl Default for ObserveRequest {
+    fn default() -> Self {
+        Self {
+            mode: ObserveMode::Foveal,
+            scale: default_scale(),
+            quality: default_quality(),
+            format: ImageFormat::Jpeg,
+            include_elements: false,
+            app_filter: None,
+            filmstrip_frames: default_filmstrip_frames(),
+            filmstrip_seconds: default_filmstrip_seconds(),
+            since_seq: None,
+            draw_grid: true,
+        }
+    }
+}
+
+fn default_scale() -> f32 {
+    0.55
+}
+fn default_quality() -> u8 {
+    78
+}
+fn default_filmstrip_frames() -> usize {
+    4
+}
+fn default_filmstrip_seconds() -> f32 {
+    1.5
+}
+fn default_grid() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    #[default]
+    Jpeg,
+    Png,
+}
+
+/// Response returned by `POST /observe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserveResponse {
+    pub ok: bool,
+    pub mode: ObserveMode,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub mime_type: String,
+    pub image_base64: Option<String>,
+    pub payload_bytes: usize,
+    pub foveal_crop_rect: Option<Rect>,
+    pub cursor: (i32, i32),
+    pub motion: MotionMetrics,
+    pub active_window: Option<WindowInfo>,
+    pub elements: Vec<UiElement>,
+    pub redacted_windows: usize,
+    pub encode_ms: f32,
+}
+
+/// Request for `POST /watch` (event-driven live video wait).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchRequest {
+    #[serde(default = "default_watch_event")]
+    pub event: WatchEvent,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_quiet_ms")]
+    pub quiet_ms: u64,
+    #[serde(default = "default_min_changed_ratio")]
+    pub min_changed_ratio: f32,
+    #[serde(default)]
+    pub region: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchEvent {
+    #[default]
+    Settle,
+    Motion,
+    RegionChange,
+}
+
+fn default_watch_event() -> WatchEvent {
+    WatchEvent::Settle
+}
+fn default_timeout_ms() -> u64 {
+    3000
+}
+fn default_quiet_ms() -> u64 {
+    90
+}
+fn default_min_changed_ratio() -> f32 {
+    0.002
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchResponse {
+    pub ok: bool,
+    pub matched: bool,
+    pub elapsed_ms: u64,
+    pub frames_observed: u64,
+    pub motion: MotionMetrics,
+}
+
+/// Atomic action step inside a `ReflexBus` batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ActionStep {
+    Focus {
+        app: String,
+    },
+    Launch {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    Minimize {
+        app: String,
+    },
+    Maximize {
+        app: String,
+    },
+    Restore {
+        app: String,
+    },
+    CloseWindow {
+        app: String,
+    },
+    Move {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        smooth_ms: u64,
+    },
+    Hover {
+        x: i32,
+        y: i32,
+        #[serde(default = "default_hover_ms")]
+        duration_ms: u64,
+    },
+    Click {
+        x: i32,
+        y: i32,
+    },
+    RClick {
+        x: i32,
+        y: i32,
+    },
+    DblClick {
+        x: i32,
+        y: i32,
+    },
+    TripleClick {
+        x: i32,
+        y: i32,
+    },
+    MouseDown {
+        x: i32,
+        y: i32,
+        #[serde(default = "default_button")]
+        button: String,
+    },
+    MouseUp {
+        x: i32,
+        y: i32,
+        #[serde(default = "default_button")]
+        button: String,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default = "default_drag_ms")]
+        duration_ms: u64,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        delta: i32,
+    },
+    Type {
+        text: String,
+        #[serde(default)]
+        enter: bool,
+    },
+    Paste {
+        text: String,
+        #[serde(default)]
+        enter: bool,
+        #[serde(default = "default_true")]
+        restore_clipboard: bool,
+    },
+    Press {
+        combo: String,
+    },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
+    },
+    WaitMotion {
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
+    WaitSettle {
+        #[serde(default = "default_quiet_ms")]
+        quiet_ms: u64,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
+    WaitRegionChange {
+        region: Rect,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
+    Sleep {
+        ms: u64,
+    },
+    HudAnnotate {
+        rect: Rect,
+        label: String,
+        #[serde(default = "default_hud_color")]
+        color: String,
+        #[serde(default = "default_hud_ttl")]
+        ttl_ms: u64,
+    },
+    HudClear,
+}
+
+fn default_hover_ms() -> u64 {
+    120
+}
+fn default_drag_ms() -> u64 {
+    180
+}
+fn default_button() -> String {
+    "left".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_hud_color() -> String {
+    "#00E5FF".to_string()
+}
+fn default_hud_ttl() -> u64 {
+    2500
+}
+
+/// Request payload for `POST /act`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActBatchRequest {
+    pub steps: Vec<ActionStep>,
+    #[serde(default)]
+    pub verify_change: bool,
+    #[serde(default)]
+    pub allow_destructive: bool,
+    #[serde(default = "default_true")]
+    pub settle_after: bool,
+    #[serde(default = "default_quiet_ms")]
+    pub settle_quiet_ms: u64,
+    #[serde(default)]
+    pub return_observation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepResult {
+    pub index: usize,
+    pub op: String,
+    pub ok: bool,
+    pub duration_ms: f32,
+    pub visual_changed: Option<bool>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActBatchResponse {
+    pub ok: bool,
+    pub executed_steps: usize,
+    pub total_duration_ms: f32,
+    pub paused_by_human: bool,
+    pub blocked_reason: Option<String>,
+    pub results: Vec<StepResult>,
+    pub observation: Option<ObserveResponse>,
+}
+
+/// Request payload for `POST /clip` (H.264 MP4 micro-clip from ring buffer).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipRequest {
+    #[serde(default = "default_clip_seconds")]
+    pub seconds: f32,
+    #[serde(default)]
+    pub out_path: Option<String>,
+    #[serde(default = "default_clip_fps")]
+    pub fps: u32,
+}
+
+fn default_clip_seconds() -> f32 {
+    2.0
+}
+fn default_clip_fps() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipResponse {
+    pub ok: bool,
+    pub path: String,
+    pub frames: usize,
+    pub duration_seconds: f32,
+    pub bytes: u64,
+    pub encoder: String,
+    pub encode_ms: f32,
+}
+
+/// HUD overlay annotation item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudAnnotation {
+    pub rect: Rect,
+    pub label: String,
+    pub color: String,
+    pub ttl_ms: u64,
+}
+
+/// Safety & privacy configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyState {
+    pub paused_by_human: bool,
+    pub manual_pause: bool,
+    pub human_deadzone_px: i32,
+    pub privacy_blocklist: Vec<String>,
+    pub last_takeover_reason: Option<String>,
+}
+
+/// Overall daemon status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub ok: bool,
+    pub version: String,
+    pub pid: u32,
+    pub port: u16,
+    pub uptime_seconds: f64,
+    pub capture_backend: String,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub ring_capacity: usize,
+    pub ring_len: usize,
+    pub target_fps: u32,
+    pub actual_fps: f32,
+    pub last_capture_ms: f32,
+    pub last_diff_ms: f32,
+    pub hud_enabled: bool,
+    pub safety: SafetyState,
+}
