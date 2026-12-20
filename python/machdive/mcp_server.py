@@ -1,25 +1,26 @@
-"""Universal MCP stdio server for MachDive v2.0 (10 tools, native proxy or Python fallback)."""
+"""Universal MCP stdio server for MachDive v2.1 (10 tools, RBAC & payload bounds)."""
 
 from __future__ import annotations
 
 import json
 import subprocess
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Set
 
 from .client import MachDiveClient, find_native_binary
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+MAX_STDIN_LINE_BYTES = 65_536
 
 TOOLS = [
     {
         "name": "machdive_status",
-        "description": "Check MachDive HyperLive daemon health, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth, and safety state.",
+        "description": "Check MachDive HyperLive daemon health, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth/memory, capture health, token TTL, auth role, and safety state.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "machdive_observe",
-        "description": "Instant observation from pre-encoded RAM cache (foveal | delta_patch | filmstrip | full | annotated | telemetry_only).",
+        "description": "Instant observation from ingress-redacted RAM cache (foveal | delta_patch | filmstrip | full | annotated | telemetry_only).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -36,7 +37,7 @@ TOOLS = [
     },
     {
         "name": "machdive_watch",
-        "description": "Wait asynchronously on live 60 FPS GPU video stream for UI settle, motion, or region change.",
+        "description": "Wait asynchronously on live GPU video stream for UI settle, motion, or region change.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -49,7 +50,7 @@ TOOLS = [
     },
     {
         "name": "machdive_act",
-        "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions.",
+        "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions (operator role required).",
         "inputSchema": {
             "type": "object",
             "required": ["steps"],
@@ -65,7 +66,7 @@ TOOLS = [
     },
     {
         "name": "machdive_reflex",
-        "description": "Closed-loop sub-20ms visual reflex: watches live GPU video for a trigger and fires then_steps immediately with zero LLM round-trip.",
+        "description": "Closed-loop visual reflex: watches live GPU video for a trigger and fires then_steps immediately inside the daemon (operator role required).",
         "inputSchema": {
             "type": "object",
             "required": ["trigger", "then_steps"],
@@ -91,7 +92,7 @@ TOOLS = [
     },
     {
         "name": "machdive_clip",
-        "description": "Encode a fast H.264 MP4 micro-clip from the RAM video ring buffer.",
+        "description": "Encode a fast H.264 MP4 micro-clip from the ingress-redacted RAM video ring buffer (operator role required).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -103,7 +104,7 @@ TOOLS = [
     },
     {
         "name": "machdive_windows",
-        "description": "List visible desktop windows and optional interactive UIA elements.",
+        "description": "List visible desktop windows (blocklisted windows redacted) and optional interactive UIA elements.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -114,7 +115,7 @@ TOOLS = [
     },
     {
         "name": "machdive_hud",
-        "description": "Control the transparent click-through MachHUD desktop overlay.",
+        "description": "Control the transparent click-through MachHUD desktop overlay (operator role required).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -129,20 +130,37 @@ TOOLS = [
     },
     {
         "name": "machdive_safety",
-        "description": "Inspect, pause, or resume MachDive safety state or update privacy-redacted keywords.",
+        "description": "Inspect, pause, or resume MachDive safety state (resume and set_blocklist require admin role; operators may use pause or add_blocklist).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": {"type": "string", "enum": ["status", "pause", "resume", "set_blocklist"]},
+                "action": {"type": "string", "enum": ["status", "pause", "resume", "add_blocklist", "set_blocklist"]},
                 "blocklist": {"type": "array", "items": {"type": "string"}},
             },
         },
     },
 ]
 
+_ALLOWED_KEYS: Dict[str, Set[str]] = {
+    t["name"]: set(t["inputSchema"].get("properties", {}).keys()) for t in TOOLS
+}
 
-def _handle_tool(client: MachDiveClient, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+
+def _filter_args(name: str, args: Any) -> Dict[str, Any]:
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    allowed = _ALLOWED_KEYS.get(name)
+    if allowed is None:
+        raise ValueError(f"Unknown tool: {name}")
+    unknown = set(args.keys()) - allowed
+    if unknown:
+        raise ValueError(f"Unexpected argument(s) for {name}: {sorted(unknown)}")
+    return args
+
+
+def _handle_tool(client: MachDiveClient, name: str, raw_args: Any) -> Dict[str, Any]:
+    args = _filter_args(name, raw_args)
     if name == "machdive_status":
         return {"content": [{"type": "text", "text": json.dumps(client.status(), indent=2)}]}
     if name == "machdive_observe":
@@ -183,21 +201,42 @@ def _handle_tool(client: MachDiveClient, name: str, args: Dict[str, Any]) -> Dic
 
 
 def main() -> None:
+    role = "operator"
+    if "--role" in sys.argv:
+        idx = sys.argv.index("--role")
+        if idx + 1 < len(sys.argv):
+            role = sys.argv[idx + 1]
+
     if "--python-only" not in sys.argv:
         native = find_native_binary()
         if native:
-            proc = subprocess.run([str(native), "mcp"])
+            proc = subprocess.run([str(native), "mcp", "--role", role])
             sys.exit(proc.returncode)
 
-    client = MachDiveClient()
+    client = MachDiveClient(role=role)
     for raw in sys.stdin:
+        if len(raw.encode("utf-8")) > MAX_STDIN_LINE_BYTES:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Request line exceeds 64 KB limit"},
+            }) + "\n")
+            sys.stdout.flush()
+            continue
+
         line = raw.strip()
         if not line:
             continue
         try:
             req = json.loads(line)
-        except json.JSONDecodeError as e:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            if not isinstance(req, dict):
+                raise ValueError("JSON-RPC payload must be an object")
+        except (json.JSONDecodeError, ValueError) as e:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": str(e)},
+            }) + "\n")
             sys.stdout.flush()
             continue
 
@@ -209,7 +248,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "2.0.0"},
+                "serverInfo": {"name": "machdive", "version": "2.1.0"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

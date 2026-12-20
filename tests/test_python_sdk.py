@@ -1,4 +1,4 @@
-"""End-to-end live integration tests for MachDive v2.0 HyperLive daemon, SDK, WS, and 10 MCP tools."""
+"""End-to-end live integration tests for MachDive v2.1.0 HyperLive daemon, SDK, WS, and 10 MCP tools."""
 
 from __future__ import annotations
 
@@ -19,27 +19,31 @@ from machdive import MachDiveClient, find_native_binary  # noqa: E402
 
 
 class TestMachDiveLive(unittest.TestCase):
+    admin: MachDiveClient
     client: MachDiveClient
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = MachDiveClient(port=17429, fps=60)
-        cls.client.ensure_running()
+        cls.admin = MachDiveClient(port=17429, fps=60, role="admin")
+        cls.admin.ensure_running()
+        cls.client = MachDiveClient(port=17429, fps=60, role="operator", auto_start=False)
 
     @classmethod
     def tearDownClass(cls) -> None:
         try:
-            cls.client.stop()
+            cls.admin.stop()
         except Exception:
             pass
 
     def test_status_and_windows(self) -> None:
         st = self.client.status()
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "2.0.0")
+        self.assertEqual(st["version"], "2.1.0")
         self.assertGreater(st["screen_width"], 0)
         self.assertGreater(st["screen_height"], 0)
         self.assertGreaterEqual(st["ring_len"], 1)
+        self.assertGreater(st["token_expires_in_secs"], 0)
+        self.assertEqual(st["auth_role"], "operator")
 
         wins = self.client.windows()
         self.assertTrue(wins["ok"])
@@ -49,6 +53,8 @@ class TestMachDiveLive(unittest.TestCase):
         for mode in ("foveal", "delta_patch", "filmstrip", "full", "annotated", "telemetry_only"):
             obs = self.client.observe(mode=mode, scale=0.45)
             self.assertTrue(obs["ok"], f"mode={mode} failed")
+            self.assertIn("frame_age_ms", obs)
+            self.assertIn("stale", obs)
             if mode == "telemetry_only":
                 self.assertIsNone(obs["image_base64"])
             else:
@@ -68,27 +74,33 @@ class TestMachDiveLive(unittest.TestCase):
         self.assertTrue(ref["ok"])
         self.assertTrue(ref["triggered"])
 
-    def test_ws_live_binary_video_stream(self) -> None:
+    def test_ws_live_binary_video_stream_with_header_auth(self) -> None:
         import websockets
 
         url = self.client.ws_live_url(frames=True, fps=30, mode="stream")
+        self.assertNotIn("token=", url)
+        ws_headers = self.client.ws_auth_headers()
 
-        async def grab_one() -> tuple[bool, bool]:
-            got_text = False
+        async def grab_one() -> tuple[dict | None, bool]:
+            tel = None
             got_bin = False
-            async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
-                for _ in range(4):
+            async with websockets.connect(url, additional_headers=ws_headers, max_size=8 * 1024 * 1024) as ws:
+                for _ in range(6):
                     msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
                     if isinstance(msg, bytes):
                         got_bin = len(msg) > 500
                     else:
-                        got_text = True
-                    if got_text and got_bin:
+                        tel = json.loads(msg)
+                    if tel is not None and got_bin:
                         break
-            return got_text, got_bin
+            return tel, got_bin
 
-        got_text, got_bin = asyncio.run(grab_one())
-        self.assertTrue(got_text, "Expected JSON telemetry over /ws/live")
+        tel, got_bin = asyncio.run(grab_one())
+        self.assertIsNotNone(tel, "Expected JSON telemetry over /ws/live")
+        assert tel is not None
+        self.assertIn("frame_age_ms", tel)
+        self.assertIn("dropped_frames", tel)
+        self.assertIn("capture_healthy", tel)
         self.assertTrue(got_bin, "Expected binary JPEG frame over /ws/live?frames=1")
 
     def test_watch_settle_and_safety_toggle(self) -> None:
@@ -102,7 +114,8 @@ class TestMachDiveLive(unittest.TestCase):
         self.assertFalse(blocked["ok"])
         self.assertTrue(blocked["paused_by_human"])
 
-        r = self.client.safety("resume")
+        # Admin role is required to resume after pause
+        r = self.admin.safety("resume")
         self.assertFalse(r["safety"]["manual_pause"])
 
     def test_clip_mp4_export(self) -> None:
@@ -112,6 +125,8 @@ class TestMachDiveLive(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertTrue(Path(out_mp4).is_file())
             self.assertGreater(Path(out_mp4).stat().st_size, 1000)
+            self.assertGreater(res.get("width", 0), 0)
+            self.assertGreater(res.get("height", 0), 0)
 
     def test_http_mcp_endpoint_ten_tools(self) -> None:
         self.client.ensure_running()
@@ -140,6 +155,7 @@ class TestMachDiveLive(unittest.TestCase):
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "machdive")
+        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "2.1.0")
         self.assertEqual(len(lines[1]["result"]["tools"]), 10)
 
 

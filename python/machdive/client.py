@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v2.0."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v2.1."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Sub-millisecond persistent HTTP/1.1 keep-alive client for MachDive HyperLive v2.0."""
+    """Persistent HTTP/1.1 keep-alive client for hardened MachDive v2.1 with RBAC roles."""
 
     def __init__(
         self,
@@ -57,14 +57,18 @@ class MachDiveClient:
         fps: int = 60,
         auto_start: bool = True,
         startup_timeout: float = 8.0,
+        role: str = "operator",
+        token: Optional[str] = None,
     ) -> None:
         self.default_port = port
         self.fps = fps
         self.auto_start = auto_start
         self.startup_timeout = startup_timeout
+        self.role = role.strip().lower()
+        self._explicit_token = token
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._port: Optional[int] = None
-        self._token: Optional[str] = None
+        self._token: Optional[str] = token
         self._conn: Optional[http.client.HTTPConnection] = None
         self._lock = threading.Lock()
 
@@ -103,10 +107,30 @@ class MachDiveClient:
             if self._port != new_port:
                 self._close_conn()
             self._port = new_port
-            self._token = str(data["token"])
+            if self._explicit_token is not None:
+                self._token = self._explicit_token
+            else:
+                tokens = data.get("tokens")
+                if isinstance(tokens, dict) and tokens.get(self.role):
+                    self._token = str(tokens[self.role])
+                else:
+                    self._token = str(data["token"])
             return True
         except Exception:
             return False
+
+    def _read_admin_token(self) -> Optional[str]:
+        path = session_file_path()
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            tokens = data.get("tokens")
+            if isinstance(tokens, dict) and tokens.get("admin"):
+                return str(tokens["admin"])
+            return str(data.get("token") or "") or None
+        except Exception:
+            return None
 
     def _health_ok(self) -> bool:
         if not self._port:
@@ -170,12 +194,14 @@ class MachDiveClient:
         path: str,
         payload: Optional[Dict[str, Any]] = None,
         timeout: float = 15.0,
+        token_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             self.ensure_running()
+            use_token = token_override if token_override is not None else self._token
             body: Optional[bytes] = None
             headers = {
-                "Authorization": f"Bearer {self._token}",
+                "Authorization": f"Bearer {use_token}",
                 "Connection": "keep-alive",
             }
             if payload is not None:
@@ -190,7 +216,10 @@ class MachDiveClient:
                     resp = conn.getresponse()
                     raw = resp.read()
                     if resp.status >= 400:
-                        raise MachDiveError(f"HTTP {resp.status} on {path}: {raw.decode('utf-8', errors='replace')}")
+                        msg = raw.decode("utf-8", errors="replace")
+                        if use_token and use_token in msg:
+                            msg = msg.replace(use_token, "[REDACTED]")
+                        raise MachDiveError(f"HTTP {resp.status} on {path}: {msg}")
                     return json.loads(raw.decode("utf-8"))
                 except MachDiveError:
                     raise
@@ -200,13 +229,38 @@ class MachDiveClient:
                     if attempt == 0:
                         if not (self._load_session() and self._health_ok()):
                             break
+                        if token_override is None:
+                            use_token = self._token
+                            headers["Authorization"] = f"Bearer {use_token}"
                         continue
-            raise MachDiveError(f"Request {path} failed: {last_err}") from last_err
+            err_text = str(last_err)
+            if use_token and use_token in err_text:
+                err_text = err_text.replace(use_token, "[REDACTED]")
+            raise MachDiveError(f"Request {path} failed: {err_text}") from None
 
     def ws_live_url(self, frames: bool = True, fps: int = 30, mode: str = "stream") -> str:
+        """Returns the WebSocket URL WITHOUT embedding any bearer token in the query string.
+        Pass `additional_headers=client.ws_auth_headers()` when connecting, or use `create_ws_ticket()`.
+        """
         self.ensure_running()
         f_flag = "1" if frames else "0"
-        return f"ws://127.0.0.1:{self._port}/ws/live?frames={f_flag}&fps={fps}&mode={mode}&token={self._token}"
+        return f"ws://127.0.0.1:{self._port}/ws/live?frames={f_flag}&fps={fps}&mode={mode}"
+
+    def ws_auth_headers(self) -> Dict[str, str]:
+        self.ensure_running()
+        return {"Authorization": f"Bearer {self._token}"}
+
+    def create_ws_ticket(self) -> Dict[str, Any]:
+        return self._request("POST", "/auth/ws-ticket", {})
+
+    def rotate_session(self) -> Dict[str, Any]:
+        res = self._request("POST", "/session/rotate", {})
+        self._explicit_token = None
+        self._load_session()
+        return res
+
+    def revoke_session(self) -> Dict[str, Any]:
+        return self._request("POST", "/session/revoke", {})
 
     def status(self) -> Dict[str, Any]:
         return self._request("GET", "/status")
@@ -336,8 +390,9 @@ class MachDiveClient:
         if not (self._load_session() and self._health_ok()):
             self._close_conn()
             return {"ok": True, "message": "not running"}
+        admin_tok = self._read_admin_token()
         try:
-            res = self._request("POST", "/stop", {})
+            res = self._request("POST", "/stop", {}, token_override=admin_tok)
             self._close_conn()
             return res
         except MachDiveError:

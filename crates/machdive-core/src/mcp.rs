@@ -58,7 +58,7 @@ pub fn mcp_tools_list() -> Value {
         "tools": [
             {
                 "name": "machdive_status",
-                "description": "Check MachDive live-video daemon health, GPU capture backend (DXGI/GDI), FPS, ring-buffer depth, display dimensions, and safety state.",
+                "description": "Check MachDive HyperLive daemon health, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth/memory, capture health, token TTL, auth role, and safety state.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -188,14 +188,14 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "machdive_safety",
-                "description": "Inspect, pause, or resume MachDive human-takeover safety state or update privacy-redacted window keywords.",
+                "description": "Inspect, pause, or resume MachDive human-takeover safety state (resume and full set_blocklist require admin role; operators may pause or use add_blocklist).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["status", "pause", "resume", "set_blocklist"]
+                            "enum": ["status", "pause", "resume", "add_blocklist", "set_blocklist"]
                         },
                         "blocklist": {
                             "type": "array",

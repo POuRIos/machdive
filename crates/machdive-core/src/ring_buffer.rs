@@ -1,11 +1,57 @@
 use crate::diff::{diff_frames, TileDiff, TileGrid, TOTAL_TILES};
 use crate::protocol::{MotionMetrics, MotionState, Rect};
-use parking_lot::RwLock;
+use crate::security::zeroize_bytes;
+use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// A single captured frame stored in the rolling RAM ring buffer.
+const MAX_POOLED_BUFFERS: usize = 6;
+
+/// Bounded recycled BGRA buffer pool. Every returned buffer is securely zeroized
+/// before reuse or drop so redacted/old frame pixels never persist in allocator memory.
+pub struct BufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    pub fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(MAX_POOLED_BUFFERS)),
+        }
+    }
+
+    pub fn acquire(&self, byte_len: usize) -> Vec<u8> {
+        let mut pool = self.buffers.lock();
+        if let Some(pos) = pool.iter().position(|b| b.len() == byte_len) {
+            return pool.swap_remove(pos);
+        }
+        vec![0u8; byte_len]
+    }
+
+    pub fn release(&self, mut buf: Vec<u8>) {
+        if buf.is_empty() {
+            return;
+        }
+        zeroize_bytes(&mut buf);
+        let mut pool = self.buffers.lock();
+        if pool.len() < MAX_POOLED_BUFFERS {
+            pool.push(buf);
+        }
+    }
+
+    pub fn pooled_count(&self) -> usize {
+        self.buffers.lock().len()
+    }
+}
+
+impl Default for BufferPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A single captured (and already ingress-redacted) frame stored in the rolling RAM ring buffer.
 #[derive(Clone)]
 pub struct FrameSlot {
     pub seq: u64,
@@ -17,11 +63,15 @@ pub struct FrameSlot {
     pub diff: TileDiff,
     pub capture_ms: f32,
     pub diff_ms: f32,
+    pub processing_ms: f32,
+    pub redacted_windows: usize,
     pub backend: String,
 }
 
 struct RingInner {
-    capacity: usize,
+    max_frames: usize,
+    max_memory_bytes: usize,
+    effective_capacity: usize,
     frames: VecDeque<FrameSlot>,
     next_seq: u64,
     last_change_instant: Instant,
@@ -29,27 +79,46 @@ struct RingInner {
     last_push_instant: Option<Instant>,
 }
 
-/// Thread-safe 60 FPS rolling video ring buffer with zero disk I/O.
+/// Thread-safe bounded rolling video ring buffer with zero disk I/O,
+/// dynamic RAM budget enforcement, and zeroized buffer recycling.
 pub struct VideoRingBuffer {
     inner: RwLock<RingInner>,
+    pool: Arc<BufferPool>,
 }
 
 impl VideoRingBuffer {
     pub fn new(capacity: usize) -> Self {
+        Self::new_with_memory_budget(capacity, 512)
+    }
+
+    pub fn new_with_memory_budget(max_frames: usize, max_memory_mb: usize) -> Self {
+        let cap = max_frames.max(4);
+        let budget_bytes = max_memory_mb.max(32) * 1024 * 1024;
         Self {
             inner: RwLock::new(RingInner {
-                capacity: capacity.max(8),
-                frames: VecDeque::with_capacity(capacity.max(8)),
+                max_frames: cap,
+                max_memory_bytes: budget_bytes,
+                effective_capacity: cap,
+                frames: VecDeque::with_capacity(cap.min(64)),
                 next_seq: 1,
                 last_change_instant: Instant::now(),
                 fps_ema: 0.0,
                 last_push_instant: None,
             }),
+            pool: Arc::new(BufferPool::new()),
         }
     }
 
+    pub fn pool(&self) -> Arc<BufferPool> {
+        self.pool.clone()
+    }
+
     pub fn capacity(&self) -> usize {
-        self.inner.read().capacity
+        self.inner.read().effective_capacity
+    }
+
+    pub fn effective_capacity(&self) -> usize {
+        self.inner.read().effective_capacity
     }
 
     pub fn len(&self) -> usize {
@@ -60,14 +129,46 @@ impl VideoRingBuffer {
         self.inner.read().frames.is_empty()
     }
 
-    /// Pushes a new raw BGRA frame, computes 16x16 tile diff against the previous frame,
-    /// and updates FPS & motion quietness telemetry.
+    pub fn memory_bytes(&self) -> usize {
+        self.inner
+            .read()
+            .frames
+            .iter()
+            .map(|f| f.bgra.len())
+            .sum()
+    }
+
+    pub fn frame_age_ms(&self, frame_ts_us: u64) -> u64 {
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        now_us.saturating_sub(frame_ts_us) / 1000
+    }
+
+    /// Pushes a raw BGRA frame with zero prior redactions (convenience wrapper).
     pub fn push_frame(
         &self,
         bgra: Vec<u8>,
         width: u32,
         height: u32,
         capture_ms: f32,
+        backend: impl Into<String>,
+    ) -> FrameSlot {
+        self.push_redacted_frame(bgra, width, height, capture_ms, 0.0, 0, backend)
+    }
+
+    /// Pushes an already privacy-redacted BGRA frame, computes 16x16 tile diff on the masked
+    /// pixels, enforces the dynamic RAM budget, and recycles evicted buffers through `BufferPool`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_redacted_frame(
+        &self,
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+        capture_ms: f32,
+        redact_ms: f32,
+        redacted_windows: usize,
         backend: impl Into<String>,
     ) -> FrameSlot {
         let t_diff = Instant::now();
@@ -79,63 +180,84 @@ impl VideoRingBuffer {
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
 
-        let mut inner = self.inner.write();
-        let prev_quiet_ms = inner.last_change_instant.elapsed().as_millis() as u64;
+        let frame_bytes = bgra.len().max(1);
+        let mut evicted_buffers: Vec<Arc<Vec<u8>>> = Vec::new();
 
-        let diff = if let Some(prev) = inner.frames.back() {
-            diff_frames(&prev.tile_grid, &grid, 3, prev_quiet_ms)
-        } else {
-            TileDiff {
-                dirty_mask: [false; TOTAL_TILES],
-                dirty_tiles: 0,
-                changed_ratio: 0.0,
-                dirty_bbox: None,
-                motion_state: MotionState::Idle,
+        let slot = {
+            let mut inner = self.inner.write();
+            let prev_quiet_ms = inner.last_change_instant.elapsed().as_millis() as u64;
+
+            let diff = if let Some(prev) = inner.frames.back() {
+                diff_frames(&prev.tile_grid, &grid, 3, prev_quiet_ms)
+            } else {
+                TileDiff {
+                    dirty_mask: [false; TOTAL_TILES],
+                    dirty_tiles: 0,
+                    changed_ratio: 0.0,
+                    dirty_bbox: None,
+                    motion_state: MotionState::Idle,
+                }
+            };
+
+            if diff.dirty_tiles > 0 {
+                inner.last_change_instant = now;
             }
+
+            if let Some(prev_push) = inner.last_push_instant {
+                let dt = now.duration_since(prev_push).as_secs_f32();
+                if dt > 0.0001 {
+                    let inst_fps = (1.0 / dt).min(240.0);
+                    inner.fps_ema = if inner.fps_ema == 0.0 {
+                        inst_fps
+                    } else {
+                        inner.fps_ema * 0.85 + inst_fps * 0.15
+                    };
+                }
+            }
+            inner.last_push_instant = Some(now);
+
+            let budget_cap = (inner.max_memory_bytes / frame_bytes).max(4);
+            inner.effective_capacity = inner.max_frames.min(budget_cap).max(4);
+
+            let diff_ms = t_diff.elapsed().as_secs_f32() * 1000.0;
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+
+            let slot = FrameSlot {
+                seq,
+                timestamp_us,
+                width,
+                height,
+                bgra: Arc::new(bgra),
+                tile_grid: grid,
+                diff,
+                capture_ms,
+                diff_ms,
+                processing_ms: redact_ms + diff_ms,
+                redacted_windows,
+                backend: backend.into(),
+            };
+
+            while inner.frames.len() >= inner.effective_capacity {
+                if let Some(old) = inner.frames.pop_front() {
+                    evicted_buffers.push(old.bgra);
+                }
+            }
+            inner.frames.push_back(slot.clone());
+            slot
         };
 
-        if diff.dirty_tiles > 0 {
-            inner.last_change_instant = now;
-        }
-
-        if let Some(prev_push) = inner.last_push_instant {
-            let dt = now.duration_since(prev_push).as_secs_f32();
-            if dt > 0.0001 {
-                let inst_fps = (1.0 / dt).min(240.0);
-                inner.fps_ema = if inner.fps_ema == 0.0 {
-                    inst_fps
-                } else {
-                    inner.fps_ema * 0.85 + inst_fps * 0.15
-                };
+        // Recycle evicted buffers outside the ring lock (zeroized before reuse/drop).
+        for arc_buf in evicted_buffers {
+            if let Ok(raw) = Arc::try_unwrap(arc_buf) {
+                self.pool.release(raw);
             }
         }
-        inner.last_push_instant = Some(now);
 
-        let diff_ms = t_diff.elapsed().as_secs_f32() * 1000.0;
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-
-        let slot = FrameSlot {
-            seq,
-            timestamp_us,
-            width,
-            height,
-            bgra: Arc::new(bgra),
-            tile_grid: grid,
-            diff,
-            capture_ms,
-            diff_ms,
-            backend: backend.into(),
-        };
-
-        if inner.frames.len() >= inner.capacity {
-            inner.frames.pop_front();
-        }
-        inner.frames.push_back(slot.clone());
         slot
     }
 
-    /// Touches the ring buffer when DXGI reports no screen change (`WAIT_TIMEOUT`),
+    /// Touches the ring buffer when capture reports no screen change (`WAIT_TIMEOUT`),
     /// updating FPS/quietness without re-allocating or copying pixels.
     pub fn mark_unchanged(&self) -> Option<FrameSlot> {
         let now = Instant::now();
@@ -256,18 +378,60 @@ impl VideoRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compositor::apply_privacy_masks;
 
     #[test]
-    fn ring_buffer_evicts_oldest_and_tracks_seq() {
-        let rb = VideoRingBuffer::new(8);
+    fn ring_buffer_evicts_oldest_and_recycles_zeroized_buffers() {
+        let rb = VideoRingBuffer::new_with_memory_budget(8, 32);
         for i in 0..12u8 {
-            let buf = vec![i.wrapping_mul(20); 64 * 64 * 4];
-            rb.push_frame(buf, 64, 64, 1.0, "test");
+            let mut buf = rb.pool().acquire(64 * 64 * 4);
+            buf.fill(i.wrapping_mul(20).max(1));
+            rb.push_redacted_frame(buf, 64, 64, 1.0, 0.2, 1, "test");
         }
         assert_eq!(rb.len(), 8);
+        assert!(rb.pool().pooled_count() >= 1);
+        let recycled = rb.pool().acquire(64 * 64 * 4);
+        assert!(recycled.iter().all(|&b| b == 0));
+
         let (latest, metrics) = rb.latest().unwrap();
         assert_eq!(latest.seq, 12);
+        assert_eq!(latest.redacted_windows, 1);
         assert_eq!(metrics.seq, 12);
+    }
+
+    #[test]
+    fn ring_buffer_enforces_memory_budget() {
+        // 32 MB budget / (1024 * 1024 * 4 = 4 MB per frame) => 8 frames max even if max_frames=60
+        let rb = VideoRingBuffer::new_with_memory_budget(60, 32);
+        for i in 0..12u8 {
+            rb.push_frame(vec![i; 1024 * 1024 * 4], 1024, 1024, 1.0, "test");
+        }
+        assert_eq!(rb.effective_capacity(), 8);
+        assert_eq!(rb.len(), 8);
+        assert!(rb.memory_bytes() <= 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn ingress_redaction_prevents_dirty_tiles_in_masked_region() {
+        let rb = VideoRingBuffer::new(8);
+        let mask = [Rect::new(0, 0, 128, 128)];
+        let mut f1 = vec![20u8; 256 * 256 * 4];
+        apply_privacy_masks(&mut f1, 256, 256, &mask);
+        rb.push_redacted_frame(f1, 256, 256, 1.0, 0.1, 1, "test");
+
+        let mut f2 = vec![20u8; 256 * 256 * 4];
+        // Mutate pixels strictly inside the masked region
+        for y in 10..100 {
+            for x in 10..100 {
+                let idx = (y * 256 + x) * 4;
+                f2[idx] = 250;
+                f2[idx + 1] = 250;
+                f2[idx + 2] = 250;
+            }
+        }
+        apply_privacy_masks(&mut f2, 256, 256, &mask);
+        let slot2 = rb.push_redacted_frame(f2, 256, 256, 1.0, 0.1, 1, "test");
+        assert_eq!(slot2.diff.dirty_tiles, 0);
     }
 
     #[test]

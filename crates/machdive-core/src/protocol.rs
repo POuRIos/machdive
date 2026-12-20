@@ -200,6 +200,16 @@ pub struct ObserveResponse {
     #[serde(default)]
     pub cache_hit: bool,
     #[serde(default)]
+    pub frame_seq: u64,
+    #[serde(default)]
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub frame_age_ms: u64,
+    #[serde(default)]
+    pub processing_ms: f32,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
     pub recent_events: Vec<VisualEvent>,
 }
 
@@ -462,6 +472,16 @@ pub struct ClipResponse {
     pub bytes: u64,
     pub encoder: String,
     pub encode_ms: f32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub source_width: u32,
+    #[serde(default)]
+    pub source_height: u32,
+    #[serde(default)]
+    pub redacted_frames: usize,
 }
 
 /// HUD overlay annotation item.
@@ -481,6 +501,10 @@ pub struct SafetyState {
     pub human_deadzone_px: i32,
     pub privacy_blocklist: Vec<String>,
     pub last_takeover_reason: Option<String>,
+    #[serde(default)]
+    pub emergency_stop_active: bool,
+    #[serde(default)]
+    pub launch_allowlist: Vec<String>,
 }
 
 /// Overall daemon status.
@@ -496,10 +520,20 @@ pub struct DaemonStatus {
     pub screen_height: u32,
     pub ring_capacity: usize,
     pub ring_len: usize,
+    #[serde(default)]
+    pub ring_memory_mb: f32,
     pub target_fps: u32,
     pub actual_fps: f32,
     pub last_capture_ms: f32,
     pub last_diff_ms: f32,
+    #[serde(default)]
+    pub capture_healthy: bool,
+    #[serde(default)]
+    pub capture_errors: u64,
+    #[serde(default)]
+    pub token_expires_in_secs: u64,
+    #[serde(default)]
+    pub auth_role: String,
     pub hud_enabled: bool,
     pub safety: SafetyState,
 }

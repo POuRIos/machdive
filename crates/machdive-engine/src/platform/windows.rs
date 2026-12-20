@@ -104,6 +104,7 @@ pub struct WindowsCapturer {
     gdi: Option<GdiState>,
     width: u32,
     height: u32,
+    last_wgc_retry: Option<Instant>,
 }
 
 struct WgcState {
@@ -171,6 +172,7 @@ impl WindowsCapturer {
                 gdi: None,
                 width: w,
                 height: h,
+                last_wgc_retry: None,
             });
         }
         match DxgiState::new(display_index) {
@@ -183,6 +185,7 @@ impl WindowsCapturer {
                     gdi: None,
                     width: w,
                     height: h,
+                    last_wgc_retry: Some(Instant::now()),
                 })
             }
             Err(_) => {
@@ -195,6 +198,7 @@ impl WindowsCapturer {
                     gdi: Some(gdi),
                     width: w,
                     height: h,
+                    last_wgc_retry: Some(Instant::now()),
                 })
             }
         }
@@ -217,9 +221,34 @@ impl CaptureBackend for WindowsCapturer {
     }
 
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, String> {
+        self.capture_frame_into(timeout_ms, None)
+    }
+
+    fn capture_frame_into(
+        &mut self,
+        timeout_ms: u32,
+        mut reuse: Option<Vec<u8>>,
+    ) -> Result<CaptureOutcome, String> {
+        // Periodically try recovering WGC if we transiently dropped to DXGI/GDI.
+        if self.wgc.is_none()
+            && self
+                .last_wgc_retry
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true)
+        {
+            self.last_wgc_retry = Some(Instant::now());
+            if let Ok(wgc) = WgcState::new(self.display_index) {
+                self.width = wgc.width;
+                self.height = wgc.height;
+                self.wgc = Some(wgc);
+            }
+        }
+
         if let Some(wgc) = self.wgc.as_mut() {
-            match wgc.acquire(timeout_ms) {
+            match wgc.acquire(timeout_ms, reuse.take()) {
                 Ok(Some(bgra)) => {
+                    self.width = wgc.width;
+                    self.height = wgc.height;
                     return Ok(CaptureOutcome::Frame {
                         width: wgc.width,
                         height: wgc.height,
@@ -230,13 +259,16 @@ impl CaptureBackend for WindowsCapturer {
                 Ok(None) => return Ok(CaptureOutcome::Unchanged),
                 Err(_) => {
                     self.wgc = WgcState::new(self.display_index).ok();
+                    self.last_wgc_retry = Some(Instant::now());
                 }
             }
         }
 
         if let Some(dxgi) = self.dxgi.as_mut() {
-            match dxgi.acquire(timeout_ms) {
+            match dxgi.acquire(timeout_ms, reuse.take()) {
                 Ok(Some(bgra)) => {
+                    self.width = dxgi.width;
+                    self.height = dxgi.height;
                     return Ok(CaptureOutcome::Frame {
                         width: dxgi.width,
                         height: dxgi.height,
@@ -258,7 +290,7 @@ impl CaptureBackend for WindowsCapturer {
             self.gdi = Some(GdiState::new()?);
         }
         if let Some(gdi) = self.gdi.as_mut() {
-            let bgra = gdi.capture()?;
+            let bgra = gdi.capture(reuse.take())?;
             self.width = gdi.width;
             self.height = gdi.height;
             return Ok(CaptureOutcome::Frame {
@@ -389,7 +421,14 @@ impl WgcState {
         }
     }
 
-    fn acquire(&mut self, timeout_ms: u32) -> Result<Option<Vec<u8>>, String> {
+    fn acquire(&mut self, timeout_ms: u32, reuse: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
+        // Detect display resize/mode change and force WGC recreation.
+        if let Ok(sz) = self._item.Size() {
+            if sz.Width > 0 && sz.Height > 0 && (sz.Width as u32 != self.width || sz.Height as u32 != self.height) {
+                return Err("WGC display dimensions changed".to_string());
+            }
+        }
+
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         let mut latest_frame = None;
 
@@ -428,7 +467,11 @@ impl WgcState {
                 .map_err(|e| format!("WGC Map: {e}"))?;
 
             let row_bytes = (self.width * 4) as usize;
-            let mut out = vec![0u8; row_bytes * self.height as usize];
+            let need = row_bytes * self.height as usize;
+            let mut out = match reuse {
+                Some(b) if b.len() == need => b,
+                _ => vec![0u8; need],
+            };
             let src_ptr = mapped.pData as *const u8;
             let pitch = mapped.RowPitch as usize;
             for y in 0..self.height as usize {
@@ -526,7 +569,7 @@ impl DxgiState {
         }
     }
 
-    fn acquire(&mut self, timeout_ms: u32) -> Result<Option<Vec<u8>>, i32> {
+    fn acquire(&mut self, timeout_ms: u32, reuse: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, i32> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
@@ -571,7 +614,11 @@ impl DxgiState {
             }
 
             let row_bytes = (self.width * 4) as usize;
-            let mut out = vec![0u8; row_bytes * self.height as usize];
+            let need = row_bytes * self.height as usize;
+            let mut out = match reuse {
+                Some(b) if b.len() == need => b,
+                _ => vec![0u8; need],
+            };
             let src_ptr = mapped.pData as *const u8;
             let pitch = mapped.RowPitch as usize;
 
@@ -637,7 +684,7 @@ impl GdiState {
         }
     }
 
-    fn capture(&mut self) -> Result<Vec<u8>, String> {
+    fn capture(&mut self, reuse: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
@@ -659,7 +706,13 @@ impl GdiState {
 
             let byte_len = (self.width as usize) * (self.height as usize) * 4;
             let slice = std::slice::from_raw_parts(self.bits, byte_len);
-            Ok(slice.to_vec())
+            match reuse {
+                Some(mut b) if b.len() == byte_len => {
+                    b.copy_from_slice(slice);
+                    Ok(b)
+                }
+                _ => Ok(slice.to_vec()),
+            }
         }
     }
 }
@@ -759,7 +812,24 @@ impl InputBackend for WindowsInput {
     }
 
     fn is_escape_pressed(&self) -> bool {
-        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
+        // Check both currently-down (0x8000) and tapped-since-last-query (0x0001).
+        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8001) != 0 }
+    }
+
+    fn drain_escape_latch(&self) {
+        unsafe {
+            let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+        }
+    }
+
+    fn virtual_screen_bounds(&self) -> Rect {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+            Rect::new(vx, vy, vw, vh)
+        }
     }
 
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {

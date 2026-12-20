@@ -1,4 +1,3 @@
-use machdive_core::compositor::downscale_bgra_half;
 use machdive_core::protocol::ClipResponse;
 use machdive_core::ring_buffer::FrameSlot;
 use std::io::Write;
@@ -17,12 +16,29 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Encodes a live H.264 MP4 micro-clip straight from RAM ring-buffer frames via FFmpeg stdin pipe
-/// with zero intermediate PNG files written to disk.
+fn downscale_bgra_half_into(bgra: &[u8], src_w: u32, _src_h: u32, out: &mut [u8], dst_w: u32, dst_h: u32) {
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    for dy in 0..dst_h as usize {
+        let srow = (dy * 2) * src_stride;
+        let drow = dy * dst_stride;
+        for dx in 0..dst_w as usize {
+            let si = srow + (dx * 2) * 4;
+            let di = drow + dx * 4;
+            out[di] = bgra[si];
+            out[di + 1] = bgra[si + 1];
+            out[di + 2] = bgra[si + 2];
+            out[di + 3] = bgra[si + 3];
+        }
+    }
+}
+
+/// Encodes a live H.264 MP4 micro-clip straight from already ingress-redacted RAM ring-buffer
+/// frames via FFmpeg stdin pipe with zero intermediate PNG files written to disk.
 pub fn encode_ring_clip(
     frames: &[FrameSlot],
     fps: u32,
-    out_path: Option<String>,
+    target_path: PathBuf,
 ) -> Result<ClipResponse, String> {
     if frames.is_empty() {
         return Err("Video ring buffer has no frames yet".to_string());
@@ -37,17 +53,17 @@ pub fn encode_ring_clip(
         (src_w, src_h)
     };
     let fps = fps.clamp(5, 60);
+    let redacted_frames = frames.iter().filter(|f| f.redacted_windows > 0).count();
 
-    let target_path: PathBuf = match out_path {
-        Some(p) => PathBuf::from(p),
-        None => std::env::temp_dir().join(format!(
-            "machdive_clip_{}.mp4",
-            chrono::Utc::now().timestamp_millis()
-        )),
-    };
     if let Some(parent) = target_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+
+    let mut scratch = if should_half {
+        vec![0u8; (width as usize) * (height as usize) * 4]
+    } else {
+        Vec::new()
+    };
 
     // Try hardware encoders first, then ultra-fast zero-latency libx264
     let candidates = [
@@ -86,6 +102,13 @@ pub fn encode_ring_clip(
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -98,8 +121,8 @@ pub fn encode_ring_clip(
             for frame in frames {
                 if frame.width == src_w && frame.height == src_h {
                     if should_half {
-                        let (half, _, _) = downscale_bgra_half(&frame.bgra, src_w, src_h);
-                        if stdin.write_all(&half).is_err() {
+                        downscale_bgra_half_into(&frame.bgra, src_w, src_h, &mut scratch, width, height);
+                        if stdin.write_all(&scratch).is_err() {
                             break;
                         }
                     } else if stdin.write_all(&frame.bgra).is_err() {
@@ -130,6 +153,11 @@ pub fn encode_ring_clip(
                 bytes,
                 encoder: encoder.to_string(),
                 encode_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                width,
+                height,
+                source_width: src_w,
+                source_height: src_h,
+                redacted_frames,
             });
         } else {
             last_err = String::from_utf8_lossy(&output.stderr).to_string();

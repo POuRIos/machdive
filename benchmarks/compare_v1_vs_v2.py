@@ -1,4 +1,4 @@
-"""Compares MachDive v1.0.0 baseline vs v2.0.0 HyperLive live benchmark results."""
+"""Generates an honest, apples-to-apples MachDive v1.0.0 vs v2.1.0 benchmark report."""
 
 from __future__ import annotations
 
@@ -21,40 +21,65 @@ def speedup_pct(v1: float, v2: float) -> tuple[float, float]:
 def main() -> int:
     v1 = json.loads(V1_PATH.read_text(encoding="utf-8"))
     v2 = json.loads(V2_PATH.read_text(encoding="utf-8"))
-
-    rows = [
-        ("Native Frame Capture (60f avg)", v1["suites"]["native_capture_60frames"]["avg_capture_ms"], v2["suites"]["native_capture_60frames"]["avg_capture_ms"], "ms"),
-        ("Telemetry Observe (warm IPC)", v1["suites"]["capture_and_observe"]["machdive_telemetry_ms_mean"], v2["suites"]["capture_and_observe"]["machdive_telemetry_ms_mean"], "ms"),
-        ("Foveal Observe (RAM cache)", v1["suites"]["capture_and_observe"]["machdive_foveal_ms_mean"], v2["suites"]["capture_and_observe"]["machdive_foveal_ms_mean"], "ms"),
-        ("DeltaPatch Observe (1:1 crop)", v1["suites"]["capture_and_observe"]["machdive_foveal_ms_mean"], v2["suites"]["capture_and_observe"]["machdive_delta_patch_ms_mean"], "ms"),
-        ("Status Dispatch (TCP_NODELAY)", v1["suites"]["dispatch_overhead"]["machdive_status_ms_mean"], v2["suites"]["dispatch_overhead"]["machdive_status_ms_mean"], "ms"),
-        ("Windows List (WindowCache)", v1["suites"]["dispatch_overhead"]["machdive_windows_ms_mean"], v2["suites"]["dispatch_overhead"]["machdive_windows_ms_mean"], "ms"),
-        ("H.264 NVENC Clip Encode", v1["suites"]["e2e_live_workflow"]["clip_encode_ms"], v2["suites"]["e2e_live_workflow"]["clip_encode_ms"], "ms"),
-        ("E2E Live Notepad + MP4 Clip", v1["suites"]["e2e_live_workflow"]["total_e2e_ms"], v2["suites"]["e2e_live_workflow"]["total_e2e_ms"], "ms"),
-    ]
+    env = v2.get("environment", {})
+    obs2 = v2["suites"]["capture_and_observe"]
+    ws2 = v2["suites"]["ws_live_video"]
+    e2e2 = v2["suites"]["e2e_live_workflow"]
+    nat2 = v2["suites"]["native_capture_60frames"]
 
     md_lines = [
-        "# MachDive v1.0.0 vs v2.0.0 (HyperLive) Proof Benchmark",
+        "# MachDive v1.0.0 vs v2.1.0 — Verified Benchmark Report",
         "",
+        "## Test Environment & Encoder Configuration",
+        f"- **OS:** `{env.get('os', 'unknown')}`",
+        f"- **CPU / Cores:** `{env.get('cpu', 'unknown')}` ({env.get('cpu_count', '?')} logical cores)",
+        f"- **RAM:** `{env.get('ram_gb', '?')} GB`",
+        f"- **GPUs:** `{', '.join(env.get('gpus', [])) or 'unknown'}`",
+        f"- **Display Resolution:** `{env.get('screen_width', '?')}x{env.get('screen_height', '?')}`",
         f"- **v1.0.0 Backend:** `{v1['suites']['native_capture_60frames']['backend']}`",
-        f"- **v2.0.0 Backend:** `{v2['suites']['native_capture_60frames']['backend']}`",
-        f"- **Live Binary WebSocket Video (`/ws/live?frames=1`):** **`{v2['suites']['ws_live_video']['streamed_fps']} FPS`** ({v2['suites']['ws_live_video']['binary_video_frames']} live frames in {v2['suites']['ws_live_video']['duration_s']}s)",
-        f"- **Closed-Loop Visual Reflex (`window_appear` -> focus + paste):** **`{v2['suites']['e2e_live_workflow']['reflex_reaction_ms']} ms`** reaction",
-        f"- **DeltaPatch Payload:** **`{v2['suites']['payload_compression']['delta_patch_bytes']:,} bytes`** (**-{v2['suites']['payload_compression']['delta_patch_reduction_percent']}%** vs full PNG)",
+        f"- **v2.1.0 Backend:** `{nat2['backend']}` (ingress privacy redaction enabled on every frame)",
+        f"- **Ring Buffer Budget:** `{env.get('ring_capacity', '?')} frames` (`{env.get('ring_memory_mb', '?')} MB` live)",
+        f"- **JPEG Stream Settings:** `scale={env.get('jpeg_stream_scale', 0.5)}`, `quality={env.get('jpeg_stream_quality', 68)}`",
+        f"- **H.264 Clip Encoder:** `{e2e2.get('clip_encoder', 'unknown')}` at **`{e2e2.get('clip_resolution', '?')}`** (downscaled from `{e2e2.get('clip_source_resolution', '?')}`)",
         "",
-        "| Metric | v1.0.0 | v2.0.0 (HyperLive) | Speedup Factor | Improvement % |",
-        "| :--- | :---: | :---: | :---: | :---: |",
+        "## Honest Pipeline Breakdown (Capture vs Processing vs Encoding vs WebSocket)",
+        "Capture FPS is NOT end-to-end streaming FPS. Each stage is measured separately:",
+        "",
+        f"- **Capture Latency (60f avg):** `{nat2['avg_capture_ms']:.2f} ms`",
+        f"- **Processing Latency (redact + 16x16 tile diff):** `{nat2.get('avg_processing_ms', nat2['avg_tile_diff_ms']):.2f} ms`",
+        f"- **Fresh On-Demand Foveal Encode (cache bypassed, q=82):** mean `{obs2['machdive_foveal_fresh_ms']['mean']:.2f} ms` (p95 `{obs2['machdive_foveal_fresh_ms']['p95']:.2f} ms`)",
+        f"- **Fresh On-Demand DeltaPatch Encode (cache bypassed, q=82):** mean `{obs2['machdive_delta_patch_fresh_ms']['mean']:.2f} ms` (p95 `{obs2['machdive_delta_patch_fresh_ms']['p95']:.2f} ms`)",
+        f"- **RAM-Cached Foveal Read (matching q=78):** mean `{obs2['machdive_foveal_cached_ms']['mean']:.2f} ms` (p95 `{obs2['machdive_foveal_cached_ms']['p95']:.2f} ms`, frame age p50 `{obs2['machdive_foveal_cached_frame_age_ms']['p50']:.1f} ms`)",
+        f"- **Live Binary WebSocket (`/ws/live?frames=1`):** **`{ws2['streamed_fps']} FPS`** ({ws2['binary_video_frames']} frames in {ws2['duration_s']}s, dropped `{ws2['dropped_frames']}`, frame age p50 `{ws2['frame_age_ms']['p50']:.1f} ms` / p95 `{ws2['frame_age_ms']['p95']:.1f} ms`, encode mean `{ws2['stream_encode_ms']['mean']:.2f} ms`)",
+        f"- **Closed-Loop Visual Reflex (`window_appear` -> focus + paste):** `{e2e2['reflex_reaction_ms']} ms` reaction",
+        f"- **DeltaPatch Payload:** `{v2['suites']['payload_compression']['delta_patch_bytes']:,} bytes` (**-{v2['suites']['payload_compression']['delta_patch_reduction_percent']}%** vs full PNG)",
+        "",
+        "## Apples-to-Apples Comparison vs v1.0.0",
+        "| Metric | v1.0.0 | v2.1.0 | Speedup | Change | Notes |",
+        "| :--- | :---: | :---: | :---: | :---: | :--- |",
     ]
 
-    print("Metric | v1.0.0 | v2.0.0 | Factor | Improvement %")
+    rows = [
+        ("Native Frame Capture (60f avg)", v1["suites"]["native_capture_60frames"]["avg_capture_ms"], nat2["avg_capture_ms"], "ms", "WGC GPU pool + ingress redact vs GDI"),
+        ("Telemetry Observe (warm IPC)", v1["suites"]["capture_and_observe"]["machdive_telemetry_ms_mean"], obs2["machdive_telemetry_ms"]["mean"], "ms", "TCP_NODELAY keep-alive"),
+        ("Foveal Observe (fresh encode)", v1["suites"]["capture_and_observe"]["machdive_foveal_ms_mean"], obs2["machdive_foveal_fresh_ms"]["mean"], "ms", "Cache bypassed (q=82)"),
+        ("Foveal Observe (RAM cache read)", v1["suites"]["capture_and_observe"]["machdive_foveal_ms_mean"], obs2["machdive_foveal_cached_ms"]["mean"], "ms", f"Frame age p50={obs2['machdive_foveal_cached_frame_age_ms']['p50']:.1f}ms"),
+        ("Status Dispatch (TCP_NODELAY)", v1["suites"]["dispatch_overhead"]["machdive_status_ms_mean"], v2["suites"]["dispatch_overhead"]["machdive_status_ms"]["mean"], "ms", "RBAC Bearer auth"),
+        ("Windows List (WindowCache)", v1["suites"]["dispatch_overhead"]["machdive_windows_ms_mean"], v2["suites"]["dispatch_overhead"]["machdive_windows_ms"]["mean"], "ms", "Metadata redacted"),
+        ("H.264 Clip Encode", v1["suites"]["e2e_live_workflow"]["clip_encode_ms"], e2e2["clip_encode_ms"], "ms", f"{e2e2.get('clip_encoder')} {e2e2.get('clip_resolution')}"),
+        ("E2E Live Notepad + MP4 Clip", v1["suites"]["e2e_live_workflow"]["total_e2e_ms"], e2e2["total_e2e_ms"], "ms", "Reflex + clip + gated close"),
+    ]
+
+    print("Metric | v1.0.0 | v2.1.0 | Factor | Change")
     print("-" * 78)
-    for name, a, b, unit in rows:
+    for name, a, b, unit, note in rows:
         factor, pct = speedup_pct(a, b)
-        md_lines.append(f"| **{name}** | `{a:.2f} {unit}` | **`{b:.2f} {unit}`** | **{factor}x** | **+{pct}%** |")
-        print(f"{name:32s} | {a:8.2f} {unit} | {b:8.2f} {unit} | {factor:5.2f}x | +{pct:6.1f}%")
+        sign = "+" if pct >= 0 else ""
+        md_lines.append(f"| **{name}** | `{a:.2f} {unit}` | **`{b:.2f} {unit}`** | **{factor}x** | **{sign}{pct}%** | {note} |")
+        print(f"{name:32s} | {a:8.2f} {unit} | {b:8.2f} {unit} | {factor:5.2f}x | {sign}{pct:6.1f}%")
 
     OUT_MD.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-    print(f"\nSaved proof report -> {OUT_MD}")
+    print(f"\nSaved honest benchmark report -> {OUT_MD}")
     return 0
 
 

@@ -642,6 +642,8 @@ mod tests {
             },
             capture_ms: 1.0,
             diff_ms: 0.2,
+            processing_ms: 0.2,
+            redacted_windows: 0,
             backend: "test".to_string(),
         };
 

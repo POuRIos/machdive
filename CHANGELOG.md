@@ -1,16 +1,14 @@
 # Changelog
 
-## [2.0.0] - 2026-12-20 ("HyperLive")
-### Added
-- **Persistent `Windows.Graphics.Capture` (`wgc_gpu_60fps`) Backend:** Native 60 FPS GPU capture (`16.35 ms` avg) on dual-GPU Optimus laptops where DXGI `DuplicateOutput` returns `DXGI_ERROR_UNSUPPORTED`.
-- **Background `LiveFrameCache` & `WindowCache`:** Pre-encodes `delta_patch`, `foveal`, and `stream` JPEGs off the request thread (`2.72 ms` foveal, `1.74 ms` windows list).
-- **`delta_patch` Observe Mode:** 1:1 native-resolution crop of changed pixels only (`2.15 ms`, `17.8 KB`, `-94.6%` payload vs 1080p PNG).
-- **Live Optical `EventTimeline` (`GET /events` & `machdive_events`):** Tracks `window_focus_changed`, `popup_appeared`, `region_mutated`, `motion_started`, `ui_settled`, and `reflex_fired`.
-- **Closed-Loop `ReflexEngine` (`POST /reflex` & `machdive_reflex`):** `tokio::sync::Notify`-driven visual triggers executing `then_steps` immediately inside the daemon with zero LLM round-trip.
-- **True Live Binary Video WebSocket (`/ws/live?frames=1`) + HTML5 `<canvas>` Cockpit:** Streams real binary JPEG video frames alongside JSON optical events.
-- **Fast 2x-Downscaled H.264 MP4 Clips:** Cuts `h264_nvenc` clip encode time from `1,942.6 ms` to `543.1 ms` (**+257.7%**).
-- **HTTP/1.1 Keep-Alive + `TCP_NODELAY` Python Client & Warm Native CLI:** Drops IPC overhead from `~25 ms` to `1.7–1.9 ms`.
+## v2.1.0 — Hardened Security, Privacy, Reliability & Honest Benchmarks (2026-12-20)
+- **Session & Token Protection (P1):** Atomic `~/.machdive/session.json` writes with owner-only ACLs (Windows SID `icacls` / Unix `0700`+`0600`); distinct `observer`/`operator`/`admin` 256-bit tokens with TTL (`--token-ttl-secs`), constant-time comparison, `POST /session/rotate`, `POST /session/revoke`, and memory zeroization; removed `?token=` query-string auth in favor of Bearer headers and single-use 30s tickets (`POST /auth/ws-ticket`).
+- **Ingress Privacy Redaction & Retention (P2):** Moved privacy masking ahead of `VideoRingBuffer`, `TileGrid`, `DeltaPatch`, `PreEncodedCache`, WebSocket streaming, and H.264 MP4 export; redacted sensitive window metadata (`[REDACTED]`) and blocked UIA queries on blocklisted windows; added `BufferPool` zeroization on frame eviction; restricted `/clip` output paths against traversal and added automatic clip retention cleanup (`--clip-retention-secs`).
+- **ReflexBus Security & 200 Hz Emergency Stop (P3):** Added dedicated `machdive-safety-watch` thread checking latched `VK_ESCAPE` (`0x8001`) and cursor divergence every `5 ms` with lock-free `AtomicBool` preemption inside `Move`, `Drag`, `Hover`, `Type`, `Sleep`, `watch`, and `reflex`; enforced `admin` role for `resume` and `set_blocklist`; added canonical + multi-step held-key destructive combo detection, `close_window` gating, fail-closed `--launch-allowlist` policy, batch serialization mutex, strict input bounds, and per-endpoint token-bucket rate limiting (`429`).
+- **Pipeline Reliability & Honest Benchmarks (P4–P5):** Split live stream encoder (`machdive-stream-enc`, active only with WS/MJPEG subscribers) from on-demand observe pre-encoder (`machdive-observe-enc`); bounded ring-buffer RAM budget (`--ring-frames`, `--ring-max-mb`); reused pooled BGRA buffers during capture; moved FFmpeg encoding to `spawn_blocking` with concurrency cap; added WS send timeout, 5s Ping heartbeat, `dropped_frames`, `frame_seq`, `frame_age_ms`, `stale`, and `capture_healthy` telemetry; added reconnect with exponential backoff in Cockpit and live bridges; updated benchmark suite to disclose full hardware/encoder metadata and separate capture, processing, cached read, fresh encode, and E2E streaming latencies.
+- **Access Boundaries (P6):** Enforced `Host`/`Origin` anti-rebinding middleware, `256 KB` HTTP body limit, `64 KB` stdio MCP line limit, strict argument allowlisting in Python MCP server, RBAC enforcement across HTTP/WS/MCP, and shared hardened background pipeline in `machdive mcp`.
 
-## [1.0.0] - 2026-12-15
-### Added
-- Initial public release with `FoveaStream`, 16x16 tile differ, `ReflexBus`, `MachHUD`, 8 MCP tools, Python SDK, and universal `SKILL.md`.
+## v2.0.0 — HyperLive (2026-12-20)
+- Added persistent `Windows.Graphics.Capture` (`wgc_gpu_60fps`), RAM pre-encoded caches, `delta_patch`, `EventTimeline`, `ReflexEngine`, live binary WebSocket video, and keep-alive `TCP_NODELAY` Python client.
+
+## v1.0.0 — Initial Release (2026-12-20)
+- Initial cross-platform Rust daemon, Python SDK/fallback, and universal 8-tool MCP skill.

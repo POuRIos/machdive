@@ -23,12 +23,27 @@ pub trait CaptureBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn dimensions(&self) -> (u32, u32);
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, String>;
+
+    /// Captures into a reusable BGRA buffer when supported to avoid per-frame allocations.
+    fn capture_frame_into(
+        &mut self,
+        timeout_ms: u32,
+        _reuse: Option<Vec<u8>>,
+    ) -> Result<CaptureOutcome, String> {
+        self.capture_frame(timeout_ms)
+    }
 }
 
 /// Platform-independent mouse, keyboard, and clipboard injection interface.
 pub trait InputBackend: Send + Sync {
     fn get_cursor_pos(&self) -> (i32, i32);
     fn is_escape_pressed(&self) -> bool;
+    /// Clears any latched Escape key press state before arming a new watch cycle.
+    fn drain_escape_latch(&self) {}
+    /// Returns the virtual desktop bounds used for coordinate input validation.
+    fn virtual_screen_bounds(&self) -> Rect {
+        Rect::new(-16384, -16384, 49152, 49152)
+    }
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), String>;
     fn mouse_button(&self, x: i32, y: i32, button: &str, down: bool) -> Result<(), String>;
     fn click(&self, x: i32, y: i32, button: &str, count: u32) -> Result<(), String>;

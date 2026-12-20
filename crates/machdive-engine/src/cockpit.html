@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v2.0 — HyperLive Cockpit</title>
+  <title>MachDive v2.1 — HyperLive Cockpit</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -23,6 +23,7 @@
     .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; letter-spacing: 0.04em; }
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 12px var(--emerald); }
     .dot.paused { background: var(--rose); box-shadow: 0 0 12px var(--rose); }
+    .dot.warn { background: var(--amber); box-shadow: 0 0 12px var(--amber); }
     .controls { display: flex; gap: 10px; align-items: center; }
     button { border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 7px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; }
     button.danger { border-color: var(--rose); color: #fda4af; }
@@ -30,22 +31,45 @@
     main { display: grid; grid-template-columns: 1fr 360px; gap: 16px; padding: 16px; overflow: hidden; }
     .video-stage { background: #05080f; border: 1px solid var(--border); border-radius: 10px; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; }
     canvas { max-width: 100%; max-height: 100%; object-fit: contain; }
-    .badge { position: absolute; top: 12px; left: 12px; background: rgba(8, 12, 20, 0.86); border: 1px solid var(--border); padding: 5px 12px; border-radius: 999px; font-size: 12px; color: var(--cyan); font-family: ui-monospace, monospace; }
+    .badge { position: absolute; top: 12px; left: 12px; background: rgba(8, 12, 20, 0.88); border: 1px solid var(--border); padding: 5px 12px; border-radius: 999px; font-size: 12px; color: var(--cyan); font-family: ui-monospace, monospace; }
+    .badge.stale { border-color: var(--amber); color: var(--amber); }
+    .badge.disconnected { border-color: var(--rose); color: #fda4af; }
     aside { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
     .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
     .card h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 10px; }
     .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .metric-val { font-size: 20px; font-weight: 700; font-family: ui-monospace, monospace; color: var(--cyan); }
     .metric-lbl { font-size: 11px; color: var(--muted); }
-    .log { font-family: ui-monospace, monospace; font-size: 11px; color: #94a3b8; max-height: 280px; overflow-y: auto; line-height: 1.55; }
+    .log { font-family: ui-monospace, monospace; font-size: 11px; color: #94a3b8; max-height: 240px; overflow-y: auto; line-height: 1.55; }
+    .auth-overlay {
+      position: fixed; inset: 0; background: rgba(5, 8, 15, 0.92); display: flex; align-items: center; justify-content: center; z-index: 20;
+    }
+    .auth-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px; width: 420px; max-width: 92vw;
+    }
+    .auth-card h2 { font-size: 16px; margin-bottom: 8px; }
+    .auth-card p { font-size: 12px; color: var(--muted); margin-bottom: 14px; line-height: 1.5; }
+    .auth-card input {
+      width: 100%; padding: 10px 12px; background: #080c14; border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-family: ui-monospace, monospace; margin-bottom: 12px;
+    }
+    .auth-err { color: #fda4af; font-size: 12px; margin-bottom: 10px; min-height: 16px; }
   </style>
 </head>
 <body>
+  <div id="authOverlay" class="auth-overlay">
+    <div class="auth-card">
+      <h2>MachDive v2.1 Session Sign-In</h2>
+      <p>Enter a scoped bearer token from <code>~/.machdive/session.json</code> (observer, operator, or admin). Tokens stay in memory only and are never placed in URLs.</p>
+      <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
+      <div id="authErr" class="auth-err"></div>
+      <button class="primary" style="width:100%;" onclick="connectWithToken()">Connect Securely</button>
+    </div>
+  </div>
   <header>
     <div class="brand">
-      <div id="statusDot" class="dot"></div>
-      <span>MACHDIVE v2.0 HYPERLIVE</span>
-      <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">connecting...</span>
+      <div id="statusDot" class="dot warn"></div>
+      <span>MACHDIVE v2.1 HYPERLIVE</span>
+      <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
       <button id="hudBtn" class="primary" onclick="toggleHud()">HUD: OFF</button>
@@ -54,22 +78,22 @@
   </header>
   <main>
     <div class="video-stage">
-      <div class="badge" id="streamBadge">WS BINARY • CONNECTING</div>
+      <div class="badge disconnected" id="streamBadge">WS • DISCONNECTED</div>
       <canvas id="liveCanvas" width="960" height="540"></canvas>
     </div>
     <aside>
       <div class="card">
-        <h3>FoveaStream 60 FPS Telemetry</h3>
+        <h3>Live Telemetry</h3>
         <div class="metrics">
-          <div><div class="metric-val" id="mFps">--</div><div class="metric-lbl">GPU Capture FPS</div></div>
+          <div><div class="metric-val" id="mFps">--</div><div class="metric-lbl">Capture FPS</div></div>
           <div><div class="metric-val" id="mWsFps">--</div><div class="metric-lbl">WS Video FPS</div></div>
-          <div><div class="metric-val" id="mCap">--</div><div class="metric-lbl">Capture (ms)</div></div>
-          <div><div class="metric-val" id="mDiff">--</div><div class="metric-lbl">Tile Diff (ms)</div></div>
+          <div><div class="metric-val" id="mAge">--</div><div class="metric-lbl">Frame Age (ms)</div></div>
+          <div><div class="metric-val" id="mDrop">--</div><div class="metric-lbl">Dropped Frames</div></div>
         </div>
       </div>
       <div class="card">
-        <h3>Safety &amp; Ring Buffer</h3>
-        <div id="safetyText" style="font-size:13px;line-height:1.6;">Waiting for telemetry...</div>
+        <h3>Safety, Role &amp; Ring Buffer</h3>
+        <div id="safetyText" style="font-size:13px;line-height:1.6;">Sign in to inspect daemon state.</div>
       </div>
       <div class="card" style="flex:1;">
         <h3>Live Optical Event Timeline</h3>
@@ -78,93 +102,186 @@
     </aside>
   </main>
   <script>
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get("token") || "";
-    const headers = token ? { "Authorization": "Bearer " + token, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
-    const canvas = document.getElementById("liveCanvas");
-    const ctx = canvas.getContext("2d");
+    // Never keep tokens in query strings or browser history.
+    if (window.location.search.includes("token=")) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
 
+    let authToken = "";
+    let authRole = "";
     let paused = false, hudEnabled = false, wsFrames = 0, lastBbox = null, sw = 1920, sh = 1080;
+    let ws = null, reconnectDelayMs = 1000, reconnectTimer = null, statusTimer = null;
+
+    function authHeaders() {
+      return authToken
+        ? { "Authorization": "Bearer " + authToken, "Content-Type": "application/json" }
+        : { "Content-Type": "application/json" };
+    }
+
     function log(msg) {
       const el = document.getElementById("eventLog");
-      el.innerHTML = `[${new Date().toLocaleTimeString()}] ${msg}<br/>` + el.innerHTML;
-      if (el.children.length > 80) el.innerHTML = el.innerHTML.slice(0, 6000);
+      const line = document.createElement("div");
+      line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      el.prepend(line);
+      while (el.children.length > 80) el.removeChild(el.lastChild);
+    }
+
+    async function connectWithToken() {
+      const raw = document.getElementById("tokenInput").value.trim();
+      const errEl = document.getElementById("authErr");
+      errEl.textContent = "";
+      if (!raw) { errEl.textContent = "Please paste a valid token."; return; }
+      authToken = raw;
+      try {
+        const res = await fetch("/status", { headers: authHeaders() });
+        if (!res.ok) {
+          authToken = "";
+          errEl.textContent = res.status === 401 ? "Invalid or expired token." : `Rejected (HTTP ${res.status}).`;
+          return;
+        }
+        const d = await res.json();
+        authRole = d.auth_role || "observer";
+        document.getElementById("tokenInput").value = "";
+        document.getElementById("authOverlay").style.display = "none";
+        applyStatus(d);
+        if (statusTimer) clearInterval(statusTimer);
+        statusTimer = setInterval(refreshStatus, 800);
+        connectWs();
+      } catch (e) {
+        authToken = "";
+        errEl.textContent = "Connection failed.";
+      }
+    }
+
+    function applyStatus(d) {
+      sw = d.screen_width || 1920; sh = d.screen_height || 1080;
+      document.getElementById("backendTag").textContent = `${d.capture_backend} • ${sw}x${sh} • role:${d.auth_role || authRole}`;
+      document.getElementById("mFps").textContent = d.actual_fps.toFixed(1);
+      paused = d.safety.paused_by_human || d.safety.manual_pause;
+      hudEnabled = d.hud_enabled;
+      document.getElementById("hudBtn").textContent = "HUD: " + (hudEnabled ? "ON" : "OFF");
+      document.getElementById("pauseBtn").textContent = paused ? "RESUME (ADMIN)" : "EMERGENCY PAUSE";
+      document.getElementById("statusDot").className = paused ? "dot paused" : (d.capture_healthy === false ? "dot warn" : "dot");
+      document.getElementById("safetyText").textContent =
+        `Ring: ${d.ring_len}/${d.ring_capacity} (${(d.ring_memory_mb || 0).toFixed(1)} MB) | Paused: ${paused ? "YES" : "NO"} | ` +
+        `Privacy rules: ${d.safety.privacy_blocklist.length} | Token TTL: ${d.token_expires_in_secs || 0}s`;
     }
 
     async function refreshStatus() {
+      if (!authToken) return;
       try {
-        const res = await fetch("/status", { headers });
+        const res = await fetch("/status", { headers: authHeaders() });
+        if (res.status === 401) {
+          authToken = "";
+          document.getElementById("authOverlay").style.display = "flex";
+          document.getElementById("authErr").textContent = "Session expired or rotated. Enter new token.";
+          return;
+        }
         if (!res.ok) return;
-        const d = await res.json();
-        sw = d.screen_width || 1920; sh = d.screen_height || 1080;
-        document.getElementById("backendTag").textContent = `${d.capture_backend} • ${sw}x${sh}`;
-        document.getElementById("mFps").textContent = d.actual_fps.toFixed(1);
-        document.getElementById("mCap").textContent = d.last_capture_ms.toFixed(2);
-        document.getElementById("mDiff").textContent = d.last_diff_ms.toFixed(2);
-        paused = d.safety.paused_by_human || d.safety.manual_pause;
-        hudEnabled = d.hud_enabled;
-        document.getElementById("hudBtn").textContent = "HUD: " + (hudEnabled ? "ON" : "OFF");
-        document.getElementById("pauseBtn").textContent = paused ? "RESUME AGENT" : "EMERGENCY PAUSE";
-        document.getElementById("statusDot").className = paused ? "dot paused" : "dot";
-        document.getElementById("safetyText").innerHTML =
-          `Ring: <b>${d.ring_len}/${d.ring_capacity}</b> • Paused: <b>${paused ? "YES" : "NO"}</b><br/>` +
-          `Privacy masks: <b>${d.safety.privacy_blocklist.length} rules</b>`;
+        applyStatus(await res.json());
       } catch {}
     }
 
     async function togglePause() {
+      if (!authToken) return;
       const action = paused ? "resume" : "pause";
-      await fetch("/safety", { method: "POST", headers, body: JSON.stringify({ action }) });
-      log("safety:" + action);
+      const res = await fetch("/safety", { method: "POST", headers: authHeaders(), body: JSON.stringify({ action }) });
+      if (!res.ok) {
+        log(`safety:${action} denied (HTTP ${res.status})`);
+      } else {
+        log("safety:" + action);
+      }
       refreshStatus();
     }
 
     async function toggleHud() {
+      if (!authToken) return;
       const action = hudEnabled ? "off" : "on";
-      await fetch("/hud", { method: "POST", headers, body: JSON.stringify({ action }) });
-      log("hud:" + action);
+      const res = await fetch("/hud", { method: "POST", headers: authHeaders(), body: JSON.stringify({ action }) });
+      if (!res.ok) log(`hud:${action} denied (HTTP ${res.status})`);
+      else log("hud:" + action);
       refreshStatus();
     }
 
-    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${wsProto}//${location.host}/ws/live?frames=1&fps=30&token=${encodeURIComponent(token)}`);
-    ws.binaryType = "blob";
-    ws.onmessage = async (ev) => {
-      if (typeof ev.data === "string") {
-        try {
-          const m = JSON.parse(ev.data);
-          if (m.motion) {
-            lastBbox = m.motion.dirty_bbox;
-            document.getElementById("streamBadge").textContent =
-              `WS LIVE • SEQ #${m.motion.seq} • ${m.motion.motion_state.toUpperCase()} • QUIET ${m.motion.quiet_ms}ms`;
-          }
-          if (Array.isArray(m.events)) {
-            m.events.forEach(e => log(`${e.kind} #${e.seq} (${(e.changed_ratio*100).toFixed(1)}%)`));
-          }
-        } catch {}
-      } else {
-        wsFrames++;
-        const bmp = await createImageBitmap(ev.data);
-        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-          canvas.width = bmp.width; canvas.height = bmp.height;
+    async function connectWs() {
+      if (!authToken) return;
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      const badge = document.getElementById("streamBadge");
+      badge.className = "badge stale";
+      badge.textContent = "WS • REQUESTING TICKET";
+      try {
+        const tRes = await fetch("/auth/ws-ticket", { method: "POST", headers: authHeaders() });
+        if (!tRes.ok) {
+          scheduleReconnect();
+          return;
         }
-        ctx.drawImage(bmp, 0, 0);
-        if (lastBbox) {
-          const sx = canvas.width / sw, sy = canvas.height / sh;
-          ctx.strokeStyle = "#00e5ff"; ctx.lineWidth = 2;
-          ctx.strokeRect(lastBbox.x * sx, lastBbox.y * sy, lastBbox.w * sx, lastBbox.h * sy);
-        }
-        bmp.close();
+        const tData = await tRes.json();
+        const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(`${wsProto}//${location.host}/ws/live?frames=1&fps=30&ticket=${encodeURIComponent(tData.ticket)}`);
+        ws.binaryType = "blob";
+
+        ws.onopen = () => {
+          reconnectDelayMs = 1000;
+          log("HyperLive WebSocket connected (single-use ticket).");
+        };
+        ws.onclose = () => {
+          badge.className = "badge disconnected";
+          badge.textContent = "WS • RECONNECTING";
+          scheduleReconnect();
+        };
+        ws.onerror = () => {
+          if (ws) ws.close();
+        };
+        ws.onmessage = async (ev) => {
+          if (typeof ev.data === "string") {
+            try {
+              const m = JSON.parse(ev.data);
+              if (m.motion) {
+                lastBbox = m.motion.dirty_bbox;
+                const age = m.frame_age_ms ?? 0;
+                const stale = Boolean(m.stale);
+                document.getElementById("mAge").textContent = age;
+                document.getElementById("mDrop").textContent = m.dropped_frames ?? 0;
+                badge.className = stale ? "badge stale" : "badge";
+                badge.textContent = `${stale ? "STALE" : "LIVE"} • SEQ #${m.frame_seq ?? m.motion.seq} • AGE ${age}ms`;
+              }
+              if (Array.isArray(m.events)) {
+                m.events.forEach(e => log(`${e.kind} #${e.seq} (${(e.changed_ratio * 100).toFixed(1)}%)`));
+              }
+            } catch {}
+          } else {
+            wsFrames++;
+            const bmp = await createImageBitmap(ev.data);
+            const canvas = document.getElementById("liveCanvas");
+            const ctx = canvas.getContext("2d");
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width; canvas.height = bmp.height;
+            }
+            ctx.drawImage(bmp, 0, 0);
+            if (lastBbox) {
+              const sx = canvas.width / sw, sy = canvas.height / sh;
+              ctx.strokeStyle = "#00e5ff"; ctx.lineWidth = 2;
+              ctx.strokeRect(lastBbox.x * sx, lastBbox.y * sy, lastBbox.w * sx, lastBbox.h * sy);
+            }
+            bmp.close();
+          }
+        };
+      } catch {
+        scheduleReconnect();
       }
-    };
+    }
+
+    function scheduleReconnect() {
+      if (!authToken || reconnectTimer) return;
+      const delay = reconnectDelayMs;
+      reconnectDelayMs = Math.min(reconnectDelayMs * 2, 10000);
+      reconnectTimer = setTimeout(connectWs, delay);
+    }
 
     setInterval(() => {
       document.getElementById("mWsFps").textContent = wsFrames;
       wsFrames = 0;
     }, 1000);
-    setInterval(refreshStatus, 800);
-    refreshStatus();
-    log("HyperLive WebSocket connected.");
   </script>
 </body>
 </html>
