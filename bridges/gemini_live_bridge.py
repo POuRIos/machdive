@@ -1,8 +1,9 @@
-"""Live multimodal WebSocket bridge connecting MachDive FoveaStream to Google Gemini Live API."""
+"""Live binary WebSocket bridge: MachDive /ws/live?frames=1 -> Google Gemini Live API."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -18,7 +19,7 @@ GEMINI_LIVE_WS = (
 )
 
 
-async def run_gemini_live(goal: str, fps: float = 4.0) -> None:
+async def run_gemini_live(goal: str, fps: int = 12, mode: str = "delta") -> None:
     import websockets
 
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -26,66 +27,52 @@ async def run_gemini_live(goal: str, fps: float = 4.0) -> None:
         raise RuntimeError("Set GEMINI_API_KEY to use Gemini Live bridge.")
 
     client = MachDiveClient()
-    client.ensure_running()
-    uri = f"{GEMINI_LIVE_WS}?key={api_key}"
+    local_ws_url = client.ws_live_url(frames=True, fps=fps, mode=mode)
+    remote_uri = f"{GEMINI_LIVE_WS}?key={api_key}"
 
-    async with websockets.connect(uri, max_size=8 * 1024 * 1024) as ws:
-        setup = {
+    async with websockets.connect(remote_uri, max_size=8 * 1024 * 1024) as gem_ws, \
+               websockets.connect(local_ws_url, max_size=8 * 1024 * 1024) as md_ws:
+        await gem_ws.send(json.dumps({
             "setup": {
                 "model": "models/gemini-2.5-flash-native-audio-preview",
                 "generationConfig": {"responseModalities": ["TEXT"]},
                 "systemInstruction": {
-                    "parts": [
-                        {
-                            "text": (
-                                "You are controlling a live desktop via MachDive. "
-                                "You receive live foveal video frames. Reply with JSON tool calls "
-                                "for machdive_act steps when ready."
-                            )
-                        }
-                    ]
+                    "parts": [{
+                        "text": (
+                            "You are receiving a true live binary video stream from MachDive HyperLive. "
+                            "Reply with concise JSON machdive_act or machdive_reflex commands."
+                        )
+                    }]
                 },
             }
-        }
-        await ws.send(json.dumps(setup))
-        await ws.send(
-            json.dumps(
-                {
-                    "clientContent": {
-                        "turns": [{"role": "user", "parts": [{"text": goal}]}],
-                        "turnComplete": True,
-                    }
-                }
-            )
-        )
+        }))
+        await gem_ws.send(json.dumps({
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": goal}]}],
+                "turnComplete": True,
+            }
+        }))
 
-        async def stream_frames() -> None:
-            interval = 1.0 / max(1.0, min(10.0, fps))
-            while True:
-                obs = client.observe(mode="foveal", scale=0.45, quality=72)
-                b64 = obs.get("image_base64")
-                if b64:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "realtimeInput": {
-                                    "mediaChunks": [
-                                        {"mimeType": "image/jpeg", "data": b64}
-                                    ]
-                                }
-                            }
-                        )
-                    )
-                await asyncio.sleep(interval)
+        async def pump_live_video() -> None:
+            async for msg in md_ws:
+                if isinstance(msg, bytes):
+                    await gem_ws.send(json.dumps({
+                        "realtimeInput": {
+                            "mediaChunks": [{
+                                "mimeType": "image/jpeg",
+                                "data": base64.b64encode(msg).decode("ascii"),
+                            }]
+                        }
+                    }))
 
         async def recv_loop() -> None:
-            async for raw in ws:
-                msg: Dict[str, Any] = json.loads(raw)
-                print(json.dumps(msg, indent=2))
+            async for raw in gem_ws:
+                data: Dict[str, Any] = json.loads(raw)
+                print(json.dumps(data))
 
-        await asyncio.gather(stream_frames(), recv_loop())
+        await asyncio.gather(pump_live_video(), recv_loop())
 
 
 if __name__ == "__main__":
-    task_goal = " ".join(sys.argv[1:]) or "Observe the desktop and summarize what is open."
+    task_goal = " ".join(sys.argv[1:]) or "Watch the live desktop and report changes."
     asyncio.run(run_gemini_live(task_goal))

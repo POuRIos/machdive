@@ -1,4 +1,4 @@
-"""CLI entry point for MachDive Python SDK."""
+"""CLI entry point for MachDive v2.0 HyperLive Python SDK."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .client import MachDiveClient
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive Python CLI")
+    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v2.0 HyperLive CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status")
@@ -20,7 +20,11 @@ def main() -> None:
     sub.add_parser("stop")
 
     p_obs = sub.add_parser("observe")
-    p_obs.add_argument("--mode", default="foveal", choices=["foveal", "filmstrip", "full", "annotated", "telemetry_only"])
+    p_obs.add_argument(
+        "--mode",
+        default="delta_patch",
+        choices=["foveal", "delta_patch", "filmstrip", "full", "annotated", "telemetry_only"],
+    )
     p_obs.add_argument("--scale", type=float, default=0.55)
     p_obs.add_argument("--elements", action="store_true")
     p_obs.add_argument("--out")
@@ -30,9 +34,16 @@ def main() -> None:
     p_watch.add_argument("--timeout-ms", type=int, default=3000)
     p_watch.add_argument("--quiet-ms", type=int, default=90)
 
+    p_ev = sub.add_parser("events")
+    p_ev.add_argument("--since-id", type=int, default=0)
+    p_ev.add_argument("--limit", type=int, default=40)
+
+    p_ref = sub.add_parser("reflex")
+    p_ref.add_argument("--json", required=True, help="ReflexRequest JSON or path, or '-' for stdin")
+
     p_act = sub.add_parser("act")
     p_act.add_argument("--json", required=True, help="JSON steps array or path, or '-' for stdin")
-    p_act.add_argument("--no-obs", action="store_true")
+    p_act.add_argument("--with-obs", action="store_true")
 
     p_clip = sub.add_parser("clip")
     p_clip.add_argument("--seconds", type=float, default=2.0)
@@ -55,12 +66,18 @@ def main() -> None:
         print(json.dumps(resp, indent=2))
     elif args.cmd == "watch":
         print(json.dumps(client.watch(event=args.event, timeout_ms=args.timeout_ms, quiet_ms=args.quiet_ms), indent=2))
+    elif args.cmd == "events":
+        print(json.dumps(client.events(since_id=args.since_id, limit=args.limit), indent=2))
+    elif args.cmd == "reflex":
+        raw = sys.stdin.read() if args.json == "-" else (Path(args.json).read_text(encoding="utf-8") if Path(args.json).is_file() else args.json)
+        data = json.loads(raw)
+        print(json.dumps(client.reflex(**data), indent=2))
     elif args.cmd == "act":
         raw = sys.stdin.read() if args.json == "-" else (Path(args.json).read_text(encoding="utf-8") if Path(args.json).is_file() else args.json)
         steps = json.loads(raw)
         if isinstance(steps, dict):
             steps = steps.get("steps", [])
-        resp = client.act(steps=steps, return_observation=not args.no_obs)
+        resp = client.act(steps=steps, return_observation=args.with_obs)
         if isinstance(resp.get("observation"), dict):
             resp["observation"].pop("image_base64", None)
         print(json.dumps(resp, indent=2))

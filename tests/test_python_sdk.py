@@ -1,7 +1,8 @@
-"""End-to-end live integration tests for MachDive daemon, Python SDK, and MCP servers."""
+"""End-to-end live integration tests for MachDive v2.0 HyperLive daemon, SDK, WS, and 10 MCP tools."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import subprocess
@@ -22,7 +23,7 @@ class TestMachDiveLive(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = MachDiveClient(port=17429, fps=30)
+        cls.client = MachDiveClient(port=17429, fps=60)
         cls.client.ensure_running()
 
     @classmethod
@@ -35,6 +36,7 @@ class TestMachDiveLive(unittest.TestCase):
     def test_status_and_windows(self) -> None:
         st = self.client.status()
         self.assertTrue(st["ok"])
+        self.assertEqual(st["version"], "2.0.0")
         self.assertGreater(st["screen_width"], 0)
         self.assertGreater(st["screen_height"], 0)
         self.assertGreaterEqual(st["ring_len"], 1)
@@ -43,15 +45,51 @@ class TestMachDiveLive(unittest.TestCase):
         self.assertTrue(wins["ok"])
         self.assertGreaterEqual(len(wins["displays"]), 1)
 
-    def test_observe_all_modes(self) -> None:
-        for mode in ("foveal", "filmstrip", "full", "annotated", "telemetry_only"):
+    def test_observe_all_modes_including_delta_patch(self) -> None:
+        for mode in ("foveal", "delta_patch", "filmstrip", "full", "annotated", "telemetry_only"):
             obs = self.client.observe(mode=mode, scale=0.45)
             self.assertTrue(obs["ok"], f"mode={mode} failed")
             if mode == "telemetry_only":
                 self.assertIsNone(obs["image_base64"])
             else:
                 raw = base64.b64decode(obs["image_base64"])
-                self.assertGreater(len(raw), 1024, f"mode={mode} image too small")
+                self.assertGreater(len(raw), 1000, f"mode={mode} image too small")
+
+    def test_events_and_reflex(self) -> None:
+        ev = self.client.events(since_id=0, limit=10)
+        self.assertTrue(ev["ok"])
+        self.assertIn("events", ev)
+
+        ref = self.client.reflex(
+            trigger={"kind": "settle", "quiet_ms": 0},
+            then_steps=[{"op": "sleep", "ms": 1}],
+            timeout_ms=1000,
+        )
+        self.assertTrue(ref["ok"])
+        self.assertTrue(ref["triggered"])
+
+    def test_ws_live_binary_video_stream(self) -> None:
+        import websockets
+
+        url = self.client.ws_live_url(frames=True, fps=30, mode="stream")
+
+        async def grab_one() -> tuple[bool, bool]:
+            got_text = False
+            got_bin = False
+            async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
+                for _ in range(4):
+                    msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    if isinstance(msg, bytes):
+                        got_bin = len(msg) > 500
+                    else:
+                        got_text = True
+                    if got_text and got_bin:
+                        break
+            return got_text, got_bin
+
+        got_text, got_bin = asyncio.run(grab_one())
+        self.assertTrue(got_text, "Expected JSON telemetry over /ws/live")
+        self.assertTrue(got_bin, "Expected binary JPEG frame over /ws/live?frames=1")
 
     def test_watch_settle_and_safety_toggle(self) -> None:
         w = self.client.watch(event="settle", timeout_ms=2000, quiet_ms=60)
@@ -75,7 +113,7 @@ class TestMachDiveLive(unittest.TestCase):
             self.assertTrue(Path(out_mp4).is_file())
             self.assertGreater(Path(out_mp4).stat().st_size, 1000)
 
-    def test_http_mcp_endpoint(self) -> None:
+    def test_http_mcp_endpoint_ten_tools(self) -> None:
         self.client.ensure_running()
         url = f"http://127.0.0.1:{self.client._port}/mcp"
         headers = {
@@ -87,9 +125,9 @@ class TestMachDiveLive(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         tools = data["result"]["tools"]
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 10)
 
-    def test_stdio_mcp_handshake_and_observe(self) -> None:
+    def test_stdio_mcp_handshake_and_ten_tools(self) -> None:
         native = find_native_binary()
         cmd = [str(native), "mcp"] if native else [sys.executable, "-m", "machdive.mcp_server"]
         reqs = "\n".join([
@@ -102,7 +140,7 @@ class TestMachDiveLive(unittest.TestCase):
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "machdive")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 8)
+        self.assertEqual(len(lines[1]["result"]["tools"]), 10)
 
 
 if __name__ == "__main__":

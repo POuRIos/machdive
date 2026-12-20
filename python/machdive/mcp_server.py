@@ -1,9 +1,8 @@
-"""Universal MCP stdio server for MachDive (native Rust proxy or Python fallback)."""
+"""Universal MCP stdio server for MachDive v2.0 (10 tools, native proxy or Python fallback)."""
 
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from typing import Any, Dict
@@ -15,16 +14,16 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 TOOLS = [
     {
         "name": "machdive_status",
-        "description": "Check MachDive live-video daemon health, GPU capture backend, FPS, ring-buffer depth, and safety state.",
+        "description": "Check MachDive HyperLive daemon health, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth, and safety state.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "machdive_observe",
-        "description": "Capture an instant observation from the live 60 FPS GPU ring buffer (foveal | filmstrip | full | annotated | telemetry_only).",
+        "description": "Instant observation from pre-encoded RAM cache (foveal | delta_patch | filmstrip | full | annotated | telemetry_only).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["foveal", "filmstrip", "full", "annotated", "telemetry_only"], "default": "foveal"},
+                "mode": {"type": "string", "enum": ["foveal", "delta_patch", "filmstrip", "full", "annotated", "telemetry_only"], "default": "foveal"},
                 "scale": {"type": "number", "default": 0.55},
                 "quality": {"type": "integer", "default": 78},
                 "include_elements": {"type": "boolean", "default": False},
@@ -37,7 +36,7 @@ TOOLS = [
     },
     {
         "name": "machdive_watch",
-        "description": "Wait asynchronously on the live GPU video stream for UI settle, motion, or region change.",
+        "description": "Wait asynchronously on live 60 FPS GPU video stream for UI settle, motion, or region change.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -58,15 +57,41 @@ TOOLS = [
                 "steps": {"type": "array", "items": {"type": "object"}},
                 "verify_change": {"type": "boolean", "default": False},
                 "allow_destructive": {"type": "boolean", "default": False},
-                "settle_after": {"type": "boolean", "default": True},
+                "settle_after": {"type": "boolean", "default": False},
                 "settle_quiet_ms": {"type": "integer", "default": 90},
-                "return_observation": {"type": "boolean", "default": True},
+                "return_observation": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "machdive_reflex",
+        "description": "Closed-loop sub-20ms visual reflex: watches live GPU video for a trigger and fires then_steps immediately with zero LLM round-trip.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["trigger", "then_steps"],
+            "properties": {
+                "trigger": {"type": "object"},
+                "then_steps": {"type": "array", "items": {"type": "object"}},
+                "timeout_ms": {"type": "integer", "default": 5000},
+                "allow_destructive": {"type": "boolean", "default": False},
+                "return_observation": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "machdive_events",
+        "description": "Read the live optical event timeline without taking a screenshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_id": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 40},
             },
         },
     },
     {
         "name": "machdive_clip",
-        "description": "Encode an H.264 MP4 micro-clip from the RAM video ring buffer.",
+        "description": "Encode a fast H.264 MP4 micro-clip from the RAM video ring buffer.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -139,6 +164,10 @@ def _handle_tool(client: MachDiveClient, name: str, args: Dict[str, Any]) -> Dic
         summary = {k: v for k, v in resp.items() if k != "observation"}
         content.append({"type": "text", "text": json.dumps(summary)})
         return {"content": content}
+    if name == "machdive_reflex":
+        return {"content": [{"type": "text", "text": json.dumps(client.reflex(**args))}]}
+    if name == "machdive_events":
+        return {"content": [{"type": "text", "text": json.dumps(client.events(**args))}]}
     if name == "machdive_clip":
         return {"content": [{"type": "text", "text": json.dumps(client.clip(**args))}]}
     if name == "machdive_windows":
@@ -180,7 +209,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "1.0.0"},
+                "serverInfo": {"name": "machdive", "version": "2.0.0"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

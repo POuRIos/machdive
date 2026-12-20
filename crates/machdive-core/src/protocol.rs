@@ -1,3 +1,4 @@
+use crate::events::VisualEvent;
 use serde::{Deserialize, Serialize};
 
 /// Axis-aligned rectangle in physical screen coordinates.
@@ -104,6 +105,7 @@ pub struct MotionMetrics {
 pub enum ObserveMode {
     #[default]
     Foveal,
+    DeltaPatch,
     Filmstrip,
     Full,
     Annotated,
@@ -195,6 +197,10 @@ pub struct ObserveResponse {
     pub elements: Vec<UiElement>,
     pub redacted_windows: usize,
     pub encode_ms: f32,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default)]
+    pub recent_events: Vec<VisualEvent>,
 }
 
 /// Request for `POST /watch` (event-driven live video wait).
@@ -389,6 +395,9 @@ fn default_hud_ttl() -> u64 {
     2500
 }
 
+fn default_false() -> bool {
+    false
+}
 /// Request payload for `POST /act`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActBatchRequest {
@@ -397,7 +406,7 @@ pub struct ActBatchRequest {
     pub verify_change: bool,
     #[serde(default)]
     pub allow_destructive: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub settle_after: bool,
     #[serde(default = "default_quiet_ms")]
     pub settle_quiet_ms: u64,
@@ -493,4 +502,62 @@ pub struct DaemonStatus {
     pub last_diff_ms: f32,
     pub hud_enabled: bool,
     pub safety: SafetyState,
+}
+
+/// Visual trigger kind evaluated directly inside the 60 FPS GPU capture loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReflexTriggerKind {
+    #[default]
+    Motion,
+    Settle,
+    RegionChange,
+    Popup,
+    WindowAppear,
+}
+
+/// Condition that fires a local closed-loop visual reflex without an LLM round-trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflexTrigger {
+    #[serde(default)]
+    pub kind: ReflexTriggerKind,
+    #[serde(default = "default_min_changed_ratio")]
+    pub min_changed_ratio: f32,
+    #[serde(default = "default_quiet_ms")]
+    pub quiet_ms: u64,
+    #[serde(default)]
+    pub region: Option<Rect>,
+    #[serde(default)]
+    pub app: Option<String>,
+}
+
+/// Request payload for `POST /reflex` and `machdive_reflex`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflexRequest {
+    pub trigger: ReflexTrigger,
+    pub then_steps: Vec<ActionStep>,
+    #[serde(default = "default_reflex_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub allow_destructive: bool,
+    #[serde(default)]
+    pub return_observation: bool,
+}
+
+fn default_reflex_timeout_ms() -> u64 {
+    5000
+}
+
+/// Result of a closed-loop visual reflex execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflexResponse {
+    pub ok: bool,
+    pub triggered: bool,
+    pub wait_ms: f32,
+    pub reaction_ms: f32,
+    pub total_ms: f32,
+    pub event_seq: u64,
+    pub trigger_kind: ReflexTriggerKind,
+    pub batch: Option<ActBatchResponse>,
+    pub observation: Option<ObserveResponse>,
 }

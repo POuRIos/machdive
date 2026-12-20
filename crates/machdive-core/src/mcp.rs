@@ -73,7 +73,7 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "mode": {
                             "type": "string",
-                            "enum": ["foveal", "filmstrip", "full", "annotated", "telemetry_only"],
+                            "enum": ["foveal", "delta_patch", "filmstrip", "full", "annotated", "telemetry_only"],
                             "default": "foveal"
                         },
                         "scale": { "type": "number", "default": 0.55 },
@@ -203,6 +203,41 @@ pub fn mcp_tools_list() -> Value {
                         }
                     }
                 }
+            },
+            {
+                "name": "machdive_reflex",
+                "description": "Closed-loop sub-20ms visual reflex: watches the live 60 FPS GPU stream for a trigger (motion, settle, region_change, popup, window_appear) and fires then_steps immediately inside the daemon with zero LLM round-trip.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["trigger", "then_steps"],
+                    "properties": {
+                        "trigger": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["motion", "settle", "region_change", "popup", "window_appear"], "default": "motion" },
+                                "min_changed_ratio": { "type": "number", "default": 0.002 },
+                                "quiet_ms": { "type": "integer", "default": 90 },
+                                "region": { "type": "object" },
+                                "app": { "type": "string" }
+                            }
+                        },
+                        "then_steps": { "type": "array", "items": { "type": "object" } },
+                        "timeout_ms": { "type": "integer", "default": 5000 },
+                        "allow_destructive": { "type": "boolean", "default": false },
+                        "return_observation": { "type": "boolean", "default": false }
+                    }
+                }
+            },
+            {
+                "name": "machdive_events",
+                "description": "Read the live optical event timeline (window_focus_changed, popup_appeared, region_mutated, motion_started, ui_settled, reflex_fired) without taking a screenshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since_id": { "type": "integer", "default": 0 },
+                        "limit": { "type": "integer", "default": 40 }
+                    }
+                }
             }
         ]
     })
@@ -226,13 +261,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_tools_list_contains_all_eight_tools() {
+    fn mcp_tools_list_contains_all_ten_tools() {
         let v = mcp_tools_list();
         let tools = v["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 10);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"machdive_observe"));
         assert!(names.contains(&"machdive_act"));
         assert!(names.contains(&"machdive_clip"));
+        assert!(names.contains(&"machdive_reflex"));
+        assert!(names.contains(&"machdive_events"));
     }
 }

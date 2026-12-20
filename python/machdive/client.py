@@ -1,15 +1,16 @@
-"""Zero-dependency Python client for the MachDive live-video desktop engine."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v2.0."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -48,12 +49,12 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """High-speed keep-alive HTTP client for MachDive's FoveaStream & ReflexBus daemon."""
+    """Sub-millisecond persistent HTTP/1.1 keep-alive client for MachDive HyperLive v2.0."""
 
     def __init__(
         self,
         port: int = 17420,
-        fps: int = 30,
+        fps: int = 60,
         auto_start: bool = True,
         startup_timeout: float = 8.0,
     ) -> None:
@@ -64,6 +65,33 @@ class MachDiveClient:
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._port: Optional[int] = None
         self._token: Optional[str] = None
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._lock = threading.Lock()
+
+    def _close_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _get_conn(self, timeout: float = 15.0) -> http.client.HTTPConnection:
+        if self._conn is None or self._conn.port != self._port:
+            self._close_conn()
+            conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self._conn = conn
+        else:
+            self._conn.timeout = timeout
+            if self._conn.sock is not None:
+                self._conn.sock.settimeout(timeout)
+        return self._conn
 
     def _load_session(self) -> bool:
         path = session_file_path()
@@ -71,7 +99,10 @@ class MachDiveClient:
             return False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            self._port = int(data["port"])
+            new_port = int(data["port"])
+            if self._port != new_port:
+                self._close_conn()
+            self._port = new_port
             self._token = str(data["token"])
             return True
         except Exception:
@@ -81,13 +112,19 @@ class MachDiveClient:
         if not self._port:
             return False
         try:
-            req = urllib.request.Request(f"http://127.0.0.1:{self._port}/health", method="GET")
-            with urllib.request.urlopen(req, timeout=0.8) as resp:
-                return resp.status == 200
+            conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=0.6)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            resp.read()
+            ok = resp.status == 200
+            conn.close()
+            return ok
         except Exception:
             return False
 
     def ensure_running(self) -> None:
+        if self._port and self._token and self._conn is not None:
+            return
         if self._load_session() and self._health_ok():
             return
         if not self.auto_start:
@@ -124,7 +161,7 @@ class MachDiveClient:
         while time.monotonic() < deadline:
             if self._load_session() and self._health_ok():
                 return
-            time.sleep(0.08)
+            time.sleep(0.05)
         raise MachDiveError("Timed out waiting for MachDive daemon to become healthy")
 
     def _request(
@@ -134,23 +171,42 @@ class MachDiveClient:
         payload: Optional[Dict[str, Any]] = None,
         timeout: float = 15.0,
     ) -> Dict[str, Any]:
-        self.ensure_running()
-        url = f"http://127.0.0.1:{self._port}{path}"
-        headers = {"Authorization": f"Bearer {self._token}"}
-        body: Optional[bytes] = None
-        if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
-            headers["Content-Type"] = "application/json"
+        with self._lock:
+            self.ensure_running()
+            body: Optional[bytes] = None
+            headers = {
+                "Authorization": f"Bearer {self._token}",
+                "Connection": "keep-alive",
+            }
+            if payload is not None:
+                body = json.dumps(payload).encode("utf-8")
+                headers["Content-Type"] = "application/json"
 
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")
-            raise MachDiveError(f"HTTP {e.code} on {path}: {detail}") from e
-        except Exception as e:
-            raise MachDiveError(f"Request {path} failed: {e}") from e
+            last_err: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    conn = self._get_conn(timeout=timeout)
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    if resp.status >= 400:
+                        raise MachDiveError(f"HTTP {resp.status} on {path}: {raw.decode('utf-8', errors='replace')}")
+                    return json.loads(raw.decode("utf-8"))
+                except MachDiveError:
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    self._close_conn()
+                    if attempt == 0:
+                        if not (self._load_session() and self._health_ok()):
+                            break
+                        continue
+            raise MachDiveError(f"Request {path} failed: {last_err}") from last_err
+
+    def ws_live_url(self, frames: bool = True, fps: int = 30, mode: str = "stream") -> str:
+        self.ensure_running()
+        f_flag = "1" if frames else "0"
+        return f"ws://127.0.0.1:{self._port}/ws/live?frames={f_flag}&fps={fps}&mode={mode}&token={self._token}"
 
     def status(self) -> Dict[str, Any]:
         return self._request("GET", "/status")
@@ -200,14 +256,38 @@ class MachDiveClient:
             timeout=(timeout_ms / 1000.0) + 5.0,
         )
 
+    def reflex(
+        self,
+        trigger: Dict[str, Any],
+        then_steps: List[Dict[str, Any]],
+        timeout_ms: int = 5000,
+        allow_destructive: bool = False,
+        return_observation: bool = False,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/reflex",
+            {
+                "trigger": trigger,
+                "then_steps": then_steps,
+                "timeout_ms": timeout_ms,
+                "allow_destructive": allow_destructive,
+                "return_observation": return_observation,
+            },
+            timeout=(timeout_ms / 1000.0) + 10.0,
+        )
+
+    def events(self, since_id: int = 0, limit: int = 40) -> Dict[str, Any]:
+        return self._request("GET", f"/events?since_id={since_id}&limit={limit}")
+
     def act(
         self,
         steps: List[Dict[str, Any]],
         verify_change: bool = False,
         allow_destructive: bool = False,
-        settle_after: bool = True,
+        settle_after: bool = False,
         settle_quiet_ms: int = 90,
-        return_observation: bool = True,
+        return_observation: bool = False,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
@@ -254,8 +334,12 @@ class MachDiveClient:
 
     def stop(self) -> Dict[str, Any]:
         if not (self._load_session() and self._health_ok()):
+            self._close_conn()
             return {"ok": True, "message": "not running"}
         try:
-            return self._request("POST", "/stop", {})
+            res = self._request("POST", "/stop", {})
+            self._close_conn()
+            return res
         except MachDiveError:
+            self._close_conn()
             return {"ok": True, "stopping": True}

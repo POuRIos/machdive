@@ -43,6 +43,9 @@ pub trait InputBackend: Send + Sync {
 
 /// Platform-independent window & accessibility tree interface.
 pub trait A11yBackend: Send + Sync {
+    fn foreground_hwnd_id(&self) -> u64 {
+        0
+    }
     fn list_displays(&self) -> Vec<DisplayInfo>;
     fn list_windows(&self) -> Vec<WindowInfo>;
     fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement>;

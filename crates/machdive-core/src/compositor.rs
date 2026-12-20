@@ -44,6 +44,31 @@ pub fn apply_privacy_masks(bgra: &mut [u8], width: u32, height: u32, masks: &[Re
     }
 }
 
+/// Fast 2x BGRA box/nearest downscaler (cuts raw video clip bytes by 4x).
+pub fn downscale_bgra_half(bgra: &[u8], src_w: u32, src_h: u32) -> (Vec<u8>, u32, u32) {
+    let dst_w = (src_w / 2).max(2) & !1;
+    let dst_h = (src_h / 2).max(2) & !1;
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return (out, dst_w, dst_h);
+    }
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    for dy in 0..dst_h as usize {
+        let srow = (dy * 2) * src_stride;
+        let drow = dy * dst_stride;
+        for dx in 0..dst_w as usize {
+            let si = srow + (dx * 2) * 4;
+            let di = drow + dx * 4;
+            out[di] = bgra[si];
+            out[di + 1] = bgra[si + 1];
+            out[di + 2] = bgra[si + 2];
+            out[di + 3] = bgra[si + 3];
+        }
+    }
+    (out, dst_w, dst_h)
+}
+
 /// Converts BGRA buffer to an `RgbImage` scaled by `scale` (using fast nearest/box sampling).
 pub fn bgra_to_rgb_scaled(bgra: &[u8], src_w: u32, src_h: u32, scale: f32) -> RgbImage {
     let s = scale.clamp(0.1, 1.0);
@@ -161,6 +186,16 @@ pub fn render_observation(
             );
             (img, latest.diff.dirty_bbox)
         }
+        ObserveMode::DeltaPatch => {
+            let crop_rect = select_delta_patch_rect(latest, cursor);
+            let mut patch = crop_bgra_to_rgb(latest_bgra, latest.width, latest.height, crop_rect);
+            let label = format!(
+                "PATCH ({},{}) {}X{}",
+                crop_rect.x, crop_rect.y, crop_rect.w, crop_rect.h
+            );
+            draw_label_badge(&mut patch, 4, 4, &label, Rgb([10, 14, 22]), Rgb([16, 185, 129]));
+            (patch, Some(crop_rect))
+        }
         ObserveMode::Foveal => {
             // Left: compact 35% peripheral overview; Right: crisp 1:1 native-res crop of dirty_bbox (or cursor neighborhood)
             let overview_scale = scale.clamp(0.28, 0.45);
@@ -269,6 +304,20 @@ pub fn render_observation(
         bytes,
         foveal_crop_rect,
     })
+}
+
+fn select_delta_patch_rect(latest: &FrameSlot, cursor: (i32, i32)) -> Rect {
+    if let Some(bbox) = latest.diff.dirty_bbox {
+        let w = bbox.w.clamp(160, 640);
+        let h = bbox.h.clamp(120, 480);
+        let cx = bbox.x + bbox.w as i32 / 2;
+        let cy = bbox.y + bbox.h as i32 / 2;
+        return Rect::new(cx - w as i32 / 2, cy - h as i32 / 2, w, h)
+            .clamp_to(latest.width, latest.height);
+    }
+    let cx = if cursor.0 > 0 || cursor.1 > 0 { cursor.0 } else { latest.width as i32 / 2 };
+    let cy = if cursor.0 > 0 || cursor.1 > 0 { cursor.1 } else { latest.height as i32 / 2 };
+    Rect::new(cx - 160, cy - 110, 320, 220).clamp_to(latest.width, latest.height)
 }
 
 fn select_foveal_rect(latest: &FrameSlot, cursor: (i32, i32)) -> Rect {
@@ -627,5 +676,21 @@ mod tests {
         .unwrap();
         assert!(!strip.bytes.is_empty());
         assert!(strip.width > 160);
+
+        let patch = render_observation(
+            &slot,
+            &[],
+            ObserveMode::DeltaPatch,
+            0.5,
+            75,
+            ImageFormat::Jpeg,
+            (80, 80),
+            &[],
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(!patch.bytes.is_empty());
+        assert!(patch.width <= 320 && patch.height <= 240);
     }
 }

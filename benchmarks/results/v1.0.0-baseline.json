@@ -1,0 +1,52 @@
+{
+  "platform": "win32",
+  "native_binary": "C:\\Users\\Pouria Omidi\\.gemini\\antigravity\\scratch\\machdive\\target\\x86_64-pc-windows-gnullvm\\release\\machdive.exe",
+  "agent_desktop_binary": "C:\\Users\\Pouria Omidi\\AppData\\Roaming\\npm\\node_modules\\agent-desktop\\bin\\agent-desktop-win32-x64.exe",
+  "suites": {
+    "native_capture_60frames": {
+      "avg_capture_ms": 33.03590393066406,
+      "avg_tile_diff_ms": 0.1932683289051056,
+      "backend": "gdi_bitblt_dib",
+      "dxgi_unchanged_skips": 0,
+      "foveal_encode_ms": 28.849401473999023,
+      "foveal_payload_bytes": 84533,
+      "frames_captured": 60,
+      "iterations": 60,
+      "ok": true,
+      "total_ms": 1994.02783203125
+    },
+    "capture_and_observe": {
+      "machdive_telemetry_ms_mean": 29.009,
+      "machdive_telemetry_ms_p95": 40.998,
+      "machdive_foveal_ms_mean": 62.08,
+      "machdive_foveal_ms_p95": 89.375,
+      "machdive_full_jpeg_ms_mean": 124.16,
+      "pil_imagegrab_ms_mean": 48.271,
+      "agent_desktop_screenshot_ms_mean": 598.295,
+      "agent_desktop_screenshot_bytes_mean": 350941,
+      "machdive_foveal_bytes_mean": 120501,
+      "machdive_full_jpeg_bytes_mean": 267479
+    },
+    "dispatch_overhead": {
+      "machdive_status_ms_mean": 20.638,
+      "machdive_windows_ms_mean": 27.861,
+      "agent_desktop_status_ms_mean": 61.381,
+      "agent_desktop_windows_ms_mean": 224.103
+    },
+    "payload_compression": {
+      "foveal_bytes": 120501,
+      "baseline_screenshot_bytes": 350941,
+      "reduction_percent": 65.66
+    },
+    "e2e_live_workflow": {
+      "total_e2e_ms": 2712.86,
+      "launch_ok": true,
+      "paste_ok": true,
+      "clip_ok": true,
+      "clip_encoder": "h264_nvenc",
+      "clip_bytes": 184355,
+      "clip_encode_ms": 1942.58,
+      "ffprobe_verified": true
+    }
+  }
+}

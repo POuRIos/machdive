@@ -13,14 +13,17 @@ use axum::{Json, Router};
 use base64::Engine;
 use futures_util::stream;
 use machdive_core::compositor::render_observation;
+use machdive_core::events::{EventTimeline, VisualEventKind};
 use machdive_core::mcp::{mcp_initialize_result, mcp_tools_list, JsonRpcRequest, JsonRpcResponse};
 use machdive_core::protocol::{
-    ActBatchRequest, ActBatchResponse, ActionStep, ClipRequest, DaemonStatus, ImageFormat,
-    ObserveMode, ObserveRequest, ObserveResponse, Rect, StepResult, WatchEvent, WatchRequest,
-    WatchResponse,
+    ActBatchRequest, ActBatchResponse, ActionStep, ClipRequest, DaemonStatus, DisplayInfo,
+    ImageFormat, MotionState, ObserveMode, ObserveRequest, ObserveResponse, Rect, ReflexRequest,
+    ReflexResponse, ReflexTriggerKind, StepResult, WatchEvent, WatchRequest, WatchResponse,
+    WindowInfo,
 };
 use machdive_core::ring_buffer::VideoRingBuffer;
 use machdive_core::safety::SafetyGuard;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -40,6 +43,34 @@ pub struct SessionInfo {
     pub backend: String,
 }
 
+#[derive(Clone, Default)]
+pub struct CachedWindows {
+    pub displays: Vec<DisplayInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub fg_hwnd: u64,
+    pub updated_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct CachedImage {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub bytes: Arc<Vec<u8>>,
+    pub base64: Arc<String>,
+    pub foveal_crop_rect: Option<Rect>,
+    pub redacted_windows: usize,
+    pub encode_ms: f32,
+}
+
+#[derive(Default)]
+pub struct PreEncodedCache {
+    pub foveal: Option<CachedImage>,
+    pub delta_patch: Option<CachedImage>,
+    pub stream: Option<CachedImage>,
+}
+
 pub struct AppState {
     pub started_at: Instant,
     pub port: u16,
@@ -50,6 +81,10 @@ pub struct AppState {
     pub a11y: Arc<Box<dyn A11yBackend>>,
     pub hud: Arc<Box<dyn HudBackend>>,
     pub safety: Arc<SafetyGuard>,
+    pub events: Arc<EventTimeline>,
+    pub window_cache: Arc<RwLock<CachedWindows>>,
+    pub frame_cache: Arc<RwLock<PreEncodedCache>>,
+    pub frame_notify: Arc<Notify>,
     pub shutdown: Arc<AtomicBool>,
     pub shutdown_notify: Arc<Notify>,
     pub backend_name: String,
@@ -69,6 +104,31 @@ pub fn read_session_file() -> Option<SessionInfo> {
     serde_json::from_str(&txt).ok()
 }
 
+/// Returns cached window snapshot in ~0.002 ms unless focus changed or cache expired (>250 ms).
+pub fn get_cached_windows(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
+    let fg_now = state.a11y.foreground_hwnd_id();
+    {
+        let cache = state.window_cache.read();
+        let fresh = cache
+            .updated_at
+            .map(|t| t.elapsed() < Duration::from_millis(250))
+            .unwrap_or(false);
+        if fresh && cache.fg_hwnd == fg_now && !cache.displays.is_empty() {
+            return (cache.displays.clone(), cache.windows.clone());
+        }
+    }
+    let displays = state.a11y.list_displays();
+    let windows = state.a11y.list_windows();
+    {
+        let mut cache = state.window_cache.write();
+        cache.displays = displays.clone();
+        cache.windows = windows.clone();
+        cache.fg_hwnd = fg_now;
+        cache.updated_at = Some(Instant::now());
+    }
+    (displays, windows)
+}
+
 pub async fn run_daemon(
     port: u16,
     fps: u32,
@@ -81,7 +141,7 @@ pub async fn run_daemon(
     let backend_name = capturer.backend_name().to_string();
 
     // Prime ring buffer with first frame synchronously so immediate observe calls never see empty buffer
-    for _ in 0..5 {
+    for _ in 0..8 {
         let t0 = Instant::now();
         if let Ok(CaptureOutcome::Frame {
             width,
@@ -93,43 +153,32 @@ pub async fn run_daemon(
             ring.push_frame(bgra, width, height, t0.elapsed().as_secs_f32() * 1000.0, backend);
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(12));
     }
 
+    let events = Arc::new(EventTimeline::new(256));
+    let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
+    let frame_cache = Arc::new(RwLock::new(PreEncodedCache::default()));
+    let frame_notify = Arc::new(Notify::new());
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_cap = shutdown.clone();
-    let ring_cap = ring.clone();
-    let frame_interval = Duration::from_micros((1_000_000 / fps) as u64);
+    let shutdown_notify = Arc::new(Notify::new());
 
-    std::thread::Builder::new()
-        .name("machdive-foveastream".to_string())
-        .spawn(move || {
-            while !shutdown_cap.load(Ordering::Relaxed) {
-                let t0 = Instant::now();
-                match capturer.capture_frame(16) {
-                    Ok(CaptureOutcome::Frame {
-                        width,
-                        height,
-                        bgra,
-                        backend,
-                    }) => {
-                        let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        ring_cap.push_frame(bgra, width, height, cap_ms, backend);
-                    }
-                    Ok(CaptureOutcome::Unchanged) => {
-                        ring_cap.mark_unchanged();
-                    }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(30));
-                    }
-                }
-                let elapsed = t0.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
-                }
-            }
-        })
-        .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+    let input: Arc<Box<dyn InputBackend>> = Arc::new(create_input_backend());
+    let a11y: Arc<Box<dyn A11yBackend>> = Arc::new(create_a11y_backend());
+    let hud: Arc<Box<dyn HudBackend>> = Arc::new(create_hud_backend(hud_on));
+    let safety = Arc::new(SafetyGuard::new());
+
+    // Prime window cache synchronously once
+    {
+        let displays = a11y.list_displays();
+        let windows = a11y.list_windows();
+        let fg_hwnd = a11y.foreground_hwnd_id();
+        let mut wc = window_cache.write();
+        wc.displays = displays;
+        wc.windows = windows;
+        wc.fg_hwnd = fg_hwnd;
+        wc.updated_at = Some(Instant::now());
+    }
 
     let token = format!(
         "{}{}",
@@ -139,10 +188,7 @@ pub async fn run_daemon(
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("bind 127.0.0.1:{port} failed: {e}"))?;
-    let actual_port = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .port();
+    let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let session = SessionInfo {
         pid: std::process::id(),
@@ -157,21 +203,271 @@ pub async fn run_daemon(
     }
     let _ = std::fs::write(&s_path, serde_json::to_string_pretty(&session).unwrap_or_default());
 
-    let shutdown_notify = Arc::new(Notify::new());
     let state = Arc::new(AppState {
         started_at: Instant::now(),
         port: actual_port,
         token,
         target_fps: fps,
-        ring,
-        input: Arc::new(create_input_backend()),
-        a11y: Arc::new(create_a11y_backend()),
-        hud: Arc::new(create_hud_backend(hud_on)),
-        safety: Arc::new(SafetyGuard::new()),
+        ring: ring.clone(),
+        input: input.clone(),
+        a11y: a11y.clone(),
+        hud,
+        safety: safety.clone(),
+        events: events.clone(),
+        window_cache: window_cache.clone(),
+        frame_cache: frame_cache.clone(),
+        frame_notify: frame_notify.clone(),
         shutdown: shutdown.clone(),
         shutdown_notify: shutdown_notify.clone(),
         backend_name,
     });
+
+    // Thread 1: High-frequency FoveaStream capture + optical event detector
+    let shutdown_cap = shutdown.clone();
+    let ring_cap = ring.clone();
+    let events_cap = events.clone();
+    let notify_cap = frame_notify.clone();
+    let a11y_cap = a11y.clone();
+    let frame_interval = Duration::from_micros((1_000_000 / fps) as u64);
+
+    std::thread::Builder::new()
+        .name("machdive-foveastream".to_string())
+        .spawn(move || {
+            let mut last_state = MotionState::Idle;
+            let mut last_fg = a11y_cap.foreground_hwnd_id();
+            while !shutdown_cap.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                match capturer.capture_frame(16) {
+                    Ok(CaptureOutcome::Frame {
+                        width,
+                        height,
+                        bgra,
+                        backend,
+                    }) => {
+                        let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        let slot = ring_cap.push_frame(bgra, width, height, cap_ms, backend);
+                        let ms = slot.diff.motion_state;
+
+                        if ms == MotionState::PopupDetected && last_state != MotionState::PopupDetected {
+                            events_cap.push(
+                                VisualEventKind::PopupAppeared,
+                                slot.seq,
+                                slot.diff.dirty_bbox,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        } else if ms == MotionState::Animating && last_state != MotionState::Animating {
+                            events_cap.push(
+                                VisualEventKind::MotionStarted,
+                                slot.seq,
+                                slot.diff.dirty_bbox,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        } else if ms == MotionState::Settled && last_state == MotionState::Animating {
+                            events_cap.push(
+                                VisualEventKind::UiSettled,
+                                slot.seq,
+                                None,
+                                0.0,
+                                None,
+                            );
+                        } else if slot.diff.dirty_tiles >= 4 {
+                            events_cap.push(
+                                VisualEventKind::RegionMutated,
+                                slot.seq,
+                                slot.diff.dirty_bbox,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        }
+                        last_state = ms;
+
+                        let fg_now = a11y_cap.foreground_hwnd_id();
+                        if fg_now != last_fg {
+                            last_fg = fg_now;
+                            events_cap.push(
+                                VisualEventKind::WindowFocusChanged,
+                                slot.seq,
+                                None,
+                                slot.diff.changed_ratio,
+                                Some(format!("hwnd:{fg_now}")),
+                            );
+                        }
+
+                        notify_cap.notify_waiters();
+                    }
+                    Ok(CaptureOutcome::Unchanged) => {
+                        ring_cap.mark_unchanged();
+                        let fg_now = a11y_cap.foreground_hwnd_id();
+                        if fg_now != last_fg {
+                            last_fg = fg_now;
+                            let seq = ring_cap.latest().map(|(s, _)| s.seq).unwrap_or(0);
+                            events_cap.push(
+                                VisualEventKind::WindowFocusChanged,
+                                seq,
+                                None,
+                                0.0,
+                                Some(format!("hwnd:{fg_now}")),
+                            );
+                            notify_cap.notify_waiters();
+                        }
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                let elapsed = t0.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+
+    // Thread 2: Background WindowCache refresher (eliminates EnumWindows overhead on /observe & /windows)
+    let st_win = state.clone();
+    std::thread::Builder::new()
+        .name("machdive-wincache".to_string())
+        .spawn(move || {
+            while !st_win.shutdown.load(Ordering::Relaxed) {
+                let displays = st_win.a11y.list_displays();
+                let windows = st_win.a11y.list_windows();
+                let fg_hwnd = st_win.a11y.foreground_hwnd_id();
+                {
+                    let mut wc = st_win.window_cache.write();
+                    wc.displays = displays;
+                    wc.windows = windows;
+                    wc.fg_hwnd = fg_hwnd;
+                    wc.updated_at = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })
+        .map_err(|e| format!("failed to spawn wincache thread: {e}"))?;
+
+    // Thread 3: Background Pre-Encoded LiveFrameCache (makes /observe & /ws/live serve cached JPEGs in < 1 ms!)
+    let st_enc = state.clone();
+    std::thread::Builder::new()
+        .name("machdive-encoder".to_string())
+        .spawn(move || {
+            let mut last_seq = 0u64;
+            while !st_enc.shutdown.load(Ordering::Relaxed) {
+                let Some((latest, _)) = st_enc.ring.latest() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                if latest.seq == last_seq {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+                last_seq = latest.seq;
+                let windows = st_enc.window_cache.read().windows.clone();
+                let masks = st_enc.safety.privacy_masks_for_windows(&windows);
+                let cursor = st_enc.input.get_cursor_pos();
+
+                // 1. Pre-encode ultra-fast DeltaPatch JPEG
+                let t_d = Instant::now();
+                let delta_img = render_observation(
+                    &latest,
+                    &[],
+                    ObserveMode::DeltaPatch,
+                    1.0,
+                    78,
+                    ImageFormat::Jpeg,
+                    cursor,
+                    &[],
+                    false,
+                    &masks,
+                )
+                .ok()
+                .map(|r| {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&r.bytes);
+                    CachedImage {
+                        seq: latest.seq,
+                        width: r.width,
+                        height: r.height,
+                        mime_type: r.mime_type,
+                        bytes: Arc::new(r.bytes),
+                        base64: Arc::new(b64),
+                        foveal_crop_rect: r.foveal_crop_rect,
+                        redacted_windows: masks.len(),
+                        encode_ms: t_d.elapsed().as_secs_f32() * 1000.0,
+                    }
+                });
+
+                // 2. Pre-encode Foveal JPEG
+                let t_f = Instant::now();
+                let foveal_img = render_observation(
+                    &latest,
+                    &[],
+                    ObserveMode::Foveal,
+                    0.55,
+                    78,
+                    ImageFormat::Jpeg,
+                    cursor,
+                    &[],
+                    true,
+                    &masks,
+                )
+                .ok()
+                .map(|r| {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&r.bytes);
+                    CachedImage {
+                        seq: latest.seq,
+                        width: r.width,
+                        height: r.height,
+                        mime_type: r.mime_type,
+                        bytes: Arc::new(r.bytes),
+                        base64: Arc::new(b64),
+                        foveal_crop_rect: r.foveal_crop_rect,
+                        redacted_windows: masks.len(),
+                        encode_ms: t_f.elapsed().as_secs_f32() * 1000.0,
+                    }
+                });
+
+                // 3. Pre-encode Stream JPEG (compact 0.5x live video frame for /ws/live & /stream/mjpeg)
+                let t_s = Instant::now();
+                let stream_img = render_observation(
+                    &latest,
+                    &[],
+                    ObserveMode::Full,
+                    0.5,
+                    68,
+                    ImageFormat::Jpeg,
+                    cursor,
+                    &[],
+                    false,
+                    &masks,
+                )
+                .ok()
+                .map(|r| CachedImage {
+                    seq: latest.seq,
+                    width: r.width,
+                    height: r.height,
+                    mime_type: r.mime_type,
+                    bytes: Arc::new(r.bytes),
+                    base64: Arc::new(String::new()),
+                    foveal_crop_rect: None,
+                    redacted_windows: masks.len(),
+                    encode_ms: t_s.elapsed().as_secs_f32() * 1000.0,
+                });
+
+                {
+                    let mut fc = st_enc.frame_cache.write();
+                    if delta_img.is_some() {
+                        fc.delta_patch = delta_img;
+                    }
+                    if foveal_img.is_some() {
+                        fc.foveal = foveal_img;
+                    }
+                    if stream_img.is_some() {
+                        fc.stream = stream_img;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn encoder thread: {e}"))?;
 
     let app = Router::new()
         .route("/", get(handle_cockpit))
@@ -180,6 +476,8 @@ pub async fn run_daemon(
         .route("/observe", post(handle_observe))
         .route("/watch", post(handle_watch))
         .route("/act", post(handle_act))
+        .route("/reflex", post(handle_reflex))
+        .route("/events", get(handle_events))
         .route("/clip", post(handle_clip))
         .route("/windows", get(handle_windows))
         .route("/elements", get(handle_elements))
@@ -213,9 +511,11 @@ pub async fn run_daemon(
 struct TokenQuery {
     token: Option<String>,
     fps: Option<u32>,
-    scale: Option<f32>,
-    q: Option<u8>,
+    frames: Option<u32>,
+    mode: Option<String>,
     app: Option<String>,
+    since_id: Option<u64>,
+    limit: Option<usize>,
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Result<(), StatusCode> {
@@ -289,7 +589,9 @@ async fn handle_observe(
     Json(req): Json<ObserveRequest>,
 ) -> Result<Json<ObserveResponse>, (StatusCode, String)> {
     check_auth(&state, &headers, None).map_err(|s| (s, "Unauthorized".into()))?;
-    observe_internal(&state, req).map(Json).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    observe_internal(&state, req)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<ObserveResponse, String> {
@@ -299,17 +601,72 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         .latest()
         .ok_or_else(|| "Ring buffer has no captured frames yet".to_string())?;
 
-    let windows = state.a11y.list_windows();
-    let masks = state.safety.privacy_masks_for_windows(&windows);
+    let (_, windows) = get_cached_windows(state);
     let active_window = windows.iter().find(|w| w.is_foreground).cloned();
+    let cursor = state.input.get_cursor_pos();
+    let recent_events = state.events.recent(8);
+
+    // Fast path: serve pre-encoded cached JPEG from RAM in < 1 ms!
+    if !req.include_elements && req.format == ImageFormat::Jpeg {
+        let fc = state.frame_cache.read();
+        let cached = match req.mode {
+            ObserveMode::Foveal => fc.foveal.as_ref(),
+            ObserveMode::DeltaPatch => fc.delta_patch.as_ref(),
+            _ => None,
+        };
+        if let Some(c) = cached {
+            return Ok(ObserveResponse {
+                ok: true,
+                mode: req.mode,
+                screen_width: latest.width,
+                screen_height: latest.height,
+                image_width: c.width,
+                image_height: c.height,
+                mime_type: c.mime_type.clone(),
+                image_base64: Some((*c.base64).clone()),
+                payload_bytes: c.bytes.len(),
+                foveal_crop_rect: c.foveal_crop_rect,
+                cursor,
+                motion: metrics,
+                active_window,
+                elements: Vec::new(),
+                redacted_windows: c.redacted_windows,
+                encode_ms: t_enc.elapsed().as_secs_f32() * 1000.0,
+                cache_hit: true,
+                recent_events,
+            });
+        }
+    }
+
+    if req.mode == ObserveMode::TelemetryOnly {
+        return Ok(ObserveResponse {
+            ok: true,
+            mode: req.mode,
+            screen_width: latest.width,
+            screen_height: latest.height,
+            image_width: 0,
+            image_height: 0,
+            mime_type: "none".to_string(),
+            image_base64: None,
+            payload_bytes: 0,
+            foveal_crop_rect: latest.diff.dirty_bbox,
+            cursor,
+            motion: metrics,
+            active_window,
+            elements: Vec::new(),
+            redacted_windows: 0,
+            encode_ms: t_enc.elapsed().as_secs_f32() * 1000.0,
+            cache_hit: true,
+            recent_events,
+        });
+    }
+
+    let masks = state.safety.privacy_masks_for_windows(&windows);
     let elements = if req.include_elements {
-        state
-            .a11y
-            .list_elements(req.app_filter.as_deref(), 50)
+        state.a11y.list_elements(req.app_filter.as_deref(), 50)
     } else {
         Vec::new()
     };
-    let cursor = state.input.get_cursor_pos();
 
     let filmstrip_slots = if req.mode == ObserveMode::Filmstrip {
         state
@@ -356,6 +713,8 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         elements,
         redacted_windows: masks.len(),
         encode_ms: t_enc.elapsed().as_secs_f32() * 1000.0,
+        cache_hit: false,
+        recent_events,
     })
 }
 
@@ -414,8 +773,152 @@ pub async fn watch_internal(state: &AppState, req: WatchRequest) -> Result<Watch
         } else if t0.elapsed() >= timeout {
             return Err("No frames available in ring buffer".to_string());
         }
-        tokio::time::sleep(Duration::from_millis(12)).await;
+
+        // Sub-millisecond wake-up on next GPU frame via Notify!
+        let _ = tokio::time::timeout(Duration::from_millis(25), state.frame_notify.notified()).await;
     }
+}
+
+async fn handle_reflex(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReflexRequest>,
+) -> Result<Json<ReflexResponse>, (StatusCode, String)> {
+    check_auth(&state, &headers, None).map_err(|s| (s, "Unauthorized".into()))?;
+    reflex_internal(&state, req)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+pub async fn reflex_internal(state: &AppState, req: ReflexRequest) -> Result<ReflexResponse, String> {
+    let t0 = Instant::now();
+    let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 30_000));
+    let start_seq = state.ring.latest().map(|(s, _)| s.seq).unwrap_or(0);
+    let mut triggered = false;
+    let mut trigger_seq = start_seq;
+    let mut t_trigger = Instant::now();
+
+    loop {
+        if let Some((slot, metrics)) = state.ring.latest() {
+            let matched = match req.trigger.kind {
+                ReflexTriggerKind::Motion => {
+                    slot.seq > start_seq && metrics.changed_ratio >= req.trigger.min_changed_ratio
+                }
+                ReflexTriggerKind::Settle => metrics.quiet_ms >= req.trigger.quiet_ms,
+                ReflexTriggerKind::Popup => {
+                    slot.seq > start_seq && metrics.motion_state == MotionState::PopupDetected
+                }
+                ReflexTriggerKind::RegionChange => {
+                    if let Some(region) = req.trigger.region {
+                        state.ring.region_changed_since(start_seq, region)
+                    } else {
+                        slot.seq > start_seq && metrics.dirty_tiles > 0
+                    }
+                }
+                ReflexTriggerKind::WindowAppear => {
+                    if let Some(app) = &req.trigger.app {
+                        let needle = app.to_lowercase();
+                        let (_, wins) = get_cached_windows(state);
+                        wins.iter().any(|w| {
+                            w.title.to_lowercase().contains(&needle)
+                                || w.process_name.to_lowercase().contains(&needle)
+                        })
+                    } else {
+                        false
+                    }
+                }
+            };
+            if matched {
+                triggered = true;
+                trigger_seq = slot.seq;
+                t_trigger = Instant::now();
+                break;
+            }
+        }
+        if t0.elapsed() >= timeout {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(16), state.frame_notify.notified()).await;
+    }
+
+    let wait_ms = t_trigger.duration_since(t0).as_secs_f32() * 1000.0;
+    if !triggered {
+        return Ok(ReflexResponse {
+            ok: true,
+            triggered: false,
+            wait_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            reaction_ms: 0.0,
+            total_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            event_seq: trigger_seq,
+            trigger_kind: req.trigger.kind,
+            batch: None,
+            observation: None,
+        });
+    }
+
+    let batch = act_internal(
+        state,
+        ActBatchRequest {
+            steps: req.then_steps,
+            verify_change: false,
+            allow_destructive: req.allow_destructive,
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+        },
+    )
+    .await?;
+    let reaction_ms = t_trigger.elapsed().as_secs_f32() * 1000.0;
+
+    state.events.push(
+        VisualEventKind::ReflexFired,
+        trigger_seq,
+        None,
+        0.0,
+        Some(format!("reaction_ms={reaction_ms:.2}")),
+    );
+
+    let obs = if req.return_observation {
+        observe_internal(
+            state,
+            ObserveRequest {
+                mode: ObserveMode::DeltaPatch,
+                ..Default::default()
+            },
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    Ok(ReflexResponse {
+        ok: batch.ok,
+        triggered: true,
+        wait_ms,
+        reaction_ms,
+        total_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        event_seq: trigger_seq,
+        trigger_kind: req.trigger.kind,
+        batch: Some(batch),
+        observation: obs,
+    })
+}
+
+async fn handle_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    check_auth(&state, &headers, q.token.as_deref())?;
+    let since_id = q.since_id.unwrap_or(0);
+    let limit = q.limit.unwrap_or(40);
+    let events = state.events.since(since_id, limit);
+    Ok(Json(json!({
+        "ok": true,
+        "latest_id": state.events.latest_id(),
+        "events": events
+    })))
 }
 
 async fn handle_act(
@@ -439,7 +942,6 @@ pub async fn act_internal(state: &AppState, req: ActBatchRequest) -> Result<ActB
     let mut results = Vec::with_capacity(req.steps.len());
 
     for (idx, step) in req.steps.iter().enumerate() {
-        // Hardware human-takeover preemption check before every step
         let actual_cursor = state.input.get_cursor_pos();
         let esc_down = state.input.is_escape_pressed();
         if let Some(reason) = state.safety.check_takeover(actual_cursor, esc_down) {
@@ -459,7 +961,6 @@ pub async fn act_internal(state: &AppState, req: ActBatchRequest) -> Result<ActB
         let seq_before = state.ring.latest().map(|(s, _)| s.seq).unwrap_or(0);
         let op_name = step_name(step);
 
-        // Destructive combo check
         if let ActionStep::Press { combo } = step {
             if !req.allow_destructive && SafetyGuard::is_destructive_combo(combo) {
                 return Ok(ActBatchResponse {
@@ -480,7 +981,7 @@ pub async fn act_internal(state: &AppState, req: ActBatchRequest) -> Result<ActB
         let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
 
         let visual_changed = if req.verify_change && is_mutating_step(step) {
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(60), state.frame_notify.notified()).await;
             let seq_after = state.ring.latest().map(|(s, _)| s.seq).unwrap_or(0);
             let changed = seq_after > seq_before
                 && state
@@ -546,11 +1047,17 @@ pub async fn act_internal(state: &AppState, req: ActBatchRequest) -> Result<ActB
         .await;
     }
 
-    // Clear synthetic cursor anchor after batch completes so subsequent human movement isn't treated as mid-batch takeover
     state.safety.clear_synthetic_cursor();
 
     let obs = if req.return_observation {
-        observe_internal(state, ObserveRequest::default()).ok()
+        observe_internal(
+            state,
+            ObserveRequest {
+                mode: ObserveMode::Foveal,
+                ..Default::default()
+            },
+        )
+        .ok()
     } else {
         None
     };
@@ -696,14 +1203,14 @@ async fn execute_single_step(state: &AppState, step: &ActionStep) -> Result<Opti
                 None
             };
             state.input.set_clipboard_text(text)?;
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            tokio::time::sleep(Duration::from_millis(6)).await;
             state.input.press_combo("ctrl+v")?;
             if *enter {
-                tokio::time::sleep(Duration::from_millis(8)).await;
+                tokio::time::sleep(Duration::from_millis(6)).await;
                 state.input.press_combo("enter")?;
             }
             if let Some(old) = prev {
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 let _ = state.input.set_clipboard_text(&old);
             }
             Ok(None)
@@ -849,8 +1356,7 @@ async fn handle_windows(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     check_auth(&state, &headers, None)?;
-    let windows = state.a11y.list_windows();
-    let displays = state.a11y.list_displays();
+    let (displays, windows) = get_cached_windows(&state);
     Ok(Json(json!({ "ok": true, "displays": displays, "windows": windows })))
 }
 
@@ -937,47 +1443,29 @@ async fn handle_stop(
     Ok(Json(json!({ "ok": true, "stopping": true })))
 }
 
+/// Zero-re-encode MJPEG stream serving pre-encoded frames from `LiveFrameCache`.
 async fn handle_mjpeg(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Result<Response, StatusCode> {
     check_auth(&state, &headers, q.token.as_deref())?;
-    let fps = q.fps.unwrap_or(20).clamp(2, 60);
-    let scale = q.scale.unwrap_or(0.55).clamp(0.2, 1.0);
-    let quality = q.q.unwrap_or(72).clamp(35, 95);
+    let fps = q.fps.unwrap_or(30).clamp(2, 60);
     let interval = Duration::from_millis((1000 / fps) as u64);
 
     let stream = stream::unfold(state, move |st| async move {
         if st.shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let chunk = if let Some((slot, _)) = st.ring.latest() {
-            let cursor = st.input.get_cursor_pos();
-            let masks = st.safety.privacy_masks_for_windows(&st.a11y.list_windows());
-            if let Ok(rendered) = render_observation(
-                &slot,
-                &[],
-                ObserveMode::Full,
-                scale,
-                quality,
-                ImageFormat::Jpeg,
-                cursor,
-                &[],
-                false,
-                &masks,
-            ) {
-                let mut part = format!(
-                    "--machdiveframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                    rendered.bytes.len()
-                )
-                .into_bytes();
-                part.extend_from_slice(&rendered.bytes);
-                part.extend_from_slice(b"\r\n");
-                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part))
-            } else {
-                Ok(axum::body::Bytes::new())
-            }
+        let chunk = if let Some(img) = st.frame_cache.read().stream.clone() {
+            let mut part = format!(
+                "--machdiveframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                img.bytes.len()
+            )
+            .into_bytes();
+            part.extend_from_slice(&img.bytes);
+            part.extend_from_slice(b"\r\n");
+            Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part))
         } else {
             Ok(axum::body::Bytes::new())
         };
@@ -1000,29 +1488,66 @@ async fn handle_ws_live(
     Query(q): Query<TokenQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&state, &headers, q.token.as_deref())?;
-    Ok(ws.on_upgrade(move |socket| ws_live_loop(socket, state)))
+    let send_frames = q.frames.unwrap_or(0) != 0;
+    let fps = q.fps.unwrap_or(30).clamp(2, 60);
+    let delta_mode = q.mode.as_deref() == Some("delta");
+    Ok(ws.on_upgrade(move |socket| ws_live_loop(socket, state, send_frames, fps, delta_mode)))
 }
 
-async fn ws_live_loop(mut socket: WebSocket, state: Arc<AppState>) {
+async fn ws_live_loop(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    send_frames: bool,
+    fps: u32,
+    delta_mode: bool,
+) {
     let mut last_seq = 0u64;
+    let mut last_ev_id = state.events.latest_id();
+    let min_interval = Duration::from_millis((1000 / fps) as u64);
+
     loop {
         if state.shutdown.load(Ordering::Relaxed) {
             break;
         }
+        let t_loop = Instant::now();
         if let Some((slot, metrics)) = state.ring.latest() {
             if slot.seq != last_seq {
                 last_seq = slot.seq;
+                let new_events = state.events.since(last_ev_id, 16);
+                if let Some(last) = new_events.last() {
+                    last_ev_id = last.id;
+                }
                 let payload = json!({
                     "type": "telemetry",
                     "motion": metrics,
                     "cursor": state.input.get_cursor_pos(),
+                    "events": new_events,
                 });
                 if socket.send(Message::Text(payload.to_string())).await.is_err() {
                     break;
                 }
+                if send_frames {
+                    let cached_opt = {
+                        let fc = state.frame_cache.read();
+                        if delta_mode {
+                            fc.delta_patch.clone()
+                        } else {
+                            fc.stream.clone()
+                        }
+                    };
+                    if let Some(img) = cached_opt {
+                        if socket.send(Message::Binary((*img.bytes).clone())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
-        tokio::time::sleep(Duration::from_millis(33)).await;
+
+        let elapsed = t_loop.elapsed();
+        if elapsed < min_interval {
+            let _ = tokio::time::timeout(min_interval - elapsed, state.frame_notify.notified()).await;
+        }
     }
 }
 
@@ -1088,7 +1613,9 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: Value) -> Result<V
                 "active_window": resp.active_window,
                 "elements": resp.elements,
                 "redacted_windows": resp.redacted_windows,
-                "encode_ms": resp.encode_ms
+                "encode_ms": resp.encode_ms,
+                "cache_hit": resp.cache_hit,
+                "recent_events": resp.recent_events
             });
             content.push(json!({ "type": "text", "text": serde_json::to_string(&summary).unwrap_or_default() }));
             Ok(json!({ "content": content }))
@@ -1107,7 +1634,8 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: Value) -> Result<V
             }))
         }
         "machdive_act" => {
-            let req: ActBatchRequest = serde_json::from_value(args).map_err(|e| format!("invalid act args: {e}"))?;
+            let req: ActBatchRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid act args: {e}"))?;
             let resp = act_internal(state, req).await?;
             let mut content = Vec::new();
             if let Some(obs) = &resp.observation {
@@ -1132,6 +1660,25 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: Value) -> Result<V
             }));
             Ok(json!({ "content": content }))
         }
+        "machdive_reflex" => {
+            let req: ReflexRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid reflex args: {e}"))?;
+            let resp = reflex_internal(state, req).await?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&resp).unwrap_or_default() }]
+            }))
+        }
+        "machdive_events" => {
+            let since_id = args["since_id"].as_u64().unwrap_or(0);
+            let limit = args["limit"].as_u64().unwrap_or(40) as usize;
+            let events = state.events.since(since_id, limit);
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&json!({
+                    "latest_id": state.events.latest_id(),
+                    "events": events
+                })).unwrap_or_default() }]
+            }))
+        }
         "machdive_clip" => {
             let req: ClipRequest = serde_json::from_value(args).unwrap_or(ClipRequest {
                 seconds: 2.0,
@@ -1147,8 +1694,7 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: Value) -> Result<V
         "machdive_windows" => {
             let include_elements = args["include_elements"].as_bool().unwrap_or(false);
             let app_filter = args["app_filter"].as_str();
-            let windows = state.a11y.list_windows();
-            let displays = state.a11y.list_displays();
+            let (displays, windows) = get_cached_windows(state);
             let elements = if include_elements {
                 state.a11y.list_elements(app_filter, 50)
             } else {

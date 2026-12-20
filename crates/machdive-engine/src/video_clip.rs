@@ -1,3 +1,4 @@
+use machdive_core::compositor::downscale_bgra_half;
 use machdive_core::protocol::ClipResponse;
 use machdive_core::ring_buffer::FrameSlot;
 use std::io::Write;
@@ -27,8 +28,14 @@ pub fn encode_ring_clip(
         return Err("Video ring buffer has no frames yet".to_string());
     }
     let t0 = Instant::now();
-    let width = frames[0].width;
-    let height = frames[0].height;
+    let src_w = frames[0].width;
+    let src_h = frames[0].height;
+    let should_half = src_w > 1280;
+    let (width, height) = if should_half {
+        ((src_w / 2).max(2) & !1, (src_h / 2).max(2) & !1)
+    } else {
+        (src_w, src_h)
+    };
     let fps = fps.clamp(5, 60);
 
     let target_path: PathBuf = match out_path {
@@ -89,8 +96,13 @@ pub fn encode_ring_clip(
 
         if let Some(mut stdin) = child.stdin.take() {
             for frame in frames {
-                if frame.width == width && frame.height == height {
-                    if stdin.write_all(&frame.bgra).is_err() {
+                if frame.width == src_w && frame.height == src_h {
+                    if should_half {
+                        let (half, _, _) = downscale_bgra_half(&frame.bgra, src_w, src_h);
+                        if stdin.write_all(&half).is_err() {
+                            break;
+                        }
+                    } else if stdin.write_all(&frame.bgra).is_err() {
                         break;
                     }
                 }
