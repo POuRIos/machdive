@@ -59,28 +59,20 @@ def stats_summary(vals: List[float]) -> Dict[str, float]:
 
 
 def collect_environment_manifest() -> Dict[str, Any]:
-    env: Dict[str, Any] = {
-        "os": platform.platform(),
-        "python": platform.python_version(),
-        "cpu_count": os.cpu_count(),
+    """Collects device-agnostic pipeline and encoder parameters (no personal hardware specs)."""
+    if sys.platform == "win32":
+        family = "windows"
+    elif sys.platform == "darwin":
+        family = "macos"
+    else:
+        family = "linux"
+    return {
+        "platform_family": family,
         "jpeg_cache_quality": 78,
         "jpeg_stream_scale": 0.5,
         "jpeg_stream_quality": 68,
         "jpeg_foveal_scale": 0.55,
     }
-    if sys.platform == "win32":
-        ps_cmd = (
-            "$cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
-            "$ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2); "
-            "$gpus = @((Get-CimInstance Win32_VideoController).Name); "
-            "@{ cpu = $cpu; ram_gb = $ram; gpus = $gpus } | ConvertTo-Json -Compress"
-        )
-        try:
-            out = subprocess.check_output(["powershell", "-NoProfile", "-Command", ps_cmd], text=True, timeout=10)
-            env.update(json.loads(out.strip()))
-        except Exception:
-            pass
-    return env
 
 
 async def measure_ws_live_video(ws_url: str, ws_headers: Dict[str, str], duration_s: float = 2.0) -> Dict[str, Any]:
@@ -139,8 +131,8 @@ def main() -> int:
         "version": "2.1.0",
         "platform": sys.platform,
         "environment": collect_environment_manifest(),
-        "native_binary": str(native_bin),
-        "agent_desktop_binary": ad_bin,
+        "native_binary": native_bin.name,
+        "agent_desktop_binary": Path(ad_bin).name if ad_bin else None,
         "suites": {},
     }
 

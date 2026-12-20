@@ -45,7 +45,7 @@ Every metric below was measured live on Windows `1920x1080` (`Rust 1.100`, `Pyth
 </p>
 
 ## What Changed in v2.0.0 ("HyperLive")
-- **Persistent `Windows.Graphics.Capture` (`wgc_gpu_60fps`) Free-Threaded Pool:** Replaces the `33 ms` GDI fallback on Optimus dual-GPU laptops with native **`16.3 ms` (60 FPS)** GPU capture.
+- **Persistent `Windows.Graphics.Capture` (`wgc_gpu_60fps`) Free-Threaded Pool:** Automatically adapts across single-GPU, multi-GPU, and CPU-only systems (`WGC -> DXGI -> GDI` on Windows; native macOS/Linux backends; `NVENC -> QSV -> libx264` fallback), replacing `33 ms` GDI fallback with native **`~16 ms` (60 FPS)** capture where supported.
 - **Background `LiveFrameCache` & `WindowCache`:** Pre-encodes `delta_patch`, `foveal`, and `stream` JPEGs in RAM once per dirty frame (`30/30` cache hits in `2.72 ms`) and refreshes windows asynchronously (`1.74 ms`).
 - **New `delta_patch` Observation Mode:** 1:1 native-resolution crop of only the changed region (`17.8 KB`, **`-94.6%`** payload vs full 1080p PNG).
 - **Live Optical Event Timeline (`machdive_events`):** Tracks `window_focus_changed`, `popup_appeared`, `region_mutated`, `motion_started`, `ui_settled`, and `reflex_fired` continuously.

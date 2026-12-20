@@ -1,7 +1,7 @@
 {
   "platform": "win32",
-  "native_binary": "C:\\Users\\Pouria Omidi\\.gemini\\antigravity\\scratch\\machdive\\target\\x86_64-pc-windows-gnullvm\\release\\machdive.exe",
-  "agent_desktop_binary": "C:\\Users\\Pouria Omidi\\AppData\\Roaming\\npm\\node_modules\\agent-desktop\\bin\\agent-desktop-win32-x64.exe",
+  "native_binary": "machdive.exe",
+  "agent_desktop_binary": "agent-desktop.exe",
   "suites": {
     "native_capture_60frames": {
       "avg_capture_ms": 33.03590393066406,

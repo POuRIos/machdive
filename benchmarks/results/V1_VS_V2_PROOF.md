@@ -1,16 +1,14 @@
 # MachDive v1.0.0 vs v2.1.0 — Verified Benchmark Report
 
-## Test Environment & Encoder Configuration
-- **OS:** `Windows-10-10.0.19045-SP0`
-- **CPU / Cores:** `Intel(R) Core(TM) i7-6820HQ CPU @ 2.70GHz` (8 logical cores)
-- **RAM:** `15.85 GB`
-- **GPUs:** `Intel(R) HD Graphics 530, NVIDIA Quadro M1200`
+## Pipeline & Encoder Configuration (Device-Agnostic)
+- **Platform Family:** `windows`
 - **Display Resolution:** `1920x1080`
 - **v1.0.0 Backend:** `gdi_bitblt_dib`
 - **v2.1.0 Backend:** `wgc_gpu_60fps` (ingress privacy redaction enabled on every frame)
 - **Ring Buffer Budget:** `60 frames` (`245.21 MB` live)
 - **JPEG Stream Settings:** `scale=0.5`, `quality=68`
 - **H.264 Clip Encoder:** `h264_nvenc` at **`960x540`** (downscaled from `1920x1080`)
+- **Cross-Device Portability:** Automatically selects the best available capture backend (`WGC -> DXGI -> GDI` on Windows; native macOS/Linux backends) and H.264 encoder (`NVENC -> QSV -> libx264`).
 
 ## Honest Pipeline Breakdown (Capture vs Processing vs Encoding vs WebSocket)
 Capture FPS is NOT end-to-end streaming FPS. Each stage is measured separately:
