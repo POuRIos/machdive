@@ -311,9 +311,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .map_err(|e| format!("bind 127.0.0.1:{} failed: {e}", cfg.port))?;
     let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let now = chrono::Utc::now();
-    let expires_at = now + chrono::Duration::seconds(ttl_secs as i64);
-    let max_expires_at = now + chrono::Duration::seconds(max_session_secs as i64);
+    let now_s = session::now_epoch_secs();
+    let expires_at = session::format_utc_rfc3339(now_s.saturating_add(ttl_secs));
+    let max_expires_at = session::format_utc_rfc3339(now_s.saturating_add(max_session_secs));
     let session_info = session::SessionInfo {
         pid: std::process::id(),
         port: actual_port,
@@ -324,9 +324,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             operator: op_token,
         },
         refresh_token,
-        started_at: now.to_rfc3339(),
-        expires_at: expires_at.to_rfc3339(),
-        max_session_expires_at: max_expires_at.to_rfc3339(),
+        started_at: session::format_utc_rfc3339(now_s),
+        expires_at,
+        max_session_expires_at: max_expires_at,
         ttl_seconds: ttl_secs,
         privacy_mode: cfg.privacy_mode.as_str().to_string(),
         backend: backend_name.clone(),

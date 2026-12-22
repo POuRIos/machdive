@@ -2,7 +2,8 @@ use crate::daemon::actions::{act_internal, act_requires_capture, step_name, ActV
 use crate::daemon::pipeline::get_cached_windows;
 use crate::daemon::reflex::reflex_internal;
 use crate::daemon::session::{
-    new_random_token, now_epoch_ms, write_session_file_secure, SessionInfo, SessionTokens,
+    format_utc_rfc3339, new_random_token, now_epoch_ms, now_epoch_secs, write_session_file_secure,
+    SessionInfo, SessionTokens,
 };
 use crate::daemon::{ensure_capture_active, AppState, StreamQuery, STALE_FRAME_MS};
 use crate::video_clip::encode_ring_clip;
@@ -205,10 +206,10 @@ pub async fn handle_session_refresh(
         }
     };
 
-    let now = chrono::Utc::now();
-    let expires_at = now + chrono::Duration::seconds(rem as i64);
+    let now_s = now_epoch_secs();
+    let expires_at = format_utc_rfc3339(now_s.saturating_add(rem));
     let max_exp =
-        now + chrono::Duration::seconds(state.tokens.max_session_expires_in_secs() as i64);
+        format_utc_rfc3339(now_s.saturating_add(state.tokens.max_session_expires_in_secs()));
     let session = SessionInfo {
         pid: std::process::id(),
         port: state.port,
@@ -219,9 +220,9 @@ pub async fn handle_session_refresh(
             operator: op.clone(),
         },
         refresh_token: new_ref.clone(),
-        started_at: now.to_rfc3339(),
-        expires_at: expires_at.to_rfc3339(),
-        max_session_expires_at: max_exp.to_rfc3339(),
+        started_at: format_utc_rfc3339(now_s),
+        expires_at,
+        max_session_expires_at: max_exp,
         ttl_seconds: state.tokens.ttl_secs(),
         privacy_mode: state.safety.privacy_mode().as_str().to_string(),
         backend: state.backend_name.clone(),
@@ -266,10 +267,10 @@ pub async fn handle_session_rotate(
         .tokens
         .rotate(obs.clone(), op.clone(), adm.clone(), new_ref.clone(), ttl);
 
-    let now = chrono::Utc::now();
-    let expires_at = now + chrono::Duration::seconds(ttl as i64);
+    let now_s = now_epoch_secs();
+    let expires_at = format_utc_rfc3339(now_s.saturating_add(ttl));
     let max_exp =
-        now + chrono::Duration::seconds(state.tokens.max_session_expires_in_secs() as i64);
+        format_utc_rfc3339(now_s.saturating_add(state.tokens.max_session_expires_in_secs()));
     let session = SessionInfo {
         pid: std::process::id(),
         port: state.port,
@@ -280,9 +281,9 @@ pub async fn handle_session_rotate(
             operator: op,
         },
         refresh_token: new_ref,
-        started_at: now.to_rfc3339(),
-        expires_at: expires_at.to_rfc3339(),
-        max_session_expires_at: max_exp.to_rfc3339(),
+        started_at: format_utc_rfc3339(now_s),
+        expires_at,
+        max_session_expires_at: max_exp,
         ttl_seconds: ttl,
         privacy_mode: state.safety.privacy_mode().as_str().to_string(),
         backend: state.backend_name.clone(),

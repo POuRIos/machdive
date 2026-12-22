@@ -135,10 +135,12 @@ pub fn create_capture_backend_with_options(
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = opts.hide_wgc_border;
         Ok(Box::new(macos::MacCapturer::new(opts.display_index)?))
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = opts.hide_wgc_border;
         Ok(Box::new(linux::LinuxCapturer::new(opts.display_index)?))
     }
 }

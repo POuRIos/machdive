@@ -16,22 +16,21 @@ struct SecureTempGuard(PathBuf);
 
 impl Drop for SecureTempGuard {
     fn drop(&mut self) {
-        if let Ok(meta) = fs::metadata(&self.0) {
-            let len = meta.len().min(64 * 1024 * 1024) as usize;
-            if len > 0 {
-                if let Ok(mut f) = OpenOptions::new().write(true).open(&self.0) {
-                    let mut zeros = vec![0u8; len.min(64 * 1024)];
-                    let mut rem = len;
-                    while rem > 0 {
-                        let chunk = rem.min(zeros.len());
-                        if f.write_all(&zeros[..chunk]).is_err() {
-                            break;
-                        }
-                        rem -= chunk;
-                    }
-                    zeroize_bytes(&mut zeros);
+        if let Ok(mut f) = OpenOptions::new().write(true).open(&self.0) {
+            let len = f
+                .metadata()
+                .map(|m| m.len().min(64 * 1024 * 1024) as usize)
+                .unwrap_or(0);
+            let mut zeros = vec![0u8; len.min(64 * 1024)];
+            let mut rem = len;
+            while rem > 0 {
+                let chunk = rem.min(zeros.len());
+                if f.write_all(&zeros[..chunk]).is_err() {
+                    break;
                 }
+                rem -= chunk;
             }
+            zeroize_bytes(&mut zeros);
         }
         let _ = fs::remove_file(&self.0);
     }
@@ -115,6 +114,7 @@ impl CaptureBackend for MacCapturer {
     }
 }
 
+#[derive(Default)]
 pub struct MacInput;
 
 impl MacInput {
@@ -184,6 +184,7 @@ impl InputBackend for MacInput {
     fn release_all_held(&self) {}
 }
 
+#[derive(Default)]
 pub struct MacA11y;
 
 impl MacA11y {

@@ -15,7 +15,6 @@ path = "src/main.rs"
 machdive-core = { path = "../machdive-core" }
 axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
