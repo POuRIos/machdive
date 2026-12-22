@@ -75,7 +75,9 @@ pub struct SafetyGuard {
     emergency_stop: AtomicBool,
     batch_active: AtomicBool,
     hardware_hooks_active: AtomicBool,
+    hardware_hooks_degraded: AtomicBool,
     workstation_locked: AtomicBool,
+    audit_degraded: AtomicBool,
     inner: RwLock<SafetyInner>,
 }
 
@@ -89,6 +91,9 @@ struct SafetyInner {
     privacy_allowlist: Vec<String>,
     recent_masks: Vec<(Rect, Instant)>,
     last_takeover_reason: Option<String>,
+    hardware_hooks_error: Option<String>,
+    workstation_lock_state: String,
+    audit_write_errors: u64,
     launch_allowlist: Vec<String>,
 }
 
@@ -128,7 +133,9 @@ impl SafetyGuard {
             emergency_stop: AtomicBool::new(false),
             batch_active: AtomicBool::new(false),
             hardware_hooks_active: AtomicBool::new(false),
+            hardware_hooks_degraded: AtomicBool::new(false),
             workstation_locked: AtomicBool::new(false),
+            audit_degraded: AtomicBool::new(false),
             inner: RwLock::new(SafetyInner {
                 paused_by_human: false,
                 manual_pause: false,
@@ -139,6 +146,9 @@ impl SafetyGuard {
                 privacy_allowlist: allowlist,
                 recent_masks: Vec::new(),
                 last_takeover_reason: None,
+                hardware_hooks_error: None,
+                workstation_lock_state: "unknown".to_string(),
+                audit_write_errors: 0,
                 launch_allowlist,
             }),
         }
@@ -152,8 +162,34 @@ impl SafetyGuard {
         self.hardware_hooks_active.store(active, Ordering::Release);
     }
 
+    pub fn set_hardware_hooks_status(&self, active: bool, degraded: bool, error: Option<String>) {
+        self.hardware_hooks_active.store(active, Ordering::Release);
+        self.hardware_hooks_degraded
+            .store(degraded, Ordering::Release);
+        self.inner.write().hardware_hooks_error = error;
+    }
+
+    pub fn is_hardware_hooks_degraded(&self) -> bool {
+        self.hardware_hooks_degraded.load(Ordering::Acquire)
+    }
+
     pub fn set_workstation_locked(&self, locked: bool) {
         self.workstation_locked.store(locked, Ordering::Release);
+        self.inner.write().workstation_lock_state = if locked {
+            "locked".to_string()
+        } else {
+            "unlocked".to_string()
+        };
+    }
+
+    pub fn set_workstation_lock_state(&self, state: &str, locked: bool) {
+        self.workstation_locked.store(locked, Ordering::Release);
+        self.inner.write().workstation_lock_state = state.to_string();
+    }
+
+    pub fn set_audit_sink_health(&self, degraded: bool, write_errors: u64) {
+        self.audit_degraded.store(degraded, Ordering::Release);
+        self.inner.write().audit_write_errors = write_errors;
     }
 
     pub fn is_workstation_locked(&self) -> bool {
@@ -266,6 +302,15 @@ impl SafetyGuard {
 
     pub fn state_with_approvals(&self, pending_approvals: usize) -> SafetyState {
         let inner = self.inner.read();
+        let hooks_active = self.hardware_hooks_active.load(Ordering::Acquire);
+        let hooks_degraded = self.hardware_hooks_degraded.load(Ordering::Acquire);
+        let audit_degraded = self.audit_degraded.load(Ordering::Acquire);
+        let lock_unknown = inner.workstation_lock_state == "unknown";
+        let security_posture = if hooks_degraded || audit_degraded || lock_unknown {
+            "degraded"
+        } else {
+            "hardened"
+        };
         SafetyState {
             paused_by_human: inner.paused_by_human,
             manual_pause: inner.manual_pause,
@@ -276,8 +321,14 @@ impl SafetyGuard {
             last_takeover_reason: inner.last_takeover_reason.clone(),
             emergency_stop_active: self.is_stopped(),
             launch_allowlist: inner.launch_allowlist.clone(),
-            hardware_hooks_active: self.hardware_hooks_active.load(Ordering::Acquire),
+            hardware_hooks_active: hooks_active,
+            hardware_hooks_degraded: hooks_degraded,
+            hardware_hooks_error: inner.hardware_hooks_error.clone(),
             workstation_locked: self.workstation_locked.load(Ordering::Acquire),
+            workstation_lock_state: inner.workstation_lock_state.clone(),
+            audit_degraded,
+            audit_write_errors: inner.audit_write_errors,
+            security_posture: security_posture.to_string(),
             pending_approvals,
         }
     }

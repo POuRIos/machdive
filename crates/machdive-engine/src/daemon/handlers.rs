@@ -1,4 +1,7 @@
-use crate::daemon::actions::{act_internal, act_requires_capture, step_name, ActValidationError};
+use crate::daemon::actions::{
+    act_internal, act_requires_capture, preview_action_steps, summarize_approval_steps,
+    ActValidationError,
+};
 use crate::daemon::pipeline::get_cached_windows;
 use crate::daemon::reflex::reflex_internal;
 use crate::daemon::session::{
@@ -332,26 +335,31 @@ pub async fn handle_status(
 pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
     let cap_active = state.capture_active.load(Ordering::Acquire);
     let latest = state.ring.latest();
-    let (sw, sh, fps, cap_ms, diff_ms) = match latest {
+    let (sw, sh, origin, fps, cap_ms, diff_ms) = match latest {
         Some((slot, m)) => (
             slot.width,
             slot.height,
+            (slot.origin_x, slot.origin_y),
             if cap_active { m.fps } else { 0.0 },
             m.capture_ms,
             m.diff_ms,
         ),
         None => {
             let wc = state.window_cache.read();
-            let (dw, dh) = wc
+            let (dw, dh, ox, oy) = wc
                 .displays
                 .iter()
                 .find(|d| d.is_primary)
                 .or_else(|| wc.displays.first())
-                .map(|d| (d.width, d.height))
-                .unwrap_or((0, 0));
-            (dw, dh, 0.0, 0.0, 0.0)
+                .map(|d| (d.width, d.height, d.origin_x, d.origin_y))
+                .unwrap_or((0, 0, 0, 0));
+            (dw, dh, (ox, oy), 0.0, 0.0, 0.0)
         }
     };
+    let sink = state.audit.sink_status();
+    state
+        .safety
+        .set_audit_sink_health(sink.degraded, sink.write_errors);
     let last_act = state.last_capture_activity_ms.load(Ordering::Acquire);
     let idle_seconds = if last_act == 0 {
         0.0
@@ -386,6 +394,9 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
         last_wake_ms: *state.last_wake_ms.read(),
         wgc_border_hidden: state.wgc_border_hidden.load(Ordering::Acquire),
         audit_events_count: state.audit.len(),
+        audit_degraded: sink.degraded,
+        audit_write_errors: sink.write_errors,
+        capture_origin: origin,
         hud_enabled: state.hud.is_enabled(),
         safety: state
             .safety
@@ -402,9 +413,13 @@ pub async fn handle_audit(
     let since_id = q.since_id.unwrap_or(0);
     let limit = q.limit.unwrap_or(50).clamp(1, 512);
     let entries = state.audit.since(since_id, limit);
+    let sink = state.audit.sink_status();
     Ok(Json(json!({
         "ok": true,
         "latest_id": state.audit.latest_id(),
+        "audit_degraded": sink.degraded,
+        "audit_write_errors": sink.write_errors,
+        "audit_sink": sink,
         "entries": entries
     })))
 }
@@ -445,19 +460,15 @@ pub async fn handle_approval_request(
             .into_response();
     }
     let steps_hash = steps_fingerprint(&req.steps);
-    let summary = req
-        .steps
-        .iter()
-        .take(5)
-        .map(step_name)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let steps_preview = preview_action_steps(&req.steps);
+    let summary = summarize_approval_steps(&steps_preview);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     match state.approvals.request(
         req_id.clone(),
-        steps_hash,
-        summary.clone(),
+        steps_hash.clone(),
+        summary,
         req.reason,
+        steps_preview,
         req.ttl_secs.unwrap_or(60),
     ) {
         Ok(view) => {
@@ -465,7 +476,11 @@ pub async fn handle_approval_request(
                 AuditCategory::Approval,
                 role.as_str(),
                 "requested",
-                format!("id={req_id} ops={summary}"),
+                format!(
+                    "id={req_id} steps={} hash={}",
+                    view.step_count,
+                    &steps_hash[..12]
+                ),
             );
             Json(json!({ "ok": true, "approval": view })).into_response()
         }
@@ -638,6 +653,7 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
             processing_ms: latest.processing_ms,
             stale: latest_age_ms > STALE_FRAME_MS,
             recent_events,
+            capture_origin: (latest.origin_x, latest.origin_y),
         });
     }
 
@@ -684,6 +700,7 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
                     processing_ms: c.processing_ms,
                     stale: age_ms > STALE_FRAME_MS,
                     recent_events,
+                    capture_origin: (latest.origin_x, latest.origin_y),
                 });
             }
         }
@@ -751,6 +768,7 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         processing_ms: latest.processing_ms,
         stale: latest_age_ms > STALE_FRAME_MS,
         recent_events,
+        capture_origin: (latest.origin_x, latest.origin_y),
     })
 }
 

@@ -76,6 +76,8 @@ impl A11yBackend for WindowsA11y {
                     name,
                     width: w,
                     height: h,
+                    origin_x: r.left,
+                    origin_y: r.top,
                     scale_factor: 1.0,
                     is_primary: (mi.monitorInfo.dwFlags & 1) != 0,
                 });

@@ -6,7 +6,7 @@ use machdive_core::protocol::{
     WatchEvent, WatchRequest,
 };
 use machdive_core::safety::SafetyGuard;
-use machdive_core::security::{steps_fingerprint, Role};
+use machdive_core::security::{steps_fingerprint, ApprovalStepPreview, Role};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -255,6 +255,23 @@ pub fn validate_batch_steps(
         return Err(ActValidationError::Forbidden(
             "Launch step could not be verified".to_string(),
         ));
+    }
+
+    // When hardware safety hooks are degraded, fallback GetAsyncKeyState cannot distinguish
+    // synthetic Escape from physical Escape, so block non-Admin synthetic escape injection.
+    if state.safety.is_hardware_hooks_degraded() && role != Role::Admin {
+        let injects_esc = req.steps.iter().any(|s| match s {
+            ActionStep::Press { combo } => combo
+                .split('+')
+                .any(|k| SafetyGuard::canonical_key(k) == "escape"),
+            ActionStep::KeyDown { key } => SafetyGuard::canonical_key(key) == "escape",
+            _ => false,
+        });
+        if injects_esc {
+            return Err(ActValidationError::Forbidden(
+                "Synthetic Escape blocked while hardware safety hooks are degraded".to_string(),
+            ));
+        }
     }
 
     Ok(resolved_launches)
@@ -688,6 +705,237 @@ async fn execute_single_step(
             state.hud.clear();
             Ok(None)
         }
+    }
+}
+
+fn truncate_preview_text(raw: &str, max_chars: usize) -> (String, usize, bool) {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        (raw.to_string(), total, false)
+    } else {
+        (raw.chars().take(max_chars).collect(), total, true)
+    }
+}
+
+/// Builds a complete, structured, immutable preview of every action step for human Admins.
+pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
+    let mut held_keys: Vec<String> = Vec::new();
+    let mut out = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let op = step_name(step);
+        let (sensitive, summary, details) = match step {
+            ActionStep::Focus { app } => (
+                false,
+                format!("focus app={app:?}"),
+                serde_json::json!({ "app": app }),
+            ),
+            ActionStep::Launch { command, args } => (
+                true,
+                format!("launch command={command:?} args={args:?}"),
+                serde_json::json!({ "command": command, "args": args }),
+            ),
+            ActionStep::Minimize { app } => (
+                false,
+                format!("minimize app={app:?}"),
+                serde_json::json!({ "app": app }),
+            ),
+            ActionStep::Maximize { app } => (
+                false,
+                format!("maximize app={app:?}"),
+                serde_json::json!({ "app": app }),
+            ),
+            ActionStep::Restore { app } => (
+                false,
+                format!("restore app={app:?}"),
+                serde_json::json!({ "app": app }),
+            ),
+            ActionStep::CloseWindow { app } => (
+                true,
+                format!("close_window app={app:?}"),
+                serde_json::json!({ "app": app }),
+            ),
+            ActionStep::Move { x, y, smooth_ms } => (
+                false,
+                format!("move ({x}, {y}) smooth_ms={smooth_ms}"),
+                serde_json::json!({ "x": x, "y": y, "smooth_ms": smooth_ms }),
+            ),
+            ActionStep::Hover { x, y, duration_ms } => (
+                false,
+                format!("hover ({x}, {y}) duration_ms={duration_ms}"),
+                serde_json::json!({ "x": x, "y": y, "duration_ms": duration_ms }),
+            ),
+            ActionStep::Click { x, y } => (
+                false,
+                format!("click ({x}, {y})"),
+                serde_json::json!({ "x": x, "y": y }),
+            ),
+            ActionStep::RClick { x, y } => (
+                false,
+                format!("rclick ({x}, {y})"),
+                serde_json::json!({ "x": x, "y": y }),
+            ),
+            ActionStep::DblClick { x, y } => (
+                false,
+                format!("dblclick ({x}, {y})"),
+                serde_json::json!({ "x": x, "y": y }),
+            ),
+            ActionStep::TripleClick { x, y } => (
+                false,
+                format!("triple_click ({x}, {y})"),
+                serde_json::json!({ "x": x, "y": y }),
+            ),
+            ActionStep::MouseDown { x, y, button } => (
+                false,
+                format!("mouse_down ({x}, {y}) button={button}"),
+                serde_json::json!({ "x": x, "y": y, "button": button }),
+            ),
+            ActionStep::MouseUp { x, y, button } => (
+                false,
+                format!("mouse_up ({x}, {y}) button={button}"),
+                serde_json::json!({ "x": x, "y": y, "button": button }),
+            ),
+            ActionStep::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                duration_ms,
+            } => (
+                false,
+                format!("drag ({from_x}, {from_y}) -> ({to_x}, {to_y}) duration_ms={duration_ms}"),
+                serde_json::json!({
+                    "from_x": from_x, "from_y": from_y,
+                    "to_x": to_x, "to_y": to_y,
+                    "duration_ms": duration_ms
+                }),
+            ),
+            ActionStep::Scroll { x, y, delta } => (
+                false,
+                format!("scroll ({x}, {y}) delta={delta}"),
+                serde_json::json!({ "x": x, "y": y, "delta": delta }),
+            ),
+            ActionStep::Type { text, enter } => {
+                let (shown, text_len, truncated) = truncate_preview_text(text, 2048);
+                (
+                    true,
+                    format!("type text={shown:?} enter={enter}"),
+                    serde_json::json!({
+                        "text": shown,
+                        "text_len": text_len,
+                        "truncated": truncated,
+                        "enter": enter
+                    }),
+                )
+            }
+            ActionStep::Paste {
+                text,
+                enter,
+                restore_clipboard,
+            } => {
+                let (shown, text_len, truncated) = truncate_preview_text(text, 2048);
+                (
+                    true,
+                    format!("paste text={shown:?} enter={enter}"),
+                    serde_json::json!({
+                        "text": shown,
+                        "text_len": text_len,
+                        "truncated": truncated,
+                        "enter": enter,
+                        "restore_clipboard": restore_clipboard
+                    }),
+                )
+            }
+            ActionStep::Press { combo } => {
+                let destructive = SafetyGuard::is_destructive_combo(combo)
+                    || SafetyGuard::is_destructive_with_held(&held_keys, combo);
+                (
+                    destructive,
+                    format!("press combo={combo:?}"),
+                    serde_json::json!({ "combo": combo, "held_keys": held_keys, "destructive": destructive }),
+                )
+            }
+            ActionStep::KeyDown { key } => {
+                let destructive = SafetyGuard::is_destructive_with_held(&held_keys, key);
+                let ck = SafetyGuard::canonical_key(key);
+                if !held_keys.contains(&ck) {
+                    held_keys.push(ck);
+                }
+                (
+                    destructive,
+                    format!("key_down key={key:?}"),
+                    serde_json::json!({ "key": key, "destructive": destructive }),
+                )
+            }
+            ActionStep::KeyUp { key } => {
+                let ck = SafetyGuard::canonical_key(key);
+                held_keys.retain(|k| k != &ck);
+                (
+                    false,
+                    format!("key_up key={key:?}"),
+                    serde_json::json!({ "key": key }),
+                )
+            }
+            ActionStep::WaitMotion { timeout_ms } => (
+                false,
+                format!("wait_motion timeout_ms={timeout_ms}"),
+                serde_json::json!({ "timeout_ms": timeout_ms }),
+            ),
+            ActionStep::WaitSettle {
+                quiet_ms,
+                timeout_ms,
+            } => (
+                false,
+                format!("wait_settle quiet_ms={quiet_ms} timeout_ms={timeout_ms}"),
+                serde_json::json!({ "quiet_ms": quiet_ms, "timeout_ms": timeout_ms }),
+            ),
+            ActionStep::WaitRegionChange { region, timeout_ms } => (
+                false,
+                format!(
+                    "wait_region_change ({},{},{},{}) timeout_ms={timeout_ms}",
+                    region.x, region.y, region.w, region.h
+                ),
+                serde_json::json!({ "region": region, "timeout_ms": timeout_ms }),
+            ),
+            ActionStep::Sleep { ms } => (
+                false,
+                format!("sleep ms={ms}"),
+                serde_json::json!({ "ms": ms }),
+            ),
+            ActionStep::HudAnnotate {
+                rect,
+                label,
+                color,
+                ttl_ms,
+            } => (
+                false,
+                format!("hud_annotate label={label:?}"),
+                serde_json::json!({ "rect": rect, "label": label, "color": color, "ttl_ms": ttl_ms }),
+            ),
+            ActionStep::HudClear => (false, "hud_clear".to_string(), serde_json::json!({})),
+        };
+        out.push(ApprovalStepPreview {
+            index,
+            op,
+            sensitive,
+            summary,
+            details,
+        });
+    }
+    out
+}
+
+pub fn summarize_approval_steps(previews: &[ApprovalStepPreview]) -> String {
+    let joined = previews
+        .iter()
+        .map(|p| p.summary.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.chars().count() <= 240 {
+        joined
+    } else {
+        let mut s: String = joined.chars().take(237).collect();
+        s.push_str("...");
+        s
     }
 }
 

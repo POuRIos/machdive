@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v3.0.0."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v3.1.0."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive client for MachDive v3.0.0 (Sentinel).
+    """Persistent HTTP/1.1 keep-alive client for MachDive v3.1.0 (Sentinel Hardened).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.

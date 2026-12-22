@@ -1,7 +1,9 @@
 use machdive_core::protocol::ClipResponse;
 use machdive_core::ring_buffer::FrameSlot;
+use machdive_core::security::is_reparse_or_symlink;
+use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -62,9 +64,22 @@ pub fn encode_ring_clip(
     let fps = fps.clamp(5, 60);
     let redacted_frames = frames.iter().filter(|f| f.redacted_windows > 0).count();
 
-    if let Some(parent) = target_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if is_reparse_or_symlink(&target_path) {
+        return Err("Refusing to write clip to a symlink or reparse point".to_string());
     }
+
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("create clip dir failed: {e}"))?;
+    let staging_path = parent.join(format!(
+        ".machdive_clip_tmp_{}.mp4",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let staging_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging_path)
+        .map_err(|e| format!("create clip staging file failed: {e}"))?;
+    drop(staging_file);
 
     let mut scratch = if should_half {
         vec![0u8; (width as usize) * (height as usize) * 4]
@@ -107,7 +122,7 @@ pub fn encode_ring_clip(
         ]);
         cmd.args(&extra_args);
         cmd.args(["-movflags", "+faststart"]);
-        cmd.arg(&target_path);
+        cmd.arg(&staging_path);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -158,6 +173,17 @@ pub fn encode_ring_clip(
         };
 
         if output.status.success() {
+            if is_reparse_or_symlink(&target_path) {
+                let _ = std::fs::remove_file(&staging_path);
+                return Err("Refusing to replace a symlink or reparse point".to_string());
+            }
+            if let Err(e) = std::fs::rename(&staging_path, &target_path) {
+                let _ = std::fs::remove_file(&target_path);
+                if let Err(e2) = std::fs::rename(&staging_path, &target_path) {
+                    let _ = std::fs::remove_file(&staging_path);
+                    return Err(format!("Failed to finalize clip output ({e}; {e2})"));
+                }
+            }
             let bytes = std::fs::metadata(&target_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -181,5 +207,6 @@ pub fn encode_ring_clip(
         }
     }
 
+    let _ = std::fs::remove_file(&staging_path);
     Err(format!("All FFmpeg H.264 encoders failed: {last_err}"))
 }

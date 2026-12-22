@@ -108,6 +108,8 @@ impl CaptureBackend for MacCapturer {
         Ok(CaptureOutcome::Frame {
             width: self.width,
             height: self.height,
+            origin_x: 0,
+            origin_y: 0,
             bgra,
             backend: "macos_experimental_screencapture",
         })
@@ -200,6 +202,8 @@ impl A11yBackend for MacA11y {
             name: "Main Display".to_string(),
             width: 1920,
             height: 1080,
+            origin_x: 0,
+            origin_y: 0,
             scale_factor: 2.0,
             is_primary: true,
         }]

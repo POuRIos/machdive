@@ -23,14 +23,37 @@ impl Rect {
         (self.w as u64) * (self.h as u64)
     }
 
-    pub fn clamp_to(&self, bounds_w: u32, bounds_h: u32) -> Self {
-        let x0 = self.x.max(0).min(bounds_w as i32);
-        let y0 = self.y.max(0).min(bounds_h as i32);
-        let x1 = (self.x + self.w as i32).max(x0).min(bounds_w as i32);
-        let y1 = (self.y + self.h as i32).max(y0).min(bounds_h as i32);
+    pub fn translate(&self, dx: i32, dy: i32) -> Self {
         Self {
-            x: x0,
-            y: y0,
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Converts a virtual-desktop rectangle into frame-local coordinates relative to `(origin_x, origin_y)`.
+    pub fn to_frame_local(&self, origin_x: i32, origin_y: i32) -> Self {
+        Self {
+            x: (i64::from(self.x) - i64::from(origin_x))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            y: (i64::from(self.y) - i64::from(origin_y))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    pub fn clamp_to(&self, bounds_w: u32, bounds_h: u32) -> Self {
+        let bw = i64::from(bounds_w);
+        let bh = i64::from(bounds_h);
+        let x0 = i64::from(self.x).clamp(0, bw);
+        let y0 = i64::from(self.y).clamp(0, bh);
+        let x1 = (i64::from(self.x) + i64::from(self.w)).clamp(x0, bw);
+        let y1 = (i64::from(self.y) + i64::from(self.h)).clamp(y0, bh);
+        Self {
+            x: x0 as i32,
+            y: y0 as i32,
             w: (x1 - x0) as u32,
             h: (y1 - y0) as u32,
         }
@@ -44,6 +67,10 @@ pub struct DisplayInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
     pub scale_factor: f32,
     pub is_primary: bool,
 }
@@ -211,6 +238,8 @@ pub struct ObserveResponse {
     pub stale: bool,
     #[serde(default)]
     pub recent_events: Vec<VisualEvent>,
+    #[serde(default)]
+    pub capture_origin: (i32, i32),
 }
 
 /// Request for `POST /watch` (event-driven live video wait).
@@ -516,7 +545,19 @@ pub struct SafetyState {
     #[serde(default)]
     pub hardware_hooks_active: bool,
     #[serde(default)]
+    pub hardware_hooks_degraded: bool,
+    #[serde(default)]
+    pub hardware_hooks_error: Option<String>,
+    #[serde(default)]
     pub workstation_locked: bool,
+    #[serde(default)]
+    pub workstation_lock_state: String,
+    #[serde(default)]
+    pub audit_degraded: bool,
+    #[serde(default)]
+    pub audit_write_errors: u64,
+    #[serde(default)]
+    pub security_posture: String,
     #[serde(default)]
     pub pending_approvals: usize,
 }
@@ -562,6 +603,12 @@ pub struct DaemonStatus {
     pub wgc_border_hidden: bool,
     #[serde(default)]
     pub audit_events_count: usize,
+    #[serde(default)]
+    pub audit_degraded: bool,
+    #[serde(default)]
+    pub audit_write_errors: u64,
+    #[serde(default)]
+    pub capture_origin: (i32, i32),
     pub hud_enabled: bool,
     pub safety: SafetyState,
 }

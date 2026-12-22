@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.0 — Sentinel Cockpit</title>
+  <title>MachDive v3.1.0 — Sentinel Hardened Cockpit</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,7 +58,7 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v3.0 Session Sign-In</h2>
+      <h2>MachDive v3.1.0 Session Sign-In</h2>
       <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v3.0 SENTINEL</span>
+      <span>MACHDIVE v3.1.0 SENTINEL</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -167,9 +167,13 @@
       document.getElementById("pauseBtn").textContent = paused ? "RESUME (ADMIN)" : "EMERGENCY PAUSE";
       document.getElementById("statusDot").className = paused ? "dot paused" : (d.capture_healthy === false ? "dot warn" : "dot");
       document.getElementById("safetyText").textContent =
+        `Posture: ${(d.safety.security_posture || "unknown").toUpperCase()} | ` +
         `Capture: ${(d.capture_state || "active").toUpperCase()} | Ring: ${d.ring_len}/${d.ring_capacity} (${(d.ring_memory_mb || 0).toFixed(1)} MB) | ` +
-        `Hooks: ${d.safety.hardware_hooks_active ? "ACTIVE" : "FALLBACK"} | Privacy: ${d.safety.privacy_mode || "blocklist"} | ` +
-        `Locked: ${d.safety.workstation_locked ? "YES" : "NO"} | TTL: ${d.token_expires_in_secs || 0}s`;
+        `Hooks: ${d.safety.hardware_hooks_active ? "ACTIVE" : (d.safety.hardware_hooks_degraded ? "DEGRADED" : "FALLBACK")} | ` +
+        `Privacy: ${d.safety.privacy_mode || "blocklist"} | ` +
+        `Lock: ${(d.safety.workstation_lock_state || (d.safety.workstation_locked ? "locked" : "unlocked")).toUpperCase()} | ` +
+        `Audit: ${d.audit_degraded ? `DEGRADED (${d.audit_write_errors || 0})` : "OK"} | ` +
+        `TTL: ${d.token_expires_in_secs || 0}s`;
       if ((d.auth_role || authRole) === "admin") {
         refreshApprovals();
       }
@@ -184,13 +188,69 @@
         const box = document.getElementById("approvalList");
         const items = data.pending || [];
         if (!items.length) { box.textContent = "No pending approvals."; return; }
-        box.innerHTML = "";
+        box.textContent = "";
         items.forEach(item => {
           const row = document.createElement("div");
-          row.style.marginBottom = "8px";
-          row.innerHTML = `<div><strong>${item.summary}</strong> (${item.expires_in_secs}s)</div>`;
+          row.style.marginBottom = "12px";
+          row.style.padding = "10px";
+          row.style.border = "1px solid #1d2a40";
+          row.style.borderRadius = "8px";
+          row.style.background = "#080c14";
+
+          const header = document.createElement("div");
+          header.style.fontWeight = "700";
+          header.style.color = "#e2e8f0";
+          header.style.marginBottom = "4px";
+          header.textContent = `${item.summary} (${item.step_count ?? (item.steps_preview || []).length} step(s), ${item.expires_in_secs}s left)`;
+          row.appendChild(header);
+
+          if (item.reason) {
+            const reasonEl = document.createElement("div");
+            reasonEl.style.color = "#cbd5e1";
+            reasonEl.style.marginBottom = "4px";
+            reasonEl.textContent = `Reason: ${item.reason}`;
+            row.appendChild(reasonEl);
+          }
+
+          const metaEl = document.createElement("div");
+          metaEl.style.fontFamily = "ui-monospace, monospace";
+          metaEl.style.fontSize = "10px";
+          metaEl.style.color = "#64748b";
+          metaEl.style.wordBreak = "break-all";
+          metaEl.style.marginBottom = "6px";
+          metaEl.textContent = `ID: ${item.request_id}\nSHA-256: ${item.steps_hash}`;
+          row.appendChild(metaEl);
+
+          const previewList = document.createElement("div");
+          previewList.style.marginBottom = "8px";
+          (item.steps_preview || []).forEach(st => {
+            const stepBox = document.createElement("div");
+            stepBox.style.padding = "4px 6px";
+            stepBox.style.marginBottom = "4px";
+            stepBox.style.borderLeft = st.sensitive ? "2px solid #f43f5e" : "2px solid #00e5ff";
+            stepBox.style.background = "#0f1624";
+            stepBox.style.fontFamily = "ui-monospace, monospace";
+            stepBox.style.fontSize = "11px";
+            const badge = st.sensitive ? "[SENSITIVE] " : "";
+            const titleLine = document.createElement("div");
+            titleLine.style.color = st.sensitive ? "#fda4af" : "#e2e8f0";
+            titleLine.textContent = `#${st.index} ${badge}${st.summary}`;
+            stepBox.appendChild(titleLine);
+
+            if (st.details !== undefined && st.details !== null) {
+              const detLine = document.createElement("div");
+              detLine.style.fontSize = "10px";
+              detLine.style.color = "#94a3b8";
+              detLine.style.wordBreak = "break-all";
+              detLine.textContent = JSON.stringify(st.details);
+              stepBox.appendChild(detLine);
+            }
+            previewList.appendChild(stepBox);
+          });
+          row.appendChild(previewList);
+
           const okBtn = document.createElement("button");
-          okBtn.textContent = "Approve";
+          okBtn.textContent = "Approve Exact Hash";
           okBtn.className = "primary";
           okBtn.style.marginRight = "6px";
           okBtn.onclick = () => decideApproval(item.request_id, true);

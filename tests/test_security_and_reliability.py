@@ -1,4 +1,4 @@
-"""Live security, privacy, RBAC, approval, hardware-hook, and reliability tests for MachDive v3.0.0."""
+"""Live security, privacy, RBAC, approval, hardware-hook, and reliability tests for MachDive v3.1.0."""
 
 from __future__ import annotations
 
@@ -72,14 +72,28 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
 
         if os.name == "nt":
             out = subprocess.check_output(
-                ["powershell", "-NoProfile", "-Command", f"(Get-Acl '{sp}').Access.IdentityReference.Value"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    (
+                        f"$acl = Get-Acl '{sp}'; "
+                        "Write-Output ('PROTECTED=' + $acl.AreAccessRulesProtected); "
+                        "$acl.Access | ForEach-Object { $_.IdentityReference.Value }"
+                    ),
+                ],
                 text=True,
             )
-            identities = [line.strip() for line in out.splitlines() if line.strip()]
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            self.assertIn("PROTECTED=True", lines, "session.json ACL inheritance must be disabled")
+            identities = [line for line in lines if not line.startswith("PROTECTED=")]
             user = os.environ.get("USERNAME", "").lower()
             self.assertTrue(identities, "Expected ACL entries")
             for ident in identities:
-                self.assertIn(user, ident.lower(), f"Unexpected non-owner ACL entry: {ident}")
+                ident_lc = ident.lower()
+                for forbidden in ("everyone", "users", "authenticated users"):
+                    self.assertNotIn(forbidden, ident_lc, f"Forbidden broad ACL entry: {ident}")
+                self.assertIn(user, ident_lc, f"Unexpected non-owner ACL entry: {ident}")
 
     def test_02_minimal_health_endpoint(self) -> None:
         code, raw = self._raw_http("GET", "/health")
@@ -165,10 +179,25 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             self.assertEqual(code, 403, f"Expected 403 for self-approved operator steps={steps}")
 
         # Out-of-band human approval workflow
-        target_steps = [{"op": "press", "combo": "ctrl+s"}, {"op": "close_window", "app": "NonExistentMachDiveWindow"}]
+        target_steps = [
+            {"op": "press", "combo": "ctrl+s"},
+            {"op": "paste", "text": "approval preview payload", "enter": False},
+            {"op": "close_window", "app": "NonExistentMachDiveWindow"},
+        ]
         req_res = self.op.request_approval(target_steps, reason="security test")
         req_id = req_res["approval"]["request_id"]
-        self.assertGreaterEqual(len(self.admin.pending_approvals()["pending"]), 1)
+        pending_list = self.admin.pending_approvals()["pending"]
+        matched_pending = next((p for p in pending_list if p["request_id"] == req_id), None)
+        self.assertIsNotNone(matched_pending, "Pending approval missing from /approval/pending")
+        assert matched_pending is not None
+        self.assertEqual(matched_pending["reason"], "security test")
+        self.assertEqual(len(matched_pending["steps_hash"]), 64)
+        self.assertEqual(matched_pending["step_count"], 3)
+        previews = matched_pending["steps_preview"]
+        self.assertEqual(previews[0]["details"]["combo"], "ctrl+s")
+        self.assertEqual(previews[1]["details"]["text"], "approval preview payload")
+        self.assertEqual(previews[2]["details"]["app"], "NonExistentMachDiveWindow")
+        self.assertTrue(previews[2]["sensitive"])
 
         dec = self.admin.decide_approval(req_id, approve=True)
         app_tok = dec["decision"]["approval_token"]
@@ -321,7 +350,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             if sp.is_file():
                 try:
                     data = json.loads(sp.read_text(encoding="utf-8"))
-                    if data.get("port") == 17435:
+                    if data.get("port") == 17435 and data.get("pid") == proc.pid:
                         sess = data
                         break
                 except Exception:
@@ -369,6 +398,83 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+
+    def test_16_audit_sink_degraded_reporting(self) -> None:
+        import secrets as _secrets
+        import tempfile as _tempfile
+
+        native = find_native_binary()
+        if not native:
+            self.skipTest("Native binary required for audit sink degraded test")
+
+        with _tempfile.TemporaryDirectory() as td:
+            blocker = Path(td) / "not_a_dir"
+            blocker.write_text("blocker", encoding="utf-8")
+            bad_sink = blocker / "audit.jsonl"
+
+            adm_tok = _secrets.token_hex(32)
+            env = os.environ.copy()
+            env["MACHDIVE_ADMIN_TOKEN"] = adm_tok
+            proc = subprocess.Popen(
+                [
+                    str(native),
+                    "daemon",
+                    "--port",
+                    "17436",
+                    "--fps",
+                    "15",
+                    "--idle-stop-secs",
+                    "5",
+                    "--audit-log",
+                    str(bad_sink),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+            sp = session_file_path()
+            deadline = time.monotonic() + 8.0
+            sess = None
+            while time.monotonic() < deadline:
+                if sp.is_file():
+                    try:
+                        data = json.loads(sp.read_text(encoding="utf-8"))
+                        if data.get("port") == 17436 and data.get("pid") == proc.pid:
+                            sess = data
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            self.assertIsNotNone(sess, "Audit test daemon on 17436 did not start")
+            assert sess is not None
+
+            obs_client = MachDiveClient(
+                port=17436, fps=15, role="observer", token=sess["tokens"]["observer"], auto_start=False
+            )
+            adm_client = MachDiveClient(
+                port=17436, fps=15, role="admin", token=adm_tok, auto_start=False
+            )
+            try:
+                st = obs_client.status()
+                self.assertTrue(st["audit_degraded"])
+                self.assertGreaterEqual(st["audit_write_errors"], 1)
+                self.assertEqual(st["safety"]["security_posture"], "degraded")
+
+                aud = obs_client.audit(since_id=0, limit=10)
+                self.assertTrue(aud["audit_degraded"])
+                self.assertTrue(aud["audit_sink"]["degraded"])
+                self.assertGreaterEqual(aud["audit_write_errors"], 1)
+            finally:
+                try:
+                    adm_client.stop()
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
 
 
 if __name__ == "__main__":

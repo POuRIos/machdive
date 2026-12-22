@@ -1,4 +1,4 @@
-# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.0.0 "Sentinel")
+# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.1.0 "Sentinel Hardened")
 
 ## 1. Explicit Threat Model
 - **Protected Assets:** Out-of-band `admin` control, human physical input authority, sensitive desktop window pixels/metadata, clip output paths, and executable launch integrity.
@@ -11,7 +11,8 @@
   - A malicious local process running as the **same OS user with arbitrary memory/Win32 privileges** (which could bypass any same-user desktop tool directly via OS APIs). MachDive provides defense-in-depth privilege separation so an agent limited to MCP tools or `session.json` cannot escalate to Admin or self-approve destructive actions.
 
 ## 2. Out-of-Band Admin Isolation & Renewable Sessions
-- **`session.json` NEVER stores `admin_token`:** Only `observer`, `operator`, and `refresh_token` are written to `~/.machdive/session.json` (atomically, with owner-only ACLs: `icacls /inheritance:r` on Windows, `0700`/`0600` on Unix).
+- **`session.json` NEVER stores `admin_token`:** Only `observer`, `operator`, and `refresh_token` are written to `~/.machdive/session.json` (atomically via `MoveFileExW` on Windows / `rename` on Unix without deleting the prior file first).
+- **Fail-Closed Owner-Only ACLs:** ACL restriction and post-write verification (`icacls /inheritance:r` on Windows rejecting `Everyone`, `BUILTIN\Users`, `Authenticated Users`, and any inherited or non-owner ACE; `0700`/`0600` on Unix) run **before** writing secret bytes and again on the final file. Any ACL failure aborts session persistence.
 - **Admin Token Delivery:** Provided out-of-band via `MACHDIVE_ADMIN_TOKEN` env var (or emitted once to `stderr` when `--print-admin-token` is passed).
 - **Sliding Renewal & Idle Recovery:** Active `observer`/`operator` tokens slide forward within `--max-session-secs` (default 7 days). If TTL expires during long idle, `POST /session/refresh` rotates `observer`/`operator`/`refresh_token` without Admin intervention and NEVER reveals or alters `admin_token`.
 - **Minimal `/health`:** Returns strictly `{"ok": true}` without leaking backend, port, or frame metadata unauthenticated.
@@ -20,16 +21,19 @@
 ## 3. Out-of-Band Human Approval & Destructive Action Gates
 - **`allow_destructive` Removed from MCP:** Agents using MCP (`machdive_act`, `machdive_reflex`) cannot see or pass `allow_destructive`.
 - **No Operator Self-Approval:** `Operator` requests with `allow_destructive: true` on `close_window`, non-allowlisted `launch`, or canonical destructive key combos (including held-key sequences) are rejected with `403 Forbidden`.
-- **Single-Use SHA-256 Approval Tokens:** Operators call `POST /approval/request` with exact steps; a human approves out-of-band via Admin API, `machdive approve <id>`, or the Sentinel Cockpit UI. The returned token is single-use, expires in 60s, and is cryptographically bound to the SHA-256 hash of those exact steps.
+- **Single-Use SHA-256 Approval Tokens with Full Preview:** Operators call `POST /approval/request` with exact steps; `GET /approval/pending`, `machdive approve --list` / `<id>`, and the Sentinel Cockpit UI display the full structured `steps_preview` (exact commands, args, target windows, combos, text/paste contents up to 2048 chars with truncation flag, coordinates), `reason`, and full 64-char SHA-256 hash using XSS-safe `textContent` rendering. The returned token is single-use, expires in 60s, and is cryptographically bound to the SHA-256 hash of those exact steps.
 
 ## 4. Physical vs Synthetic Input Separation (Low-Level Hardware Hooks)
 - On Windows, every MachDive `SendInput` event is tagged with `dwExtraInfo = MACHDIVE_INPUT_MAGIC` (`0x4D445633`) and verified against `SendInput`'s returned event count (reporting explicit UIPI/elevated-target errors on short writes).
 - Dedicated `WH_KEYBOARD_LL` / `WH_MOUSE_LL` hooks ignore injected events (`LLKHF_INJECTED` / `LLMHF_INJECTED` or matching magic):
   - **Physical `ESC`** immediately latches emergency stop (agent's own synthetic `ESC` does NOT false-trigger).
   - **Physical `Ctrl+Alt+Shift+R`** clears emergency stop without requiring an Admin token on disk.
-  - **Workstation Lock (`OpenInputDesktop`)** fails closed on `/act` and `/reflex` when Windows is locked (`Win+L`) or on a secure desktop (`Winlogon`).
+  - **Workstation Lock (`OpenInputDesktop`):** Strictly fail-closed — `OpenInputDesktop` failure, `GetUserObjectInformationW` failure, empty names, or unrecognized desktop names return `unknown`/`locked` and block `/act` and `/reflex`.
+  - **Degraded Hook Posture:** Failed hook thread spawns or `SetWindowsHookExW` errors are recorded, retried up to 3 times with cooldown, surfaced as `security_posture: "degraded"` / `hardware_hooks_degraded: true`, disable visual reflexes, and block non-Admin synthetic `ESC` injection.
 
 ## 5. Ingress Privacy Redaction, Allowlist Mode & OS Limits
+- **Multi-Monitor Coordinate Alignment:** Every captured frame carries its virtual-desktop monitor origin `(origin_x, origin_y)`. Window rectangles, cursor overlays, and UIA elements are translated into frame-local coordinates before in-RAM ingress redaction (`apply_privacy_masks_in_frame` / `apply_allowlist_mask_in_frame`) across primary and secondary monitors (left, right, top, bottom, and border-straddling windows).
+- **Blocklist Limitation (Honest Scope):** Blocklist redaction matches window titles and process names only — NOT pixel or OCR content. Unrecognized sensitive windows may not match the blocklist; for high-sensitivity environments, use **`--privacy-mode allowlist`**, which masks the entire desktop outside explicitly allowed windows.
 - **Expanded Default Blocklist:** Password managers, 2FA authenticators, crypto wallets, banking keywords, private browsing, credential managers, and common secret/key titles.
 - **Opt-In Allowlist Mode:** `--privacy-mode allowlist --privacy-allowlist "app1,app2"` masks the entire desktop outside explicitly allowed windows.
 - **Drag-Safe Padding:** Masked rectangles are padded by `16 px` and held in a `250 ms` trail to minimize edge leakage while dragging sensitive windows.
@@ -38,9 +42,9 @@
 
 ## 6. Hardened Launch, Clip Paths, Visual Reflexes & Audit Log
 - **`LaunchPolicy`:** Resolves executables to canonical full paths on disk, rejects embedded arguments/whitespace, expands shell/LOLBin blocklist (`cmd`, `powershell`, `pwsh`, `python`, `node`, `wsl`, `certutil`, `msiexec`, `curl`, `bash`, etc.), and matches `--launch-allowlist` strictly by **canonical full path** (never basename-only).
-- **`validate_clip_path`:** Rejects UNC (`\\`), extended (`\\?\`), ADS (`:`), NUL, `..`, non-`.mp4`, symlinks, and Windows reparse points, verifying canonicalized ancestors before and after directory creation.
-- **Visual Reflex Hardening:** Single-shot (`max_fires = 1`), rejects `allow_destructive`, `launch`, `close_window`, and destructive combos unconditionally, supports exact `process_name` matching for `window_appear`, and audits every arm/fire/reject/timeout.
-- **Structured Audit Log (`GET /audit` / `machdive_audit`):** Bounded 512-entry ring with optional `--audit-log <path>` JSONL sink (never logs tokens or typed/clipboard text).
+- **`validate_clip_path`:** Rejects UNC (`\\`), extended (`\\?\`), ADS (`:`), NUL, `..`, non-`.mp4`, symlinks (including **broken/dangling symlinks** via `symlink_metadata`), and Windows reparse points, verifying canonicalized ancestors before and after directory creation. FFmpeg encodes into a unique staging file created with `create_new(true)` before atomically finalizing the target path.
+- **Visual Reflex Hardening:** Single-shot (`max_fires = 1`), rejects `allow_destructive`, `launch`, `close_window`, and destructive combos unconditionally, disabled whenever hardware hooks are degraded, supports exact `process_name` matching for `window_appear`, and audits every arm/fire/reject/timeout.
+- **Structured Audit Log (`GET /audit` / `machdive_audit`):** Bounded 512-entry ring with optional `--audit-log <path>` JSONL sink (never logs tokens or typed/clipboard text). Sink failures increment `audit_write_errors`, set `audit_degraded: true`, and mark `security_posture: "degraded"`.
 
 ## 7. Lazy / Idle Mode Behavior Checklist
 1. **Definition:** Tool-inactivity idle (no visual tool call, `CaptureLease`, or stream subscriber for `--idle-stop-secs`), NOT "user away from PC".

@@ -161,12 +161,28 @@ impl InputBackend for WindowsInput {
         hooks::hooks_active()
     }
 
+    fn hardware_hooks_degraded(&self) -> bool {
+        hooks::hooks_degraded()
+    }
+
+    fn hardware_hooks_error(&self) -> Option<String> {
+        hooks::hooks_last_error()
+    }
+
+    fn retry_hardware_hooks(&self) -> bool {
+        hooks::retry_hooks_if_degraded()
+    }
+
     fn consume_hardware_resume(&self) -> bool {
         hooks::consume_physical_resume_latch()
     }
 
     fn is_desktop_locked(&self) -> bool {
         hooks::is_desktop_locked()
+    }
+
+    fn desktop_lock_state_str(&self) -> &'static str {
+        hooks::desktop_lock_state().as_str()
     }
 
     fn virtual_screen_bounds(&self) -> Rect {

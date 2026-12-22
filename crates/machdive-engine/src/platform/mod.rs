@@ -12,6 +12,9 @@ pub enum CaptureOutcome {
     Frame {
         width: u32,
         height: u32,
+        /// Virtual-desktop origin of the captured monitor/frame.
+        origin_x: i32,
+        origin_y: i32,
         bgra: Vec<u8>,
         backend: &'static str,
     },
@@ -39,6 +42,10 @@ impl Default for CaptureOptions {
 pub trait CaptureBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn dimensions(&self) -> (u32, u32);
+    /// Returns the virtual-desktop top-left origin `(origin_x, origin_y)` of the captured display.
+    fn origin(&self) -> (i32, i32) {
+        (0, 0)
+    }
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, String>;
 
     /// Returns true if the active WGC capture session successfully hid the OS capture border.
@@ -66,13 +73,33 @@ pub trait InputBackend: Send + Sync {
     fn hardware_hooks_active(&self) -> bool {
         false
     }
+    /// Returns true when low-level OS hooks failed or degraded to fallback monitoring.
+    fn hardware_hooks_degraded(&self) -> bool {
+        false
+    }
+    /// Last error recorded while installing low-level hardware hooks, if any.
+    fn hardware_hooks_error(&self) -> Option<String> {
+        None
+    }
+    /// Attempts a bounded, cooldown-gated retry if hardware hooks are currently degraded.
+    fn retry_hardware_hooks(&self) -> bool {
+        self.hardware_hooks_active()
+    }
     /// Returns true once when a genuine physical human resume hotkey (`Ctrl+Alt+Shift+R`) was pressed.
     fn consume_hardware_resume(&self) -> bool {
         false
     }
-    /// Returns true if the OS workstation/desktop is locked or on a secure desktop (e.g. Winlogon).
+    /// Returns true if the OS workstation/desktop is locked, on a secure desktop, or unknown (fail-closed).
     fn is_desktop_locked(&self) -> bool {
         false
+    }
+    /// Returns `"unlocked"`, `"locked"`, or `"unknown"` (fail-closed when not `"unlocked"`).
+    fn desktop_lock_state_str(&self) -> &'static str {
+        if self.is_desktop_locked() {
+            "locked"
+        } else {
+            "unlocked"
+        }
     }
     /// Returns the virtual desktop bounds used for coordinate input validation.
     fn virtual_screen_bounds(&self) -> Rect {

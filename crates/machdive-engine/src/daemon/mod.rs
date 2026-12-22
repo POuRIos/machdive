@@ -259,11 +259,17 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         cfg.privacy_mode,
         cfg.privacy_allowlist.clone(),
     ));
-    safety.set_hardware_hooks_active(input.hardware_hooks_active());
-    safety.set_workstation_locked(input.is_desktop_locked());
+    safety.set_hardware_hooks_status(
+        input.hardware_hooks_active(),
+        input.hardware_hooks_degraded(),
+        input.hardware_hooks_error(),
+    );
+    safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
     let audit = Arc::new(AuditLog::new(512, cfg.audit_log_path.clone()));
+    let init_sink = audit.sink_status();
+    safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
     let approvals = Arc::new(ApprovalStore::new());
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
 
@@ -393,6 +399,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             if let Ok(CaptureOutcome::Frame {
                 width,
                 height,
+                origin_x,
+                origin_y,
                 mut bgra,
                 backend,
             }) = cap.capture_frame(200)
@@ -404,12 +412,16 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                     &mut bgra,
                     width,
                     height,
+                    origin_x,
+                    origin_y,
                     &windows_init,
                 );
-                state.ring.push_redacted_frame(
+                state.ring.push_redacted_frame_at(
                     bgra,
                     width,
                     height,
+                    origin_x,
+                    origin_y,
                     cap_ms,
                     t_red.elapsed().as_secs_f32() * 1000.0,
                     rc,

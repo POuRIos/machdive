@@ -1,4 +1,4 @@
-"""Hardened pure-Python fallback daemon with v3.0.0 security parity."""
+"""Hardened pure-Python fallback daemon with v3.1.0 security parity."""
 
 from __future__ import annotations
 
@@ -93,39 +93,83 @@ def _session_path() -> Path:
     return Path(home) / ".machdive" / "session.json"
 
 
+def _preview_action_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    held: set[str] = set()
+    previews: List[Dict[str, Any]] = []
+    for idx, st in enumerate(steps):
+        op = str(st.get("op", ""))
+        sensitive = op in ("launch", "close_window", "type", "paste")
+        details = dict(st)
+        details.pop("op", None)
+        if op == "press":
+            keys = {_canonical_key(p) for p in str(st.get("combo", "")).split("+") if p.strip()}
+            if any(d.issubset(keys | held) for d in DESTRUCTIVE_SETS):
+                sensitive = True
+        elif op == "key_down":
+            ck = _canonical_key(str(st.get("key", "")))
+            if ck:
+                held.add(ck)
+            if any(d.issubset(held) for d in DESTRUCTIVE_SETS):
+                sensitive = True
+        elif op == "key_up":
+            held.discard(_canonical_key(str(st.get("key", ""))))
+        summary = f"{op} {json.dumps(details, ensure_ascii=False)}" if details else op
+        previews.append({
+            "index": idx,
+            "op": op,
+            "sensitive": sensitive,
+            "summary": summary[:240],
+            "details": details,
+        })
+    return previews
+
+
 def _restrict_owner_only(path: Path, is_dir: bool = False) -> None:
     if os.name == "nt":
-        try:
-            who = subprocess.run(
-                ["whoami", "/user", "/fo", "csv", "/nh"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
-            if sid.startswith("S-1-"):
-                grant = f"*{sid}:(OI)(CI)(F)" if is_dir else f"*{sid}:(F)"
-                subprocess.run(
-                    ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
-                    capture_output=True,
-                    check=False,
-                )
-        except Exception:
-            pass
+        who = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
+        if not sid.startswith("S-1-"):
+            raise RuntimeError("Could not parse current user SID for ACL restriction")
+        grant = f"*{sid}:(OI)(CI)(F)" if is_dir else f"*{sid}:(F)"
+        res = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"icacls failed: {res.stderr.strip() or res.stdout.strip()}")
     else:
-        try:
-            os.chmod(path, 0o700 if is_dir else 0o600)
-        except OSError:
-            pass
+        os.chmod(path, 0o700 if is_dir else 0o600)
+        mode = path.stat().st_mode & 0o777
+        if (mode & 0o077) != 0:
+            raise RuntimeError(f"Failed to enforce owner-only mode on {path}: got {oct(mode)}")
 
 
 def _write_session_secure(data: Dict[str, Any]) -> Path:
     sp = _session_path()
     sp.parent.mkdir(parents=True, exist_ok=True)
     _restrict_owner_only(sp.parent, is_dir=True)
-    tmp = sp.parent / f"session.json.tmp.{os.getpid()}"
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    _restrict_owner_only(tmp, is_dir=False)
+    tmp = sp.parent / f"session.json.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        _restrict_owner_only(tmp, is_dir=False)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        tmp.unlink(missing_ok=True)
+        raise
     os.replace(tmp, sp)
     _restrict_owner_only(sp, is_dir=False)
     return sp
@@ -343,7 +387,7 @@ def main() -> None:
             if path == "/status":
                 self._send_json(200, {
                     "ok": True,
-                    "version": "3.0.0-py",
+                    "version": "3.1.0-py",
                     "pid": os.getpid(),
                     "port": state.port,
                     "uptime_seconds": time.monotonic() - state.started_at,
@@ -398,6 +442,8 @@ def main() -> None:
                         "steps_hash": v["steps_hash"],
                         "summary": v["summary"],
                         "reason": v["reason"],
+                        "step_count": len(v["steps_preview"]),
+                        "steps_preview": v["steps_preview"],
                         "state": v["state"],
                         "expires_in_secs": max(0, int(v["expires"] - now)),
                     }
@@ -474,18 +520,33 @@ def main() -> None:
                     return
                 req_id = secrets.token_hex(16)
                 fp = _steps_fingerprint(steps)
+                steps_preview = _preview_action_steps(steps)
+                summary = "; ".join(p["summary"] for p in steps_preview)[:240]
                 ttl = max(10, min(300, int(body.get("ttl_secs", 60))))
                 rec = {
                     "steps_hash": fp,
-                    "summary": ", ".join(str(s.get("op", "")) for s in steps[:5]),
-                    "reason": str(body.get("reason", ""))[:240],
+                    "summary": summary,
+                    "reason": str(body.get("reason", ""))[:512],
+                    "steps_preview": steps_preview,
                     "state": "pending",
                     "expires": time.monotonic() + ttl,
                     "token": None,
                 }
                 state.approvals[req_id] = rec
-                state.record_audit("approval", role, "requested", f"id={req_id}")
-                self._send_json(200, {"ok": True, "approval": {"request_id": req_id, "steps_hash": fp, "summary": rec["summary"], "state": "pending", "expires_in_secs": ttl}})
+                state.record_audit("approval", role, "requested", f"id={req_id} steps={len(steps_preview)}")
+                self._send_json(200, {
+                    "ok": True,
+                    "approval": {
+                        "request_id": req_id,
+                        "steps_hash": fp,
+                        "summary": rec["summary"],
+                        "reason": rec["reason"],
+                        "step_count": len(steps_preview),
+                        "steps_preview": steps_preview,
+                        "state": "pending",
+                        "expires_in_secs": ttl,
+                    },
+                })
                 return
 
             if path == "/approval/decide":

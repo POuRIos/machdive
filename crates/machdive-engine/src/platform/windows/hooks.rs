@@ -4,8 +4,9 @@
 //! Callbacks perform only lock-free atomic reads/writes so they return in microseconds
 //! and never trigger Windows `LowLevelHooksTimeout` unhooking.
 
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::{
@@ -30,7 +31,11 @@ const MOD_ALT: u8 = 0x02;
 const MOD_SHIFT: u8 = 0x04;
 const VK_R_CODE: u32 = 0x52;
 
+const MAX_HOOK_INSTALL_ATTEMPTS: u32 = 3;
+const HOOK_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+
 static HOOKS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOKS_DEGRADED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_ESC_LATCHED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_RESUME_LATCHED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_MODS: AtomicU8 = AtomicU8::new(0);
@@ -38,26 +43,148 @@ static PHYSICAL_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
 static LAST_PHYSICAL_MOUSE_X: AtomicI32 = AtomicI32::new(0);
 static LAST_PHYSICAL_MOUSE_Y: AtomicI32 = AtomicI32::new(0);
 
-static HOOK_INIT: OnceLock<()> = OnceLock::new();
+struct HookInstallState {
+    in_progress: bool,
+    attempts: u32,
+    last_attempt: Option<Instant>,
+    last_error: Option<String>,
+}
 
-/// Ensures the singleton low-level hardware hook thread is started once per process.
-pub fn ensure_hooks_installed() {
-    HOOK_INIT.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("machdive-ll-hooks".to_string())
-            .spawn(hook_thread_main);
-        // Brief yield so hooks can register before immediate status queries.
-        for _ in 0..10 {
-            if HOOKS_ACTIVE.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+static HOOK_STATE: Mutex<HookInstallState> = Mutex::new(HookInstallState {
+    in_progress: false,
+    attempts: 0,
+    last_attempt: None,
+    last_error: None,
+});
+
+/// Fail-closed classification of the current Windows input desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopLockState {
+    Unlocked,
+    Locked,
+    Unknown,
+}
+
+impl DesktopLockState {
+    /// Fail-closed: only `Unlocked` permits input actions or visual reflexes.
+    pub fn is_locked(self) -> bool {
+        !matches!(self, Self::Unlocked)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unlocked => "unlocked",
+            Self::Locked => "locked",
+            Self::Unknown => "unknown",
         }
-    });
+    }
+}
+
+/// Pure classifier used by `desktop_lock_state` and unit tests.
+/// Any API error, empty name, or unexpected desktop name fails closed to `Unknown`.
+pub(crate) fn classify_desktop_lock_result(name_result: Result<&str, ()>) -> DesktopLockState {
+    let Ok(raw_name) = name_result else {
+        return DesktopLockState::Unknown;
+    };
+    let name = raw_name.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return DesktopLockState::Unknown;
+    }
+    match name.as_str() {
+        "default" => DesktopLockState::Unlocked,
+        "winlogon" | "screen-saver" | "disconnect" => DesktopLockState::Locked,
+        _ => DesktopLockState::Unknown,
+    }
+}
+
+fn should_attempt_hook_install(state: &HookInstallState, now: Instant) -> bool {
+    if state.in_progress || HOOKS_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    if state.attempts >= MAX_HOOK_INSTALL_ATTEMPTS {
+        return false;
+    }
+    match state.last_attempt {
+        None => true,
+        Some(prev) => now.duration_since(prev) >= HOOK_RETRY_COOLDOWN,
+    }
+}
+
+fn record_hook_failure(err: String) {
+    let mut st = HOOK_STATE.lock();
+    st.in_progress = false;
+    st.last_error = Some(err.clone());
+    HOOKS_ACTIVE.store(false, Ordering::Release);
+    HOOKS_DEGRADED.store(true, Ordering::Release);
+    eprintln!("[machdive] warning: low-level hardware hooks degraded: {err}");
+}
+
+/// Ensures the low-level hardware hook thread is installed with bounded retry on failure.
+pub fn ensure_hooks_installed() -> bool {
+    if HOOKS_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    {
+        let mut st = HOOK_STATE.lock();
+        let now = Instant::now();
+        if !should_attempt_hook_install(&st, now) {
+            return HOOKS_ACTIVE.load(Ordering::Acquire);
+        }
+        st.in_progress = true;
+        st.attempts = st.attempts.saturating_add(1);
+        st.last_attempt = Some(now);
+    }
+
+    match std::thread::Builder::new()
+        .name("machdive-ll-hooks".to_string())
+        .spawn(hook_thread_main)
+    {
+        Ok(_) => {
+            // Brief yield so hooks can register before immediate status queries.
+            for _ in 0..20 {
+                if HOOKS_ACTIVE.load(Ordering::Acquire) || !HOOK_STATE.lock().in_progress {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !HOOKS_ACTIVE.load(Ordering::Acquire) {
+                let mut st = HOOK_STATE.lock();
+                if st.in_progress {
+                    st.in_progress = false;
+                    if st.last_error.is_none() {
+                        st.last_error =
+                            Some("Hook thread did not report active within 100 ms".to_string());
+                    }
+                }
+                HOOKS_DEGRADED.store(true, Ordering::Release);
+            }
+        }
+        Err(e) => {
+            record_hook_failure(format!("failed to spawn machdive-ll-hooks thread: {e}"));
+        }
+    }
+
+    HOOKS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Retries hook installation when degraded, respecting max attempts and cooldown.
+pub fn retry_hooks_if_degraded() -> bool {
+    if HOOKS_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    ensure_hooks_installed()
 }
 
 pub fn hooks_active() -> bool {
     HOOKS_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn hooks_degraded() -> bool {
+    HOOKS_DEGRADED.load(Ordering::Acquire) || !HOOKS_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn hooks_last_error() -> Option<String> {
+    HOOK_STATE.lock().last_error.clone()
 }
 
 pub fn is_physical_esc_latched() -> bool {
@@ -72,8 +199,8 @@ pub fn consume_physical_resume_latch() -> bool {
     PHYSICAL_RESUME_LATCHED.swap(false, Ordering::AcqRel)
 }
 
-/// Returns true if the input desktop is locked, screen-saver, or inaccessible (Winlogon).
-pub fn is_desktop_locked() -> bool {
+/// Queries the current input desktop lock state using fail-closed semantics.
+pub fn desktop_lock_state() -> DesktopLockState {
     const DESKTOP_READOBJECTS: u32 = 0x0001;
     // SAFETY: OpenInputDesktop returns an owned HDESK or an error; if valid we query UOI_NAME
     // into a stack buffer and always close the handle with CloseDesktop before returning.
@@ -83,7 +210,7 @@ pub fn is_desktop_locked() -> bool {
             false,
             windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
         ) else {
-            return true;
+            return DesktopLockState::Locked;
         };
         let mut buf = [0u16; 128];
         let mut needed: u32 = 0;
@@ -96,12 +223,17 @@ pub fn is_desktop_locked() -> bool {
         );
         let _ = CloseDesktop(hdesk);
         if ok.is_err() {
-            return false;
+            return classify_desktop_lock_result(Err(()));
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let name = String::from_utf16_lossy(&buf[..end]).to_ascii_lowercase();
-        matches!(name.as_str(), "winlogon" | "screen-saver" | "disconnect")
+        let name = String::from_utf16_lossy(&buf[..end]);
+        classify_desktop_lock_result(Ok(&name))
     }
+}
+
+/// Returns true if the input desktop is locked, screen-saver, inaccessible, or unknown (fail-closed).
+pub fn is_desktop_locked() -> bool {
+    desktop_lock_state().is_locked()
 }
 
 fn hook_thread_main() {
@@ -114,17 +246,29 @@ fn hook_thread_main() {
         let (kb_hook, ms_hook) = match (kb, ms) {
             (Ok(k), Ok(m)) => (k, m),
             (kb_res, ms_res) => {
+                let err = match (&kb_res, &ms_res) {
+                    (Err(e1), Err(e2)) => format!("WH_KEYBOARD_LL ({e1}); WH_MOUSE_LL ({e2})"),
+                    (Err(e), _) => format!("WH_KEYBOARD_LL failed: {e}"),
+                    (_, Err(e)) => format!("WH_MOUSE_LL failed: {e}"),
+                    _ => "unknown SetWindowsHookExW failure".to_string(),
+                };
                 if let Ok(h) = kb_res {
                     let _ = UnhookWindowsHookEx(h);
                 }
                 if let Ok(h) = ms_res {
                     let _ = UnhookWindowsHookEx(h);
                 }
-                HOOKS_ACTIVE.store(false, Ordering::Release);
+                record_hook_failure(err);
                 return;
             }
         };
+        {
+            let mut st = HOOK_STATE.lock();
+            st.in_progress = false;
+            st.last_error = None;
+        }
         HOOKS_ACTIVE.store(true, Ordering::Release);
+        HOOKS_DEGRADED.store(false, Ordering::Release);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -133,6 +277,12 @@ fn hook_thread_main() {
         }
 
         HOOKS_ACTIVE.store(false, Ordering::Release);
+        HOOKS_DEGRADED.store(true, Ordering::Release);
+        {
+            let mut st = HOOK_STATE.lock();
+            st.in_progress = false;
+            st.last_error = Some("hook message pump exited".to_string());
+        }
         let _ = UnhookWindowsHookEx(kb_hook);
         let _ = UnhookWindowsHookEx(ms_hook);
     }
@@ -213,4 +363,82 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
     // SAFETY: Pass hook chain notification unconditionally to Windows.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_lock_classifier_fails_closed_on_api_error_and_unknown() {
+        assert_eq!(
+            classify_desktop_lock_result(Err(())),
+            DesktopLockState::Unknown
+        );
+        assert!(classify_desktop_lock_result(Err(())).is_locked());
+
+        assert_eq!(
+            classify_desktop_lock_result(Ok("")),
+            DesktopLockState::Unknown
+        );
+        assert!(classify_desktop_lock_result(Ok("")).is_locked());
+
+        assert_eq!(
+            classify_desktop_lock_result(Ok("Winlogon")),
+            DesktopLockState::Locked
+        );
+        assert!(classify_desktop_lock_result(Ok("Winlogon")).is_locked());
+
+        assert_eq!(
+            classify_desktop_lock_result(Ok("Screen-saver")),
+            DesktopLockState::Locked
+        );
+        assert_eq!(
+            classify_desktop_lock_result(Ok("Disconnect")),
+            DesktopLockState::Locked
+        );
+        assert_eq!(
+            classify_desktop_lock_result(Ok("CustomSecureDesk")),
+            DesktopLockState::Unknown
+        );
+        assert!(classify_desktop_lock_result(Ok("CustomSecureDesk")).is_locked());
+
+        assert_eq!(
+            classify_desktop_lock_result(Ok("Default")),
+            DesktopLockState::Unlocked
+        );
+        assert!(!classify_desktop_lock_result(Ok("Default")).is_locked());
+    }
+
+    #[test]
+    fn hook_retry_respects_attempt_limit_and_cooldown() {
+        let now = Instant::now();
+        let fresh = HookInstallState {
+            in_progress: false,
+            attempts: 0,
+            last_attempt: None,
+            last_error: None,
+        };
+        assert!(should_attempt_hook_install(&fresh, now));
+
+        let exhausted = HookInstallState {
+            in_progress: false,
+            attempts: MAX_HOOK_INSTALL_ATTEMPTS,
+            last_attempt: Some(now - Duration::from_secs(60)),
+            last_error: Some("failed".into()),
+        };
+        assert!(!should_attempt_hook_install(&exhausted, now));
+
+        let cooling = HookInstallState {
+            in_progress: false,
+            attempts: 1,
+            last_attempt: Some(now),
+            last_error: Some("transient".into()),
+        };
+        assert!(!should_attempt_hook_install(&cooling, now));
+        assert!(should_attempt_hook_install(
+            &cooling,
+            now + HOOK_RETRY_COOLDOWN
+        ));
+    }
 }

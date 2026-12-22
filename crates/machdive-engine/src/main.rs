@@ -214,8 +214,13 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
             "capture_backend": backend,
             "wgc_border_hidden": border_hidden,
             "hardware_hooks_active": input.hardware_hooks_active(),
+            "hardware_hooks_degraded": input.hardware_hooks_degraded(),
+            "hardware_hooks_error": input.hardware_hooks_error(),
             "workstation_locked": input.is_desktop_locked(),
+            "workstation_lock_state": input.desktop_lock_state_str(),
+            "security_posture": if input.hardware_hooks_degraded() || input.desktop_lock_state_str() == "unknown" { "degraded" } else { "hardened" },
             "dimensions": [w, h],
+            "capture_origin": cap.origin(),
             "test_frame_captured": frame_ok,
             "test_frame_ms": cap_ms,
             "ffmpeg_available": ffmpeg_available(),
@@ -262,6 +267,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             CaptureOutcome::Frame {
                 width,
                 height,
+                origin_x,
+                origin_y,
                 mut bgra,
                 backend,
             } => {
@@ -270,13 +277,14 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 let masks = safety.privacy_masks_for_windows(&windows);
                 let rc = masks.len();
                 if !masks.is_empty() {
-                    machdive_core::compositor::apply_privacy_masks(
-                        &mut bgra, width, height, &masks,
+                    machdive_core::compositor::apply_privacy_masks_in_frame(
+                        &mut bgra, width, height, origin_x, origin_y, &masks,
                     );
                 }
                 let redact_ms = t_red.elapsed().as_secs_f32() * 1000.0;
-                let slot =
-                    ring.push_redacted_frame(bgra, width, height, c_ms, redact_ms, rc, backend);
+                let slot = ring.push_redacted_frame_at(
+                    bgra, width, height, origin_x, origin_y, c_ms, redact_ms, rc, backend,
+                );
                 cap_times.push(c_ms);
                 diff_times.push(slot.diff_ms);
                 proc_times.push(slot.processing_ms);
@@ -454,8 +462,12 @@ fn make_embedded_state(
         privacy_mode,
         privacy_allowlist,
     ));
-    safety.set_hardware_hooks_active(input.hardware_hooks_active());
-    safety.set_workstation_locked(input.is_desktop_locked());
+    safety.set_hardware_hooks_status(
+        input.hardware_hooks_active(),
+        input.hardware_hooks_degraded(),
+        input.hardware_hooks_error(),
+    );
+    safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
     AppState {
         started_at: Instant::now(),
         port: 0,
@@ -573,12 +585,24 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
         if let Ok(CaptureOutcome::Frame {
             width,
             height,
+            origin_x,
+            origin_y,
             mut bgra,
             backend,
         }) = cap.capture_frame(200)
         {
-            let rc = redact_frame_in_place(&state, &mut bgra, width, height, &windows_init);
-            ring.push_redacted_frame(bgra, width, height, 1.0, 0.0, rc, backend);
+            let rc = redact_frame_in_place(
+                &state,
+                &mut bgra,
+                width,
+                height,
+                origin_x,
+                origin_y,
+                &windows_init,
+            );
+            ring.push_redacted_frame_at(
+                bgra, width, height, origin_x, origin_y, 1.0, 0.0, rc, backend,
+            );
         }
     }
 
@@ -673,15 +697,19 @@ fn make_oneshot_state() -> Result<AppState, String> {
     if let Ok(CaptureOutcome::Frame {
         width,
         height,
+        origin_x,
+        origin_y,
         mut bgra,
         backend,
     }) = cap.capture_frame(250)
     {
-        let rc = redact_frame_in_place(&st, &mut bgra, width, height, &windows);
-        st.ring.push_redacted_frame(
+        let rc = redact_frame_in_place(&st, &mut bgra, width, height, origin_x, origin_y, &windows);
+        st.ring.push_redacted_frame_at(
             bgra,
             width,
             height,
+            origin_x,
+            origin_y,
             t0.elapsed().as_secs_f32() * 1000.0,
             0.0,
             rc,
@@ -867,10 +895,55 @@ fn cmd_audit_client(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_approve_client(args: &[String]) -> Result<(), String> {
+    if has_flag(args, "--list") {
+        let v = send_daemon_http("GET", "/approval/pending", None, true).ok_or(
+            "Failed to list pending approvals (ensure daemon is running and MACHDIVE_ADMIN_TOKEN is set)",
+        )?;
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(());
+    }
     let req_id = args
         .first()
-        .ok_or("Usage: machdive approve <request_id> [--deny]")?;
+        .ok_or("Usage: machdive approve <request_id> [--deny] | --list")?;
     let approve = !has_flag(args, "--deny");
+
+    // Display full structured preview and SHA-256 hash before applying the decision.
+    if let Some(pending) = send_daemon_http("GET", "/approval/pending", None, true) {
+        if let Some(item) = pending["pending"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|x| x["request_id"].as_str() == Some(req_id))
+        }) {
+            eprintln!("=== APPROVAL PREVIEW ({req_id}) ===");
+            if let Some(reason) = item["reason"].as_str() {
+                if !reason.is_empty() {
+                    eprintln!("Reason:  {reason}");
+                }
+            }
+            eprintln!(
+                "SHA-256: {}",
+                item["steps_hash"].as_str().unwrap_or("<unknown>")
+            );
+            if let Some(steps) = item["steps_preview"].as_array() {
+                for st in steps {
+                    let flag = if st["sensitive"].as_bool().unwrap_or(false) {
+                        " [SENSITIVE]"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "  #{}{} {}",
+                        st["index"].as_u64().unwrap_or(0),
+                        flag,
+                        st["summary"].as_str().unwrap_or("")
+                    );
+                    if !st["details"].is_null() {
+                        eprintln!("     details: {}", st["details"]);
+                    }
+                }
+            }
+        }
+    }
+
     let body = json!({ "request_id": req_id, "approve": approve }).to_string();
     let v = send_daemon_http("POST", "/approval/decide", Some(&body), true).ok_or(
         "Failed to decide approval (ensure daemon is running and MACHDIVE_ADMIN_TOKEN is set)",

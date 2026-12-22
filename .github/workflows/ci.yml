@@ -39,6 +39,33 @@ jobs:
         run: cargo test --workspace
       - name: Build release binary
         run: cargo build --release -p machdive-engine
+      - name: Setup Python for native integration tests
+        if: matrix.os == 'windows-latest'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Python test dependencies
+        if: matrix.os == 'windows-latest'
+        run: python -m pip install --upgrade websockets
+      - name: Ensure FFmpeg is available on Windows runner
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+      - name: Run native Windows security and reliability tests
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
+        run: python -m unittest tests/test_security_and_reliability.py -v
+      - name: Run native Windows SDK, WebSocket, MCP, and clip tests
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
+        run: python -m unittest tests/test_python_sdk.py -v
 
   python-and-integrity:
     strategy:

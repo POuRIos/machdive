@@ -1,15 +1,17 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.0.0 Sentinel — Hardened Live-Video Desktop Vision & Control" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.1.0 Sentinel Hardened — Live-Video Desktop Vision & Control" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-Sentinel%20v3.0-f59e0b?style=for-the-badge" alt="Sentinel v3.0" />
+  <img src="https://img.shields.io/badge/security-Sentinel%20v3.1-f59e0b?style=for-the-badge" alt="Sentinel v3.1" />
 </p>
 
-**MachDive v3.0.0 ("Sentinel")** is an open-source, **security-hardened live-video desktop vision and closed-loop reflex engine** packaged as a native Rust binary, an **11-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK, a pure-Python fallback daemon with security parity, live binary WebSocket streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.1.0 ("Sentinel Hardened")** is an open-source, **security-hardened live-video desktop vision and closed-loop reflex engine** packaged as a native Rust binary, an **11-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK, a pure-Python fallback daemon with security parity, live binary WebSocket streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+
+> **Note:** `v3.0.0` has been marked as a **Pre-Release** following a code security audit. `v3.1.0` resolves all P1/P2 findings (multi-monitor privacy alignment, full approval previews, fail-closed ACLs/desktop-lock/hooks, audit sink health, broken symlink rejection, and real Windows native CI gates).
 
 ---
 
@@ -23,9 +25,9 @@
 
 ---
 
-## Honest Multi-Run Benchmarks (`N = 5` trials, `1920x1080`)
+## Honest Self-Measured Benchmarks (`N = 5` trials, `1920x1080`)
 
-Measured by `python benchmarks/bench_suite.py` (full stats with `stdev`, `min`, `max`, `p50`, `p95`, `p99` in [`benchmarks/results/V3_BENCHMARK_REPORT.md`](benchmarks/results/V3_BENCHMARK_REPORT.md) and [`benchmarks/results/windows-live-benchmark.json`](benchmarks/results/windows-live-benchmark.json)).
+Measured by `python benchmarks/bench_suite.py` (self-measured, not an independent audit; full stats with `stdev`, `min`, `max`, `p50`, `p95`, `p99` in [`benchmarks/results/V3_BENCHMARK_REPORT.md`](benchmarks/results/V3_BENCHMARK_REPORT.md) and [`benchmarks/results/windows-live-benchmark.json`](benchmarks/results/windows-live-benchmark.json)). WebSocket FPS below is a single `2.5 s` sample, distinct from the `N = 5` multi-run trials.
 
 <p align="center">
   <img src="assets/benchmark-comparison.png" alt="MachDive v3.0.0 Multi-Run Latency Breakdown" width="96%" />
@@ -53,7 +55,14 @@ Measured by `python benchmarks/bench_suite.py` (full stats with `stdev`, `min`, 
   <img src="assets/architecture-diagram.png" alt="MachDive v3.0.0 Sentinel Architecture" width="96%" />
 </p>
 
-## What Changed in v3.0.0 ("Sentinel")
+## What Changed in v3.1.0 ("Sentinel Hardened")
+- **Multi-Monitor Privacy Alignment (P1):** Captured frames carry their monitor origin `(origin_x, origin_y)` so window masks, cursor overlays, and UIA elements align across left, right, top, bottom, and border-straddling displays before entering the ring buffer. *(Note: `blocklist` matches titles/process names, not pixels/OCR; use `--privacy-mode allowlist` for high-sensitivity workflows.)*
+- **Full Approval Previews & XSS-Safe Cockpit (P1):** Pending approvals expose full immutable `steps_preview` (exact commands, args, targets, combos, coordinates, `text`/`paste` payloads up to 2048 chars), `reason`, and full 64-char SHA-256 `steps_hash`, rendered via `textContent` in Cockpit and printed by `machdive approve --list` / `<id>`.
+- **Fail-Closed Session ACLs, Atomic Replace & Lock Detection (P1):** `session.json` ACLs are applied and verified (rejecting inherited/broad ACEs) before writing secrets and after atomic `MoveFileExW` / `rename` replacement. `GetUserObjectInformationW` failures or unknown desktop names fail closed (`unknown`/`locked`).
+- **Native Windows Security & SDK CI + Provenance Releases (P1):** `ci.yml` now executes `tests/test_security_and_reliability.py` (16 tests) and `tests/test_python_sdk.py` on Windows against the release binary; `.github/workflows/release.yml` produces `SHA256SUMS.txt`, `PROVENANCE.json`, and `actions/attest-build-provenance@v2` attestations.
+- **Audit Sink Health, Broken Symlinks & Hook Posture (P2):** Surfaced `audit_degraded` / `audit_write_errors` / `security_posture`; rejected broken/dangling symlinks via `symlink_metadata` with `create_new(true)` FFmpeg staging; replaced `OnceLock` hook init with bounded retries and degraded safety posture (disabling reflexes & synthetic `ESC` when hooks are degraded).
+
+### Inherited from v3.0.0 ("Sentinel" Pre-Release)
 - **Out-of-Band Admin Isolation:** `~/.machdive/session.json` stores ONLY `observer`, `operator`, and `refresh_token` (owner-only ACLs). `admin_token` is never written to disk (`MACHDIVE_ADMIN_TOKEN` env var or `--print-admin-token`).
 - **Removed Agent `allow_destructive` Self-Approval:** Stripped `allow_destructive` from MCP schemas; `Operator` self-approval returns `403 Forbidden`. Destructive actions require either out-of-band `Admin` auth or a single-use SHA-256-bound human `approval_token` (`POST /approval/request` -> human `POST /approval/decide` / `machdive approve <id>`).
 - **Windows Low-Level Hardware Hooks:** `WH_KEYBOARD_LL` / `WH_MOUSE_LL` with `MACHDIVE_INPUT_MAGIC` (`dwExtraInfo`) tagging distinguish genuine physical `ESC` and `Ctrl+Alt+Shift+R` resume from synthetic `SendInput`. All `SendInput` return counts are verified (UIPI detection), and locked desktops fail closed (`OpenInputDesktop`).

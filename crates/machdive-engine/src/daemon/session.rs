@@ -1,12 +1,16 @@
-//! Secure session file handling for MachDive v3.0.0.
+//! Secure session file handling for MachDive v3.1.0.
 //!
-//! Security invariant: `admin_token` is NEVER written to `~/.machdive/session.json`.
-//! Only `observer`, `operator`, and `refresh_token` are persisted with owner-only ACLs.
+//! Security invariants:
+//! - `admin_token` is NEVER written to `~/.machdive/session.json`.
+//! - Only `observer`, `operator`, and `refresh_token` are persisted with verified owner-only ACLs.
+//! - ACL application and verification are strictly fail-closed: any failure aborts persistence.
 
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct SessionTokens {
@@ -117,6 +121,34 @@ pub fn format_utc_rfc3339(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
 }
 
+#[cfg(windows)]
+fn current_windows_identity() -> Result<(String, String), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let who = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("whoami failed: {e}"))?;
+    if !who.status.success() {
+        return Err("whoami returned non-zero status".to_string());
+    }
+    let line = String::from_utf8_lossy(&who.stdout);
+    let mut parts = line.trim().splitn(2, ',');
+    let account = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Could not parse current user account name".to_string())?;
+    let sid = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| s.starts_with("S-1-"))
+        .ok_or_else(|| "Could not parse current user SID".to_string())?;
+    Ok((account, sid))
+}
+
 /// Restricts directory/file ACLs strictly to the current user (owner-only).
 pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
     #[cfg(windows)]
@@ -124,23 +156,7 @@ pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let who = std::process::Command::new("whoami")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("whoami failed: {e}"))?;
-        if !who.status.success() {
-            return Err("whoami returned non-zero status".to_string());
-        }
-        let line = String::from_utf8_lossy(&who.stdout);
-        let sid = line
-            .trim()
-            .rsplit(',')
-            .next()
-            .map(|s| s.trim().trim_matches('"').to_string())
-            .filter(|s| s.starts_with("S-1-"))
-            .ok_or_else(|| "Could not parse current user SID".to_string())?;
-
+        let (_account, sid) = current_windows_identity()?;
         let grant = if is_dir {
             format!("*{sid}:(OI)(CI)(F)")
         } else {
@@ -174,37 +190,213 @@ pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
     }
 }
 
-/// Atomically writes `~/.machdive/session.json` with owner-only permissions (never includes admin).
-pub fn write_session_file_secure(session: &SessionInfo) -> Result<PathBuf, String> {
-    let s_path = session_file_path();
+/// Verifies that `path` has owner-only permissions with no inherited or non-owner ACEs.
+pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let (account, sid) = current_windows_identity()?;
+        let account_lc = account.to_ascii_lowercase();
+        let short_name_lc = account
+            .rsplit('\\')
+            .next()
+            .unwrap_or(&account)
+            .to_ascii_lowercase();
+        let sid_lc = sid.to_ascii_lowercase();
+
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("icacls verify failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "icacls verify failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let path_prefix = path.to_string_lossy().to_ascii_lowercase();
+        let mut saw_owner_ace = false;
+
+        for raw_line in stdout.lines() {
+            let mut trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lc = trimmed.to_ascii_lowercase();
+            if lc.starts_with("successfully processed") {
+                continue;
+            }
+            if lc.starts_with(&path_prefix) {
+                trimmed = trimmed[path_prefix.len()..].trim();
+            }
+            if trimmed.is_empty() || !trimmed.contains(':') {
+                continue;
+            }
+            if trimmed.contains("(I)") {
+                return Err(format!(
+                    "Unexpected inherited ACE on {}: {trimmed}",
+                    path.display()
+                ));
+            }
+            let principal = trimmed
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('*')
+                .to_ascii_lowercase();
+
+            if matches!(
+                principal.as_str(),
+                "everyone"
+                    | "builtin\\users"
+                    | "users"
+                    | "nt authority\\authenticated users"
+                    | "authenticated users"
+                    | "s-1-1-0"
+                    | "s-1-5-32-545"
+                    | "s-1-5-11"
+            ) {
+                return Err(format!(
+                    "Forbidden broad ACL principal '{principal}' on {}",
+                    path.display()
+                ));
+            }
+
+            if principal == account_lc
+                || principal == sid_lc
+                || principal.ends_with(&format!("\\{short_name_lc}"))
+            {
+                saw_owner_ace = true;
+            } else {
+                return Err(format!(
+                    "Unexpected non-owner ACL principal '{principal}' on {}",
+                    path.display()
+                ));
+            }
+        }
+
+        if !saw_owner_ace {
+            return Err(format!("No owner ACE verified on {}", path.display()));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("stat failed for {}: {e}", path.display()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "Session file {} has overly permissive mode {mode:o}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: Both UTF-16 path buffers are NUL-terminated and live for the duration of MoveFileExW.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| format!("MoveFileExW atomic replace failed: {e}"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst).map_err(|e| format!("atomic rename failed: {e}"))
+    }
+}
+
+/// Atomically writes a session JSON file with strictly fail-closed owner-only ACL enforcement.
+pub fn write_session_file_secure_to(
+    s_path: &Path,
+    session: &SessionInfo,
+) -> Result<PathBuf, String> {
     let dir = s_path
         .parent()
         .ok_or_else(|| "Invalid session file path".to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("create ~/.machdive failed: {e}"))?;
-    let _ = restrict_owner_only(dir, true);
+    std::fs::create_dir_all(dir).map_err(|e| format!("create session dir failed: {e}"))?;
+    restrict_owner_only(dir, true)?;
 
-    let tmp_path = dir.join(format!("session.json.tmp.{}", std::process::id()));
-    let mut body = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
-    let write_res = std::fs::write(&tmp_path, body.as_bytes());
-    body.zeroize();
-    write_res.map_err(|e| format!("write session tmp failed: {e}"))?;
+    let tmp_path = dir.join(format!(
+        "session.json.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    if let Err(e) = restrict_owner_only(&tmp_path, false) {
-        eprintln!("[machdive] warning: failed to tighten session.json ACL: {e}");
+    // Create empty temp file and apply + verify owner-only ACL BEFORE writing any secret bytes.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("create session tmp failed: {e}"))?;
+
+    let prep_res =
+        restrict_owner_only(&tmp_path, false).and_then(|()| verify_owner_only_acl(&tmp_path));
+    if let Err(e) = prep_res {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("session tmp ACL enforcement failed: {e}"));
     }
 
-    if let Err(err) = std::fs::rename(&tmp_path, &s_path) {
-        let _ = std::fs::remove_file(&s_path);
-        std::fs::rename(&tmp_path, &s_path)
-            .map_err(|e| format!("atomic replace session.json failed ({err}; {e})"))?;
+    let body = Zeroizing::new(serde_json::to_string_pretty(session).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })?);
+    let write_res = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write session tmp failed: {e}"));
     }
-    let _ = restrict_owner_only(&s_path, false);
-    Ok(s_path)
+
+    if let Err(e) = atomic_replace_file(&tmp_path, s_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    restrict_owner_only(s_path, false)?;
+    verify_owner_only_acl(s_path)?;
+    Ok(s_path.to_path_buf())
+}
+
+/// Atomically writes `~/.machdive/session.json` with verified owner-only permissions (never includes admin).
+pub fn write_session_file_secure(session: &SessionInfo) -> Result<PathBuf, String> {
+    write_session_file_secure_to(&session_file_path(), session)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_utc_rfc3339;
+    use super::*;
 
     #[test]
     fn formats_utc_rfc3339_accurately() {
@@ -217,5 +409,56 @@ mod tests {
             format_utc_rfc3339(1_709_164_800),
             "2024-02-29T00:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn session_file_enforces_and_verifies_owner_only_acl() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_acl_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("session.json");
+        let sess = SessionInfo {
+            pid: std::process::id(),
+            port: 17499,
+            session_id: "sid".into(),
+            token: "op".into(),
+            tokens: SessionTokens {
+                observer: "obs".into(),
+                operator: "op".into(),
+            },
+            refresh_token: "ref".into(),
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            expires_at: "2026-01-01T01:00:00+00:00".into(),
+            max_session_expires_at: "2026-01-02T00:00:00+00:00".into(),
+            ttl_seconds: 3600,
+            privacy_mode: "blocklist".into(),
+            backend: "test".into(),
+        };
+
+        let written = write_session_file_secure_to(&path, &sess).unwrap();
+        assert_eq!(written, path);
+        assert!(verify_owner_only_acl(&path).is_ok());
+
+        // Overly broad ACL MUST be rejected by verify_owner_only_acl.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("icacls")
+                .arg(&path)
+                .args(["/grant", "*S-1-5-32-545:(R)"])
+                .creation_flags(0x0800_0000)
+                .output();
+            assert!(verify_owner_only_acl(&path).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(verify_owner_only_acl(&path).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

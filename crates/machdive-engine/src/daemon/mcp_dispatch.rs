@@ -170,9 +170,13 @@ async fn execute_mcp_tool(
             let since_id = args["since_id"].as_u64().unwrap_or(0);
             let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 256) as usize;
             let entries = state.audit.since(since_id, limit);
+            let sink = state.audit.sink_status();
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&json!({
                     "latest_id": state.audit.latest_id(),
+                    "audit_degraded": sink.degraded,
+                    "audit_write_errors": sink.write_errors,
+                    "audit_sink": sink,
                     "entries": entries
                 })).unwrap_or_default() }]
             }))

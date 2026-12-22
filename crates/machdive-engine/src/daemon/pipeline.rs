@@ -2,7 +2,9 @@ use crate::daemon::session::now_epoch_ms;
 use crate::daemon::AppState;
 use crate::platform::{create_capture_backend_with_options, CaptureBackend, CaptureOutcome};
 use machdive_core::audit::AuditCategory;
-use machdive_core::compositor::{apply_allowlist_mask, apply_privacy_masks, render_observation};
+use machdive_core::compositor::{
+    apply_allowlist_mask_in_frame, apply_privacy_masks_in_frame, render_observation,
+};
 use machdive_core::events::VisualEventKind;
 use machdive_core::protocol::{DisplayInfo, ImageFormat, MotionState, ObserveMode, WindowInfo};
 use machdive_core::safety::PrivacyMode;
@@ -13,12 +15,15 @@ use std::time::{Duration, Instant};
 pub const OBSERVE_WARM_WINDOW_MS: u64 = 5000;
 
 /// Applies active privacy policy (`blocklist` drag-padded masks or `allowlist` outside mask)
-/// directly to captured BGRA pixels in RAM BEFORE ring-buffer insertion.
+/// directly to captured BGRA pixels in RAM BEFORE ring-buffer insertion, translating global
+/// window bounds into frame-local coordinates relative to `(origin_x, origin_y)`.
 pub fn redact_frame_in_place(
     state: &AppState,
     bgra: &mut [u8],
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
     windows: &[WindowInfo],
 ) -> usize {
     match state.safety.privacy_mode() {
@@ -26,13 +31,13 @@ pub fn redact_frame_in_place(
             let masks = state.safety.privacy_masks_for_windows(windows);
             let count = masks.len();
             if !masks.is_empty() {
-                apply_privacy_masks(bgra, width, height, &masks);
+                apply_privacy_masks_in_frame(bgra, width, height, origin_x, origin_y, &masks);
             }
             count
         }
         PrivacyMode::Allowlist => {
             let allowed = state.safety.allowlisted_window_rects(windows);
-            apply_allowlist_mask(bgra, width, height, &allowed);
+            apply_allowlist_mask_in_frame(bgra, width, height, origin_x, origin_y, &allowed);
             windows
                 .iter()
                 .filter(|w| !w.is_minimized && state.safety.is_window_blocked(w))
@@ -102,17 +107,23 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
         if let Ok(CaptureOutcome::Frame {
             width,
             height,
+            origin_x,
+            origin_y,
             mut bgra,
             backend,
         }) = capturer.capture_frame(200)
         {
             let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
             let t_red = Instant::now();
-            let rc = redact_frame_in_place(state, &mut bgra, width, height, &windows);
-            state.ring.push_redacted_frame(
+            let rc = redact_frame_in_place(
+                state, &mut bgra, width, height, origin_x, origin_y, &windows,
+            );
+            state.ring.push_redacted_frame_at(
                 bgra,
                 width,
                 height,
+                origin_x,
+                origin_y,
                 cap_ms,
                 t_red.elapsed().as_secs_f32() * 1000.0,
                 rc,
@@ -136,12 +147,15 @@ pub fn spawn_background_threads(
     initial_capturer: Option<Box<dyn CaptureBackend>>,
 ) -> Result<(), String> {
     state.input.drain_escape_latch();
-    state
-        .safety
-        .set_hardware_hooks_active(state.input.hardware_hooks_active());
-    state
-        .safety
-        .set_workstation_locked(state.input.is_desktop_locked());
+    state.safety.set_hardware_hooks_status(
+        state.input.hardware_hooks_active(),
+        state.input.hardware_hooks_degraded(),
+        state.input.hardware_hooks_error(),
+    );
+    state.safety.set_workstation_lock_state(
+        state.input.desktop_lock_state_str(),
+        state.input.is_desktop_locked(),
+    );
 
     // Thread 1: Lazy/on-demand FoveaStream capture + ingress redaction + auto-idle stop
     let st_cap = state.clone();
@@ -283,6 +297,8 @@ pub fn spawn_background_threads(
                     Ok(CaptureOutcome::Frame {
                         width,
                         height,
+                        origin_x,
+                        origin_y,
                         mut bgra,
                         backend,
                     }) => {
@@ -310,14 +326,17 @@ pub fn spawn_background_threads(
                         };
 
                         let t_red = Instant::now();
-                        let redacted_count =
-                            redact_frame_in_place(&st_cap, &mut bgra, width, height, &windows);
+                        let redacted_count = redact_frame_in_place(
+                            &st_cap, &mut bgra, width, height, origin_x, origin_y, &windows,
+                        );
                         let redact_ms = t_red.elapsed().as_secs_f32() * 1000.0;
 
-                        let slot = st_cap.ring.push_redacted_frame(
+                        let slot = st_cap.ring.push_redacted_frame_at(
                             bgra,
                             width,
                             height,
+                            origin_x,
+                            origin_y,
                             cap_ms,
                             redact_ms,
                             redacted_count,
@@ -658,16 +677,49 @@ pub fn spawn_background_threads(
         .name("machdive-safety-watch".to_string())
         .spawn(move || {
             let mut lock_check_tick = 0u32;
+            let mut prev_hooks_degraded = st_safe.input.hardware_hooks_degraded();
             while !st_safe.shutdown.load(Ordering::Relaxed) {
                 let batch_active = st_safe.safety.is_batch_active();
 
-                // Update workstation lock flag periodically (~1 Hz idle, ~5 Hz active).
+                // Update workstation lock state, hook health (with bounded retry), and audit sink health.
                 lock_check_tick = lock_check_tick.wrapping_add(1);
                 let lock_div = if batch_active { 40 } else { 20 };
                 if lock_check_tick.is_multiple_of(lock_div) {
+                    let lock_state = st_safe.input.desktop_lock_state_str();
+                    let is_locked = st_safe.input.is_desktop_locked();
                     st_safe
                         .safety
-                        .set_workstation_locked(st_safe.input.is_desktop_locked());
+                        .set_workstation_lock_state(lock_state, is_locked);
+
+                    if st_safe.input.hardware_hooks_degraded() {
+                        let _ = st_safe.input.retry_hardware_hooks();
+                    }
+                    let hooks_active = st_safe.input.hardware_hooks_active();
+                    let hooks_degraded = st_safe.input.hardware_hooks_degraded();
+                    let hooks_err = st_safe.input.hardware_hooks_error();
+                    st_safe.safety.set_hardware_hooks_status(
+                        hooks_active,
+                        hooks_degraded,
+                        hooks_err.clone(),
+                    );
+                    if hooks_degraded != prev_hooks_degraded {
+                        prev_hooks_degraded = hooks_degraded;
+                        st_safe.audit.record(
+                            AuditCategory::Safety,
+                            "hardware",
+                            if hooks_degraded {
+                                "hooks_degraded"
+                            } else {
+                                "hooks_recovered"
+                            },
+                            hooks_err.unwrap_or_else(|| "hook status changed".to_string()),
+                        );
+                    }
+
+                    let sink = st_safe.audit.sink_status();
+                    st_safe
+                        .safety
+                        .set_audit_sink_health(sink.degraded, sink.write_errors);
                 }
 
                 // Physical hardware resume hotkey (Ctrl+Alt+Shift+R) clears emergency stop.

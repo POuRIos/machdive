@@ -139,6 +139,8 @@ impl CaptureBackend for LinuxCapturer {
         Ok(CaptureOutcome::Frame {
             width: w,
             height: h,
+            origin_x: 0,
+            origin_y: 0,
             bgra,
             backend: "linux_experimental_pipe",
         })
@@ -233,6 +235,8 @@ impl A11yBackend for LinuxA11y {
             name: "Display 0".to_string(),
             width: 1920,
             height: 1080,
+            origin_x: 0,
+            origin_y: 0,
             scale_factor: 1.0,
             is_primary: true,
         }]

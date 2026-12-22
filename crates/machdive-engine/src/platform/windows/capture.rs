@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
-    HDC, HMONITOR, SRCCOPY,
+    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -41,6 +41,8 @@ pub struct WindowsCapturer {
     gdi: Option<GdiState>,
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
     last_wgc_retry: Option<Instant>,
 }
 
@@ -54,6 +56,8 @@ struct WgcState {
     staging: ID3D11Texture2D,
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
     border_hidden: bool,
 }
 
@@ -71,6 +75,8 @@ struct DxgiState {
     staging: ID3D11Texture2D,
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
 }
 
 struct GdiState {
@@ -79,6 +85,8 @@ struct GdiState {
     bits: *mut u8,
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
 }
 
 // SAFETY: WindowsCapturer and all inner D3D11/WinRT/GDI handles are owned exclusively by
@@ -110,7 +118,7 @@ impl WindowsCapturer {
         let display_index = opts.display_index;
         let hide_wgc_border = opts.hide_wgc_border;
         if let Ok(wgc) = WgcState::new(display_index, hide_wgc_border) {
-            let (w, h) = (wgc.width, wgc.height);
+            let (w, h, ox, oy) = (wgc.width, wgc.height, wgc.origin_x, wgc.origin_y);
             return Ok(Self {
                 display_index,
                 hide_wgc_border,
@@ -119,12 +127,14 @@ impl WindowsCapturer {
                 gdi: None,
                 width: w,
                 height: h,
+                origin_x: ox,
+                origin_y: oy,
                 last_wgc_retry: None,
             });
         }
         match DxgiState::new(display_index) {
             Ok(dxgi) => {
-                let (w, h) = (dxgi.width, dxgi.height);
+                let (w, h, ox, oy) = (dxgi.width, dxgi.height, dxgi.origin_x, dxgi.origin_y);
                 Ok(Self {
                     display_index,
                     hide_wgc_border,
@@ -133,12 +143,14 @@ impl WindowsCapturer {
                     gdi: None,
                     width: w,
                     height: h,
+                    origin_x: ox,
+                    origin_y: oy,
                     last_wgc_retry: Some(Instant::now()),
                 })
             }
             Err(_) => {
-                let gdi = GdiState::new()?;
-                let (w, h) = (gdi.width, gdi.height);
+                let gdi = GdiState::new(display_index)?;
+                let (w, h, ox, oy) = (gdi.width, gdi.height, gdi.origin_x, gdi.origin_y);
                 Ok(Self {
                     display_index,
                     hide_wgc_border,
@@ -147,6 +159,8 @@ impl WindowsCapturer {
                     gdi: Some(gdi),
                     width: w,
                     height: h,
+                    origin_x: ox,
+                    origin_y: oy,
                     last_wgc_retry: Some(Instant::now()),
                 })
             }
@@ -167,6 +181,10 @@ impl CaptureBackend for WindowsCapturer {
 
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        (self.origin_x, self.origin_y)
     }
 
     fn wgc_border_hidden(&self) -> bool {
@@ -192,6 +210,8 @@ impl CaptureBackend for WindowsCapturer {
             if let Ok(wgc) = WgcState::new(self.display_index, self.hide_wgc_border) {
                 self.width = wgc.width;
                 self.height = wgc.height;
+                self.origin_x = wgc.origin_x;
+                self.origin_y = wgc.origin_y;
                 self.wgc = Some(wgc);
             }
         }
@@ -201,9 +221,13 @@ impl CaptureBackend for WindowsCapturer {
                 Ok(Some(bgra)) => {
                     self.width = wgc.width;
                     self.height = wgc.height;
+                    self.origin_x = wgc.origin_x;
+                    self.origin_y = wgc.origin_y;
                     return Ok(CaptureOutcome::Frame {
                         width: wgc.width,
                         height: wgc.height,
+                        origin_x: wgc.origin_x,
+                        origin_y: wgc.origin_y,
                         bgra,
                         backend: "wgc_gpu_60fps",
                     });
@@ -221,9 +245,13 @@ impl CaptureBackend for WindowsCapturer {
                 Ok(Some(bgra)) => {
                     self.width = dxgi.width;
                     self.height = dxgi.height;
+                    self.origin_x = dxgi.origin_x;
+                    self.origin_y = dxgi.origin_y;
                     return Ok(CaptureOutcome::Frame {
                         width: dxgi.width,
                         height: dxgi.height,
+                        origin_x: dxgi.origin_x,
+                        origin_y: dxgi.origin_y,
                         bgra,
                         backend: "dxgi_desktop_duplication",
                     });
@@ -239,15 +267,19 @@ impl CaptureBackend for WindowsCapturer {
         }
 
         if self.gdi.is_none() {
-            self.gdi = Some(GdiState::new()?);
+            self.gdi = Some(GdiState::new(self.display_index)?);
         }
         if let Some(gdi) = self.gdi.as_mut() {
             let bgra = gdi.capture(reuse.take())?;
             self.width = gdi.width;
             self.height = gdi.height;
+            self.origin_x = gdi.origin_x;
+            self.origin_y = gdi.origin_y;
             return Ok(CaptureOutcome::Frame {
                 width: gdi.width,
                 height: gdi.height,
+                origin_x: gdi.origin_x,
+                origin_y: gdi.origin_y,
                 bgra,
                 backend: "gdi_bitblt_dib",
             });
@@ -289,6 +321,16 @@ impl WgcState {
                 .get(target_display)
                 .or_else(|| monitors.first())
                 .ok_or("No display monitor found for WGC")?;
+
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (origin_x, origin_y) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                (mi.rcMonitor.left, mi.rcMonitor.top)
+            } else {
+                (0, 0)
+            };
 
             let interop: IGraphicsCaptureItemInterop =
                 windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -377,6 +419,8 @@ impl WgcState {
                 staging,
                 width,
                 height,
+                origin_x,
+                origin_y,
                 border_hidden,
             })
         }
@@ -476,6 +520,8 @@ impl DxgiState {
 
                     let desc = output.GetDesc().map_err(|e| format!("GetDesc: {e}"))?;
                     let rect = desc.DesktopCoordinates;
+                    let origin_x = rect.left;
+                    let origin_y = rect.top;
                     let width = (rect.right - rect.left).max(1) as u32;
                     let height = (rect.bottom - rect.top).max(1) as u32;
 
@@ -534,6 +580,8 @@ impl DxgiState {
                         staging,
                         width,
                         height,
+                        origin_x,
+                        origin_y,
                     });
                 }
             }
@@ -604,12 +652,53 @@ impl DxgiState {
 }
 
 impl GdiState {
-    fn new() -> Result<Self, String> {
-        // SAFETY: Creates a memory DC and top-down 32-bit DIBSection matching the primary
-        // display; always releases the screen DC and cleans up handles on error or Drop.
+    fn new(target_display: usize) -> Result<Self, String> {
+        // SAFETY: Creates a memory DC and top-down 32-bit DIBSection matching the selected
+        // display monitor; always releases the screen DC and cleans up handles on error or Drop.
         unsafe {
-            let width = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
-            let height = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+            let mut rects: Vec<(i32, i32, u32, u32)> = Vec::new();
+            unsafe extern "system" fn mon_rect_cb(
+                hmon: HMONITOR,
+                _hdc: HDC,
+                _rect: *mut RECT,
+                data: LPARAM,
+            ) -> BOOL {
+                // SAFETY: `data` points to stack-local `Vec` alive during EnumDisplayMonitors.
+                let list = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, u32, u32)>) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: `mi` is initialized with `cbSize`.
+                if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                    let r = mi.rcMonitor;
+                    list.push((
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(1) as u32,
+                        (r.bottom - r.top).max(1) as u32,
+                    ));
+                }
+                BOOL(1)
+            }
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(mon_rect_cb),
+                LPARAM(&mut rects as *mut Vec<(i32, i32, u32, u32)> as isize),
+            );
+            let (origin_x, origin_y, width, height) = rects
+                .get(target_display)
+                .or_else(|| rects.first())
+                .copied()
+                .unwrap_or_else(|| {
+                    (
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+                        GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+                    )
+                });
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
                 return Err("GetDC(NULL) failed".to_string());
@@ -650,6 +739,8 @@ impl GdiState {
                 bits: bits as *mut u8,
                 width,
                 height,
+                origin_x,
+                origin_y,
             })
         }
     }
@@ -668,8 +759,8 @@ impl GdiState {
                 self.width as i32,
                 self.height as i32,
                 screen_dc,
-                0,
-                0,
+                self.origin_x,
+                self.origin_y,
                 SRCCOPY,
             );
             ReleaseDC(None, screen_dc);

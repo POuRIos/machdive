@@ -66,6 +66,9 @@ pub struct FrameSlot {
     pub timestamp_us: u64,
     pub width: u32,
     pub height: u32,
+    /// Virtual-desktop origin of the captured monitor/frame (used to align window/cursor coords).
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub bgra: Arc<Vec<u8>>,
     pub tile_grid: TileGrid,
     pub diff: TileDiff,
@@ -178,14 +181,42 @@ impl VideoRingBuffer {
         self.push_redacted_frame(bgra, width, height, capture_ms, 0.0, 0, backend)
     }
 
-    /// Pushes an already privacy-redacted BGRA frame, computes 16x16 tile diff on the masked
-    /// pixels, enforces the dynamic RAM budget, and recycles evicted buffers through `BufferPool`.
+    /// Pushes an already privacy-redacted BGRA frame assumed to originate at `(0, 0)`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_redacted_frame(
         &self,
         bgra: Vec<u8>,
         width: u32,
         height: u32,
+        capture_ms: f32,
+        redact_ms: f32,
+        redacted_windows: usize,
+        backend: impl Into<String>,
+    ) -> FrameSlot {
+        self.push_redacted_frame_at(
+            bgra,
+            width,
+            height,
+            0,
+            0,
+            capture_ms,
+            redact_ms,
+            redacted_windows,
+            backend,
+        )
+    }
+
+    /// Pushes an already privacy-redacted BGRA frame together with its virtual-desktop monitor
+    /// origin `(origin_x, origin_y)`, computes 16x16 tile diff on the masked pixels, enforces the
+    /// dynamic RAM budget, and recycles evicted buffers through `BufferPool`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_redacted_frame_at(
+        &self,
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
         capture_ms: f32,
         redact_ms: f32,
         redacted_windows: usize,
@@ -248,6 +279,8 @@ impl VideoRingBuffer {
                 timestamp_us,
                 width,
                 height,
+                origin_x,
+                origin_y,
                 bgra: Arc::new(bgra),
                 tile_grid: grid,
                 diff,

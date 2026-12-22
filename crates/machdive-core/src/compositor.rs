@@ -14,6 +14,48 @@ pub struct RenderedObservation {
     pub foveal_crop_rect: Option<Rect>,
 }
 
+/// Translates virtual-desktop rectangles into frame-local coordinates relative to `(origin_x, origin_y)`.
+pub fn rects_to_frame_local(rects: &[Rect], origin_x: i32, origin_y: i32) -> Vec<Rect> {
+    rects
+        .iter()
+        .map(|r| r.to_frame_local(origin_x, origin_y))
+        .collect()
+}
+
+/// Applies blocklist privacy masks expressed in global virtual-desktop coordinates to a frame
+/// whose top-left pixel corresponds to `(origin_x, origin_y)`.
+pub fn apply_privacy_masks_in_frame(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    global_masks: &[Rect],
+) {
+    if global_masks.is_empty() || width == 0 || height == 0 {
+        return;
+    }
+    let local = rects_to_frame_local(global_masks, origin_x, origin_y);
+    apply_privacy_masks(bgra, width, height, &local);
+}
+
+/// Applies allowlist privacy masking expressed in global virtual-desktop coordinates to a frame
+/// whose top-left pixel corresponds to `(origin_x, origin_y)`.
+pub fn apply_allowlist_mask_in_frame(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    global_allowed: &[Rect],
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let local = rects_to_frame_local(global_allowed, origin_x, origin_y);
+    apply_allowlist_mask(bgra, width, height, &local);
+}
+
 /// Zeroes out pixels in `bgra` inside any privacy-masked rectangle (in-place in RAM).
 pub fn apply_privacy_masks(bgra: &mut [u8], width: u32, height: u32, masks: &[Rect]) {
     if masks.is_empty() || width == 0 || height == 0 {
@@ -233,6 +275,20 @@ pub fn render_observation(
         &masked_latest_bgra
     };
 
+    let local_cursor = (
+        cursor.0.saturating_sub(latest.origin_x),
+        cursor.1.saturating_sub(latest.origin_y),
+    );
+    let local_elements: Vec<UiElement> = elements
+        .iter()
+        .map(|el| {
+            let mut copy = el.clone();
+            copy.bounds = el.bounds.to_frame_local(latest.origin_x, latest.origin_y);
+            copy.center = copy.bounds.center();
+            copy
+        })
+        .collect();
+
     let (canvas, foveal_crop_rect) = match mode {
         ObserveMode::TelemetryOnly => {
             return Ok(RenderedObservation {
@@ -250,7 +306,7 @@ pub fn render_observation(
             }
             draw_cursor_crosshair(
                 &mut img,
-                cursor,
+                local_cursor,
                 latest.width,
                 latest.height,
                 Rgb([0, 229, 255]),
@@ -272,10 +328,10 @@ pub fn render_observation(
                     2,
                 );
             }
-            draw_som_elements(&mut img, elements, latest.width, latest.height);
+            draw_som_elements(&mut img, &local_elements, latest.width, latest.height);
             draw_cursor_crosshair(
                 &mut img,
-                cursor,
+                local_cursor,
                 latest.width,
                 latest.height,
                 Rgb([255, 214, 0]),
@@ -283,7 +339,7 @@ pub fn render_observation(
             (img, latest.diff.dirty_bbox)
         }
         ObserveMode::DeltaPatch => {
-            let crop_rect = select_delta_patch_rect(latest, cursor);
+            let crop_rect = select_delta_patch_rect(latest, local_cursor);
             let mut patch = crop_bgra_to_rgb(latest_bgra, latest.width, latest.height, crop_rect);
             let label = format!(
                 "PATCH ({},{}) {}X{}",
@@ -308,7 +364,7 @@ pub fn render_observation(
                 draw_coord_grid(&mut overview, latest.width, latest.height);
             }
 
-            let crop_rect = select_foveal_rect(latest, cursor);
+            let crop_rect = select_foveal_rect(latest, local_cursor);
             draw_scaled_rect(
                 &mut overview,
                 crop_rect,
@@ -317,10 +373,10 @@ pub fn render_observation(
                 Rgb([0, 229, 255]),
                 2,
             );
-            draw_som_elements(&mut overview, elements, latest.width, latest.height);
+            draw_som_elements(&mut overview, &local_elements, latest.width, latest.height);
             draw_cursor_crosshair(
                 &mut overview,
-                cursor,
+                local_cursor,
                 latest.width,
                 latest.height,
                 Rgb([255, 214, 0]),
@@ -756,6 +812,96 @@ mod tests {
     }
 
     #[test]
+    fn multimonitor_blocklist_and_allowlist_align_all_origins() {
+        let w = 200u32;
+        let h = 100u32;
+        let origins = [
+            (1920, 0),  // right monitor
+            (-1920, 0), // left monitor
+            (0, -1080), // top monitor
+            (0, 1080),  // bottom monitor
+        ];
+
+        for (ox, oy) in origins {
+            // Window fully inside this secondary monitor at local (40, 20, 60, 40)
+            let global_win = Rect::new(ox + 40, oy + 20, 60, 40);
+            let mut bgra = vec![255u8; (w * h * 4) as usize];
+            apply_privacy_masks_in_frame(&mut bgra, w, h, ox, oy, &[global_win]);
+
+            let masked = (30 * w as usize + 60) * 4;
+            let unmasked = (5 * w as usize + 5) * 4;
+            assert_eq!(
+                (bgra[masked], bgra[masked + 1], bgra[masked + 2]),
+                (12, 14, 18),
+                "blocklist mask failed for monitor origin ({ox}, {oy})"
+            );
+            assert_eq!(
+                (bgra[unmasked], bgra[unmasked + 1], bgra[unmasked + 2]),
+                (255, 255, 255),
+                "unmasked pixel corrupted for monitor origin ({ox}, {oy})"
+            );
+
+            // Allowlist mode on same monitor: only local (40..100, 20..60) stays visible
+            let mut allow_bgra = vec![255u8; (w * h * 4) as usize];
+            apply_allowlist_mask_in_frame(&mut allow_bgra, w, h, ox, oy, &[global_win]);
+            assert_eq!(
+                (
+                    allow_bgra[masked],
+                    allow_bgra[masked + 1],
+                    allow_bgra[masked + 2]
+                ),
+                (255, 255, 255),
+                "allowlist kept wrong region for monitor origin ({ox}, {oy})"
+            );
+            assert_eq!(
+                (
+                    allow_bgra[unmasked],
+                    allow_bgra[unmasked + 1],
+                    allow_bgra[unmasked + 2]
+                ),
+                (12, 14, 18),
+                "allowlist failed to mask outside for monitor origin ({ox}, {oy})"
+            );
+
+            // Verify masked pixels stored into ring buffer retain origin & redaction
+            let ring = crate::ring_buffer::VideoRingBuffer::new(8);
+            let slot = ring.push_redacted_frame_at(bgra, w, h, ox, oy, 1.0, 0.1, 1, "test");
+            assert_eq!((slot.origin_x, slot.origin_y), (ox, oy));
+            assert_eq!(
+                (
+                    slot.bgra[masked],
+                    slot.bgra[masked + 1],
+                    slot.bgra[masked + 2]
+                ),
+                (12, 14, 18)
+            );
+        }
+
+        // Straddling window crossing the left edge of a right-hand monitor (1920, 0)
+        let straddle = Rect::new(1880, 10, 80, 50); // overlaps local x in [0, 40)
+        let mut bgra = vec![255u8; (w * h * 4) as usize];
+        apply_privacy_masks_in_frame(&mut bgra, w, h, 1920, 0, &[straddle]);
+        let inside_edge = (20 * w as usize + 10) * 4;
+        let outside_edge = (20 * w as usize + 60) * 4;
+        assert_eq!(
+            (
+                bgra[inside_edge],
+                bgra[inside_edge + 1],
+                bgra[inside_edge + 2]
+            ),
+            (12, 14, 18)
+        );
+        assert_eq!(
+            (
+                bgra[outside_edge],
+                bgra[outside_edge + 1],
+                bgra[outside_edge + 2]
+            ),
+            (255, 255, 255)
+        );
+    }
+
+    #[test]
     fn foveal_and_filmstrip_render_valid_jpegs() {
         let w = 320u32;
         let h = 240u32;
@@ -765,6 +911,8 @@ mod tests {
             timestamp_us: 1_000_000,
             width: w,
             height: h,
+            origin_x: 0,
+            origin_y: 0,
             bgra: Arc::new(bgra.clone()),
             tile_grid: TileGrid::from_bgra(&bgra, w, h),
             diff: TileDiff {

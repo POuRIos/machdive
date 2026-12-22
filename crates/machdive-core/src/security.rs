@@ -406,12 +406,24 @@ pub enum ApprovalState {
     Expired,
 }
 
+/// Full structured preview of a single action step shown to a human Admin before approval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalStepPreview {
+    pub index: usize,
+    pub op: String,
+    pub sensitive: bool,
+    pub summary: String,
+    pub details: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingApprovalView {
     pub request_id: String,
     pub steps_hash: String,
     pub summary: String,
     pub reason: String,
+    pub step_count: usize,
+    pub steps_preview: Vec<ApprovalStepPreview>,
     pub state: ApprovalState,
     pub expires_in_secs: u64,
 }
@@ -419,6 +431,7 @@ pub struct PendingApprovalView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalStatusView {
     pub request_id: String,
+    pub steps_hash: String,
     pub state: ApprovalState,
     pub expires_in_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,6 +443,7 @@ struct ApprovalRecord {
     steps_hash: String,
     summary: String,
     reason: String,
+    steps_preview: Vec<ApprovalStepPreview>,
     state: ApprovalState,
     expires_at: Instant,
     token: Option<Zeroizing<String>>,
@@ -457,6 +471,7 @@ impl ApprovalStore {
         steps_hash: String,
         summary: String,
         reason: String,
+        steps_preview: Vec<ApprovalStepPreview>,
         ttl_secs: u64,
     ) -> Result<PendingApprovalView, String> {
         let mut map = self.inner.write();
@@ -469,8 +484,9 @@ impl ApprovalStore {
         let rec = ApprovalRecord {
             request_id: request_id.clone(),
             steps_hash: steps_hash.clone(),
-            summary: summary.chars().take(240).collect(),
-            reason: reason.chars().take(240).collect(),
+            summary: summary.chars().take(512).collect(),
+            reason: reason.chars().take(512).collect(),
+            steps_preview,
             state: ApprovalState::Pending,
             expires_at: now + Duration::from_secs(ttl),
             token: None,
@@ -480,6 +496,8 @@ impl ApprovalStore {
             steps_hash: rec.steps_hash.clone(),
             summary: rec.summary.clone(),
             reason: rec.reason.clone(),
+            step_count: rec.steps_preview.len(),
+            steps_preview: rec.steps_preview.clone(),
             state: rec.state,
             expires_in_secs: ttl,
         };
@@ -498,6 +516,8 @@ impl ApprovalStore {
                 steps_hash: r.steps_hash.clone(),
                 summary: r.summary.clone(),
                 reason: r.reason.clone(),
+                step_count: r.steps_preview.len(),
+                steps_preview: r.steps_preview.clone(),
                 state: r.state,
                 expires_in_secs: r.expires_at.saturating_duration_since(now).as_secs(),
             })
@@ -538,6 +558,7 @@ impl ApprovalStore {
         }
         Ok(ApprovalStatusView {
             request_id: rec.request_id.clone(),
+            steps_hash: rec.steps_hash.clone(),
             state: rec.state,
             expires_in_secs: rec.expires_at.saturating_duration_since(now).as_secs(),
             approval_token: rec.token.as_ref().map(|t| (**t).clone()),
@@ -551,6 +572,7 @@ impl ApprovalStore {
         let rec = map.get(request_id)?;
         Some(ApprovalStatusView {
             request_id: rec.request_id.clone(),
+            steps_hash: rec.steps_hash.clone(),
             state: rec.state,
             expires_in_secs: rec.expires_at.saturating_duration_since(now).as_secs(),
             approval_token: if rec.state == ApprovalState::Approved {
@@ -678,7 +700,7 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> bool {
     allowed.iter().any(|a| a == &o)
 }
 
-fn is_reparse_or_symlink(path: &Path) -> bool {
+pub fn is_reparse_or_symlink(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -790,10 +812,10 @@ pub fn validate_clip_path(
         managed_dir.join(path)
     };
 
-    // Reject symlinks or reparse points on the target or any existing ancestor.
+    // Reject symlinks or reparse points on the target or any ancestor (including broken symlinks).
     let mut check_anc: Option<&Path> = Some(&resolved);
     while let Some(cur) = check_anc {
-        if cur.exists() && is_reparse_or_symlink(cur) {
+        if is_reparse_or_symlink(cur) {
             return Err("Clip out_path must not traverse symlinks or reparse points".to_string());
         }
         check_anc = cur.parent();
@@ -831,17 +853,24 @@ pub fn verify_canonical_clip_target(
 
     let mut ancestor = target;
     let canon_ancestor = loop {
-        if ancestor.exists() {
-            if is_reparse_or_symlink(ancestor) {
-                return Err("Clip out_path ancestor is a symlink or reparse point".to_string());
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                if is_reparse_or_symlink(ancestor) {
+                    return Err("Clip out_path ancestor is a symlink or reparse point".to_string());
+                }
+                break std::fs::canonicalize(ancestor)
+                    .map_err(|e| format!("Failed to canonicalize clip path ancestor: {e}"))?;
             }
-            break std::fs::canonicalize(ancestor)
-                .map_err(|e| format!("Failed to canonicalize clip path ancestor: {e}"))?;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(p) = ancestor.parent() else {
+                    return Err("Clip out_path has no existing ancestor directory".to_string());
+                };
+                ancestor = p;
+            }
+            Err(e) => {
+                return Err(format!("Failed to inspect clip path ancestor: {e}"));
+            }
         }
-        let Some(p) = ancestor.parent() else {
-            return Err("Clip out_path has no existing ancestor directory".to_string());
-        };
-        ancestor = p;
     };
 
     let anc_norm = normalize_canonical_for_compare(&canon_ancestor);
@@ -1173,24 +1202,63 @@ mod tests {
     #[test]
     fn approval_store_binds_hash_and_is_single_use() {
         let store = ApprovalStore::new();
+        let previews = vec![ApprovalStepPreview {
+            index: 0,
+            op: "close_window".into(),
+            sensitive: true,
+            summary: "close_window app=\"Notepad\"".into(),
+            details: serde_json::json!({ "app": "Notepad" }),
+        }];
         let req = store
             .request(
                 "req_1".into(),
                 "hash_abc".into(),
-                "close_window Notepad".into(),
+                "close_window app=\"Notepad\"".into(),
                 "cleanup".into(),
+                previews,
                 60,
             )
             .unwrap();
         assert_eq!(req.state, ApprovalState::Pending);
+        assert_eq!(req.step_count, 1);
+        assert_eq!(req.steps_preview[0].op, "close_window");
+        assert_eq!(req.steps_hash, "hash_abc");
         assert_eq!(store.pending_count(), 1);
+
+        let pending = store.list_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].reason, "cleanup");
+        assert_eq!(pending[0].steps_preview[0].details["app"], "Notepad");
 
         let dec = store.decide("req_1", true, "tok_xyz".into()).unwrap();
         assert_eq!(dec.state, ApprovalState::Approved);
+        assert_eq!(dec.steps_hash, "hash_abc");
         assert!(store.consume("tok_xyz", "hash_wrong").is_err());
         assert!(store.consume("tok_xyz", "hash_abc").is_ok());
         // Replay rejected
         assert!(store.consume("tok_xyz", "hash_abc").is_err());
+    }
+
+    #[test]
+    fn broken_symlink_clip_path_is_rejected() {
+        let managed =
+            std::env::temp_dir().join(format!("machdive_broken_sym_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&managed);
+        std::fs::create_dir_all(&managed).unwrap();
+        let dangling_target = std::env::temp_dir().join("machdive_nonexistent_outside_target.mp4");
+        let link_path = managed.join("broken_clip.mp4");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&dangling_target, &link_path).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&dangling_target, &link_path).is_ok();
+
+        if created {
+            assert!(is_reparse_or_symlink(&link_path));
+            assert!(validate_clip_path(link_path.to_str(), &managed, None, false).is_err());
+            assert!(verify_canonical_clip_target(&link_path, &managed, None, false).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&managed);
     }
 
     #[test]

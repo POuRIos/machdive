@@ -1,4 +1,4 @@
-"""Universal MCP stdio server for MachDive v3.0.0 (11 tools, RBAC & no agent allow_destructive)."""
+"""Universal MCP stdio server for MachDive v3.1.0 (11 tools, RBAC & no agent allow_destructive)."""
 
 from __future__ import annotations
 
@@ -270,7 +270,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "3.0.0"},
+                "serverInfo": {"name": "machdive", "version": "3.1.0"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

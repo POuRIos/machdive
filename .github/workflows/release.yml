@@ -1,0 +1,84 @@
+name: MachDive Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  verify-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify 100% English-only repository
+        run: python scripts/verify_english_only.py
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lint check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release -p machdive-engine
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade websockets
+      - name: Ensure FFmpeg is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+      - name: Run skill, parity, security, and SDK gates
+        shell: pwsh
+        env:
+          MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
+        run: |
+          python -m unittest tests/test_skill_integrity.py tests/test_fallback_parity.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py -v
+          exit $LASTEXITCODE
+      - name: Package release artifacts, SHA256SUMS.txt, and PROVENANCE.json
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) {
+            $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $tag = "v$cargoVer"
+          }
+          $ver = $tag.TrimStart("v")
+          .\scripts\build_release.ps1 -Version $ver
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/machdive-v*-windows-x86_64.exe
+            dist/machdive-skill-v*.zip
+            dist/SHA256SUMS.txt
+            dist/PROVENANCE.json
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $files = Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName }
+          $existing = gh release view $env:RELEASE_TAG --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG @files --clobber --repo "${{ github.repository }}"
+          } else {
+            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG (Sentinel Hardened)" --generate-notes --latest --repo "${{ github.repository }}"
+          }

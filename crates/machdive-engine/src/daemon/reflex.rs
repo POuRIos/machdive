@@ -76,11 +76,26 @@ pub async fn reflex_internal(
     }
 
     if state.input.is_desktop_locked() {
-        let msg = "Visual reflex blocked: desktop is locked or on a secure desktop".to_string();
+        let lock_state = state.input.desktop_lock_state_str();
+        state.safety.set_workstation_lock_state(lock_state, true);
+        let msg =
+            format!("Visual reflex blocked: desktop lock state is '{lock_state}' (fail-closed)");
         state.audit.record(
             AuditCategory::Reflex,
             role.as_str(),
             "blocked_locked",
+            msg.clone(),
+        );
+        return Err(msg);
+    }
+
+    if state.safety.is_hardware_hooks_degraded() {
+        let msg = "Visual reflexes disabled while low-level hardware safety hooks are degraded"
+            .to_string();
+        state.audit.record(
+            AuditCategory::Reflex,
+            role.as_str(),
+            "blocked_hooks_degraded",
             msg.clone(),
         );
         return Err(msg);
