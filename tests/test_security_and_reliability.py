@@ -71,29 +71,32 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         self.assertTrue(data.get("expires_at"))
 
         if os.name == "nt":
-            out = subprocess.check_output(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    (
-                        f"$acl = Get-Acl '{sp}'; "
-                        "Write-Output ('PROTECTED=' + $acl.AreAccessRulesProtected); "
-                        "$acl.Access | ForEach-Object { $_.IdentityReference.Value }"
-                    ),
-                ],
-                text=True,
-            )
-            lines = [line.strip() for line in out.splitlines() if line.strip()]
-            self.assertIn("PROTECTED=True", lines, "session.json ACL inheritance must be disabled")
-            identities = [line for line in lines if not line.startswith("PROTECTED=")]
-            user = os.environ.get("USERNAME", "").lower()
-            self.assertTrue(identities, "Expected ACL entries")
-            for ident in identities:
-                ident_lc = ident.lower()
-                for forbidden in ("everyone", "users", "authenticated users"):
-                    self.assertNotIn(forbidden, ident_lc, f"Forbidden broad ACL entry: {ident}")
-                self.assertIn(user, ident_lc, f"Unexpected non-owner ACL entry: {ident}")
+            who_out = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+            account, sid = [p.strip().strip('"') for p in who_out.strip().split(",", 1)]
+            account_lc = account.lower()
+            short_lc = account.rsplit("\\", 1)[-1].lower()
+            sid_lc = sid.lower()
+
+            acl_out = subprocess.check_output(["icacls", str(sp)], text=True)
+            prefix = str(sp).lower()
+            saw_owner = False
+            for raw_line in acl_out.splitlines():
+                line = raw_line.strip()
+                if not line or line.lower().startswith("successfully processed"):
+                    continue
+                if line.lower().startswith(prefix):
+                    line = line[len(prefix) :].strip()
+                if not line or ":" not in line:
+                    continue
+                self.assertNotIn("(I)", line, f"Unexpected inherited ACE on session.json: {line}")
+                principal = line.split(":", 1)[0].strip().lstrip("*").lower()
+                for forbidden in ("everyone", "builtin\\users", "users", "authenticated users", "s-1-1-0", "s-1-5-32-545", "s-1-5-11"):
+                    self.assertNotEqual(principal, forbidden, f"Forbidden broad ACL principal: {line}")
+                if principal in (account_lc, sid_lc) or principal.endswith(f"\\{short_lc}"):
+                    saw_owner = True
+                else:
+                    self.fail(f"Unexpected non-owner ACL principal on session.json: {line}")
+            self.assertTrue(saw_owner, f"Expected owner ACE for {account} in icacls output:\n{acl_out}")
 
     def test_02_minimal_health_endpoint(self) -> None:
         code, raw = self._raw_http("GET", "/health")
@@ -294,8 +297,15 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             self.assertEqual(matching[0]["title"], "[REDACTED]")
             self.assertEqual(matching[0]["process_name"], "[REDACTED]")
 
-            obs = self.obs.observe(mode="delta_patch")
-            self.assertGreaterEqual(obs["redacted_windows"], 1)
+            redacted_count = 0
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                obs = self.obs.observe(mode="delta_patch", quality=82)
+                redacted_count = obs.get("redacted_windows", 0)
+                if redacted_count >= 1:
+                    break
+                time.sleep(0.1)
+            self.assertGreaterEqual(redacted_count, 1)
         finally:
             self.admin.safety("set_blocklist", blocklist=orig)
 
