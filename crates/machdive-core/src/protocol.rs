@@ -414,8 +414,12 @@ pub struct ActBatchRequest {
     pub steps: Vec<ActionStep>,
     #[serde(default)]
     pub verify_change: bool,
+    /// Honored ONLY for `Role::Admin` out-of-band callers; ignored/rejected for `Operator`.
     #[serde(default)]
     pub allow_destructive: bool,
+    /// Single-use human-approved token bound to the exact SHA-256 fingerprint of `steps`.
+    #[serde(default)]
+    pub approval_token: Option<String>,
     #[serde(default = "default_false")]
     pub settle_after: bool,
     #[serde(default = "default_quiet_ms")]
@@ -500,11 +504,21 @@ pub struct SafetyState {
     pub manual_pause: bool,
     pub human_deadzone_px: i32,
     pub privacy_blocklist: Vec<String>,
+    #[serde(default)]
+    pub privacy_mode: String,
+    #[serde(default)]
+    pub privacy_allowlist: Vec<String>,
     pub last_takeover_reason: Option<String>,
     #[serde(default)]
     pub emergency_stop_active: bool,
     #[serde(default)]
     pub launch_allowlist: Vec<String>,
+    #[serde(default)]
+    pub hardware_hooks_active: bool,
+    #[serde(default)]
+    pub workstation_locked: bool,
+    #[serde(default)]
+    pub pending_approvals: usize,
 }
 
 /// Overall daemon status.
@@ -534,6 +548,20 @@ pub struct DaemonStatus {
     pub token_expires_in_secs: u64,
     #[serde(default)]
     pub auth_role: String,
+    #[serde(default)]
+    pub capture_active: bool,
+    #[serde(default)]
+    pub capture_state: String,
+    #[serde(default)]
+    pub idle_stop_secs: u64,
+    #[serde(default)]
+    pub idle_seconds: f64,
+    #[serde(default)]
+    pub last_wake_ms: f32,
+    #[serde(default)]
+    pub wgc_border_hidden: bool,
+    #[serde(default)]
+    pub audit_events_count: usize,
     pub hud_enabled: bool,
     pub safety: SafetyState,
 }
@@ -563,6 +591,13 @@ pub struct ReflexTrigger {
     pub region: Option<Rect>,
     #[serde(default)]
     pub app: Option<String>,
+    /// Optional exact case-insensitive process name filter for `window_appear` (safer than title substring).
+    #[serde(default)]
+    pub process_name: Option<String>,
+}
+
+fn default_one() -> u32 {
+    1
 }
 
 /// Request payload for `POST /reflex` and `machdive_reflex`.
@@ -572,8 +607,12 @@ pub struct ReflexRequest {
     pub then_steps: Vec<ActionStep>,
     #[serde(default = "default_reflex_timeout_ms")]
     pub timeout_ms: u64,
+    /// Accepted for backward deserialization only; `true` is unconditionally rejected for reflexes.
     #[serde(default)]
     pub allow_destructive: bool,
+    /// Maximum trigger fires (enforced single-shot, capped at 1).
+    #[serde(default = "default_one")]
+    pub max_fires: u32,
     #[serde(default)]
     pub return_observation: bool,
 }

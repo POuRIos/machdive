@@ -1,17 +1,15 @@
-# MachDive v2.0 (HyperLive) Architecture
+# MachDive v3.0.0 ("Sentinel") Architecture Reference
 
-1. **FoveaStream (Persistent 60 FPS GPU Capture)**
-   - **Windows:** `Windows.Graphics.Capture` (WGC) free-threaded frame pool (`wgc_gpu_60fps`) → DXGI Desktop Duplication fallback → persistent GDI `BitBlt` `DIBSection` fallback. Per-monitor DPI awareness (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`).
-   - **macOS / Linux:** Native ScreenCapture / Wayland (`grim`) / X11 (`scrot`) backends.
-   - **Ring Buffer:** 180-frame RAM ring buffer with microsecond timestamps and zero disk I/O.
+## Capture & Redaction Pipeline
+- **Windows (`Production`):** Lazy on-demand `Windows.Graphics.Capture` free-threaded 60 FPS GPU pool (`wgc_gpu_60fps`) with automatic DXGI Desktop Duplication and GDI `DIBSection` fallbacks. Supports `--idle-stop-secs` (default `20` in `mcp` mode) and `--wgc-border hide|show`.
+- **Linux (`Experimental`):** Non-60-FPS stdout-pipe capture (`grim -t png -` / `import -window root png:-`) with private `0600` zero-wiped temp fallback for `scrot`.
+- **macOS (`Experimental`):** Non-60-FPS capture via unique `0600` zero-wiped temp file inside `~/.machdive/tmp`.
+- **Ingress Privacy Redaction:** Runs in RAM before frames enter `VideoRingBuffer`, `TileGrid`, `DeltaPatch`, WebSocket streams, or MP4 clips. Supports expanded 27-keyword default blocklist and opt-in `--privacy-mode allowlist` with `16 px` drag-safe mask padding and a `250 ms` trail.
 
-2. **Background Caches & Optical Event Timeline**
-   - **16x16 Tile Motion Differ (`0.19 ms` on 1080p):** Emits `dirty_tiles`, `changed_ratio`, `dirty_bbox`, `quiet_ms`, and `motion_state`.
-   - **EventTimeline:** Continuous 256-entry ring buffer emitting `window_focus_changed`, `popup_appeared`, `region_mutated`, `motion_started`, `ui_settled`, and `reflex_fired`.
-   - **WindowCache:** Background 250 ms refresh + instant `0.002 ms` `GetForegroundWindow()` invalidation.
-   - **LiveFrameCache:** Background encoder thread pre-encodes `delta_patch`, `foveal`, and `stream` JPEGs + base64 once per dirty frame so `/observe`, `/stream/mjpeg`, and `/ws/live?frames=1` serve bytes directly from RAM.
-
-3. **Closed-Loop `ReflexEngine` & Live Streaming**
-   - **`POST /reflex` (`machdive_reflex`):** Awaits `frame_notify` inside the 60 FPS GPU loop and executes `then_steps` in milliseconds with zero LLM round-trip.
-   - **`GET /ws/live?frames=1&fps=30&mode=stream|delta`:** True live binary JPEG WebSocket stream paired with JSON optical events.
-   - **Fast Video Clips (`video_clip.rs`):** 2x downscales frames >1280px wide before piping straight into FFmpeg (`h264_nvenc` → `h264_qsv` → `libx264`).
+## Background Threads
+1. `machdive-foveastream` — On-demand capture, synchronous privacy refresh on wake, auto-idle stop (`clear_and_zeroize()`).
+2. `machdive-wincache` — Display/window refresher (`50 ms` active, `250 ms` idle) and clip retention cleanup.
+3. `machdive-stream-enc` — Dedicated WebSocket/MJPEG JPEG encoder active only with live subscribers.
+4. `machdive-observe-enc` — On-demand Foveal and DeltaPatch pre-encoder.
+5. `machdive-safety-watch` — Always-on watchdog (`200 Hz` active batch, `20 Hz` idle) monitoring physical `ESC`, `Ctrl+Alt+Shift+R`, mouse divergence, and workstation lock state.
+6. `machdive-ll-hooks` (Windows) — Low-level `WH_KEYBOARD_LL` and `WH_MOUSE_LL` message-pump thread.

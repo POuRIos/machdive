@@ -1,10 +1,11 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v2.1."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v3.0.0."""
 
 from __future__ import annotations
 
 import http.client
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -49,7 +50,11 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive client for hardened MachDive v2.1 with RBAC roles."""
+    """Persistent HTTP/1.1 keep-alive client for MachDive v3.0.0 (Sentinel).
+
+    Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
+    Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
+    """
 
     def __init__(
         self,
@@ -59,16 +64,22 @@ class MachDiveClient:
         startup_timeout: float = 8.0,
         role: str = "operator",
         token: Optional[str] = None,
+        extra_args: Optional[List[str]] = None,
     ) -> None:
         self.default_port = port
         self.fps = fps
         self.auto_start = auto_start
         self.startup_timeout = startup_timeout
         self.role = role.strip().lower()
+        self._extra_args = list(extra_args or [])
+        if token is None and self.role == "admin":
+            env_adm = os.environ.get("MACHDIVE_ADMIN_TOKEN", "").strip()
+            token = env_adm if env_adm else None
         self._explicit_token = token
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._port: Optional[int] = None
         self._token: Optional[str] = token
+        self._refresh_token: Optional[str] = None
         self._conn: Optional[http.client.HTTPConnection] = None
         self._lock = threading.Lock()
 
@@ -107,30 +118,22 @@ class MachDiveClient:
             if self._port != new_port:
                 self._close_conn()
             self._port = new_port
+            if data.get("refresh_token"):
+                self._refresh_token = str(data["refresh_token"])
             if self._explicit_token is not None:
                 self._token = self._explicit_token
+            elif self.role == "admin":
+                # Never load admin tokens from disk.
+                return True
             else:
                 tokens = data.get("tokens")
                 if isinstance(tokens, dict) and tokens.get(self.role):
                     self._token = str(tokens[self.role])
-                else:
+                elif data.get("token"):
                     self._token = str(data["token"])
             return True
         except Exception:
             return False
-
-    def _read_admin_token(self) -> Optional[str]:
-        path = session_file_path()
-        if not path.is_file():
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            tokens = data.get("tokens")
-            if isinstance(tokens, dict) and tokens.get("admin"):
-                return str(tokens["admin"])
-            return str(data.get("token") or "") or None
-        except Exception:
-            return None
 
     def _health_ok(self) -> bool:
         if not self._port:
@@ -154,6 +157,13 @@ class MachDiveClient:
         if not self.auto_start:
             raise MachDiveError("MachDive daemon is not running and auto_start=False")
 
+        env = os.environ.copy()
+        if self.role == "admin":
+            if not self._explicit_token:
+                self._explicit_token = secrets.token_hex(32)
+                self._token = self._explicit_token
+            env["MACHDIVE_ADMIN_TOKEN"] = self._explicit_token
+
         native = find_native_binary()
         if native:
             cmd = [str(native), "daemon", "--port", str(self.default_port), "--fps", str(self.fps)]
@@ -167,6 +177,7 @@ class MachDiveClient:
                 "--fps",
                 str(self.fps),
             ]
+        cmd.extend(self._extra_args)
 
         creation_flags = 0
         if os.name == "nt":
@@ -178,6 +189,7 @@ class MachDiveClient:
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
             creationflags=creation_flags,
         )
 
@@ -187,6 +199,35 @@ class MachDiveClient:
                 return
             time.sleep(0.05)
         raise MachDiveError("Timed out waiting for MachDive daemon to become healthy")
+
+    def refresh_session(self) -> Dict[str, Any]:
+        """Renews non-admin tokens via POST /session/refresh using refresh_token from session.json."""
+        self._load_session()
+        if not self._port or not self._refresh_token:
+            raise MachDiveError("No refresh_token available in session.json")
+        body = json.dumps({"refresh_token": self._refresh_token}).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=5.0)
+        try:
+            conn.request(
+                "POST",
+                "/session/refresh",
+                body=body,
+                headers={"Content-Type": "application/json", "Connection": "close"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                raise MachDiveError(f"HTTP {resp.status} on /session/refresh: {raw.decode('utf-8', 'replace')}")
+            data = json.loads(raw.decode("utf-8"))
+        finally:
+            conn.close()
+        self._refresh_token = data.get("refresh_token", self._refresh_token)
+        if self.role != "admin" and self._explicit_token is None:
+            key = "observer_token" if self.role == "observer" else "operator_token"
+            if data.get(key):
+                self._token = str(data[key])
+        self._load_session()
+        return data
 
     def _request(
         self,
@@ -199,6 +240,11 @@ class MachDiveClient:
         with self._lock:
             self.ensure_running()
             use_token = token_override if token_override is not None else self._token
+            if not use_token:
+                raise MachDiveError(
+                    f"Missing bearer token for role='{self.role}'"
+                    + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
+                )
             body: Optional[bytes] = None
             headers = {
                 "Authorization": f"Bearer {use_token}",
@@ -209,12 +255,22 @@ class MachDiveClient:
                 headers["Content-Type"] = "application/json"
 
             last_err: Optional[Exception] = None
+            refreshed = False
             for attempt in range(2):
                 try:
                     conn = self._get_conn(timeout=timeout)
                     conn.request(method, path, body=body, headers=headers)
                     resp = conn.getresponse()
                     raw = resp.read()
+                    if resp.status == 401 and not refreshed and self.role != "admin" and token_override is None:
+                        refreshed = True
+                        try:
+                            self.refresh_session()
+                            use_token = self._token
+                            headers["Authorization"] = f"Bearer {use_token}"
+                            continue
+                        except Exception:
+                            pass
                     if resp.status >= 400:
                         msg = raw.decode("utf-8", errors="replace")
                         if use_token and use_token in msg:
@@ -239,9 +295,6 @@ class MachDiveClient:
             raise MachDiveError(f"Request {path} failed: {err_text}") from None
 
     def ws_live_url(self, frames: bool = True, fps: int = 30, mode: str = "stream") -> str:
-        """Returns the WebSocket URL WITHOUT embedding any bearer token in the query string.
-        Pass `additional_headers=client.ws_auth_headers()` when connecting, or use `create_ws_ticket()`.
-        """
         self.ensure_running()
         f_flag = "1" if frames else "0"
         return f"ws://127.0.0.1:{self._port}/ws/live?frames={f_flag}&fps={fps}&mode={mode}"
@@ -255,7 +308,11 @@ class MachDiveClient:
 
     def rotate_session(self) -> Dict[str, Any]:
         res = self._request("POST", "/session/rotate", {})
-        self._explicit_token = None
+        if self.role == "admin" and res.get("admin_token"):
+            self._explicit_token = str(res["admin_token"])
+            self._token = self._explicit_token
+        else:
+            self._explicit_token = None
         self._load_session()
         return res
 
@@ -264,6 +321,25 @@ class MachDiveClient:
 
     def status(self) -> Dict[str, Any]:
         return self._request("GET", "/status")
+
+    def audit(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
+        return self._request("GET", f"/audit?since_id={since_id}&limit={limit}")
+
+    def request_approval(self, steps: List[Dict[str, Any]], reason: str = "", ttl_secs: int = 60) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/approval/request",
+            {"steps": steps, "reason": reason, "ttl_secs": ttl_secs},
+        )
+
+    def pending_approvals(self) -> Dict[str, Any]:
+        return self._request("GET", "/approval/pending")
+
+    def decide_approval(self, request_id: str, approve: bool = True) -> Dict[str, Any]:
+        return self._request("POST", "/approval/decide", {"request_id": request_id, "approve": approve})
+
+    def approval_status(self, request_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/approval/status?request_id={request_id}")
 
     def observe(
         self,
@@ -316,6 +392,7 @@ class MachDiveClient:
         then_steps: List[Dict[str, Any]],
         timeout_ms: int = 5000,
         allow_destructive: bool = False,
+        max_fires: int = 1,
         return_observation: bool = False,
     ) -> Dict[str, Any]:
         return self._request(
@@ -326,6 +403,7 @@ class MachDiveClient:
                 "then_steps": then_steps,
                 "timeout_ms": timeout_ms,
                 "allow_destructive": allow_destructive,
+                "max_fires": max_fires,
                 "return_observation": return_observation,
             },
             timeout=(timeout_ms / 1000.0) + 10.0,
@@ -339,23 +417,22 @@ class MachDiveClient:
         steps: List[Dict[str, Any]],
         verify_change: bool = False,
         allow_destructive: bool = False,
+        approval_token: Optional[str] = None,
         settle_after: bool = False,
         settle_quiet_ms: int = 90,
         return_observation: bool = False,
     ) -> Dict[str, Any]:
-        return self._request(
-            "POST",
-            "/act",
-            {
-                "steps": steps,
-                "verify_change": verify_change,
-                "allow_destructive": allow_destructive,
-                "settle_after": settle_after,
-                "settle_quiet_ms": settle_quiet_ms,
-                "return_observation": return_observation,
-            },
-            timeout=30.0,
-        )
+        payload: Dict[str, Any] = {
+            "steps": steps,
+            "verify_change": verify_change,
+            "allow_destructive": allow_destructive,
+            "settle_after": settle_after,
+            "settle_quiet_ms": settle_quiet_ms,
+            "return_observation": return_observation,
+        }
+        if approval_token is not None:
+            payload["approval_token"] = approval_token
+        return self._request("POST", "/act", payload, timeout=30.0)
 
     def clip(
         self,
@@ -389,8 +466,14 @@ class MachDiveClient:
     def stop(self) -> Dict[str, Any]:
         if not (self._load_session() and self._health_ok()):
             self._close_conn()
+            if self._proc is not None and self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
             return {"ok": True, "message": "not running"}
-        admin_tok = self._read_admin_token()
+        admin_tok = self._explicit_token or os.environ.get("MACHDIVE_ADMIN_TOKEN")
         try:
             res = self._request("POST", "/stop", {}, token_override=admin_tok)
             self._close_conn()
@@ -398,3 +481,9 @@ class MachDiveClient:
         except MachDiveError:
             self._close_conn()
             return {"ok": True, "stopping": True}
+        finally:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._proc.terminate()

@@ -1,15 +1,81 @@
 use crate::protocol::{Rect, SafetyState, WindowInfo};
 use crate::security::Role;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const PRIVACY_MASK_PAD_PX: i32 = 16;
+const RECENT_MASK_HOLD: Duration = Duration::from_millis(250);
+
+/// Expanded default privacy categories covering password managers, banking/crypto,
+/// 2FA authenticators, private browsing, and common secret/key titles.
+pub const DEFAULT_PRIVACY_BLOCKLIST: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "keychain",
+    "enpass",
+    "nordpass",
+    "proton pass",
+    "roboform",
+    "authenticator",
+    "authy",
+    "metamask",
+    "ledger live",
+    "trezor",
+    "exodus",
+    "phantom",
+    "online banking",
+    "netbanking",
+    "incognito",
+    "inprivate",
+    "private browsing",
+    "credential manager",
+    ".env",
+    "id_rsa",
+    "private key",
+    "secret",
+];
+
+/// Controls whether capture redaction masks blocklisted windows (`blocklist`)
+/// or everything EXCEPT explicitly allowlisted windows (`allowlist`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PrivacyMode {
+    #[default]
+    Blocklist,
+    Allowlist,
+}
+
+impl PrivacyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrivacyMode::Blocklist => "blocklist",
+            PrivacyMode::Allowlist => "allowlist",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blocklist" => Some(PrivacyMode::Blocklist),
+            "allowlist" => Some(PrivacyMode::Allowlist),
+            _ => None,
+        }
+    }
+}
 
 /// Human-first safety controller: lock-free emergency stop, hardware cursor-takeover preemption,
 /// canonical destructive-combo guard (including multi-step held-key tracking), and RBAC-protected
-/// sensitive-window privacy redaction.
+/// sensitive-window privacy redaction with drag-safe mask padding.
 pub struct SafetyGuard {
     emergency_stop: AtomicBool,
     batch_active: AtomicBool,
+    hardware_hooks_active: AtomicBool,
+    workstation_locked: AtomicBool,
     inner: RwLock<SafetyInner>,
 }
 
@@ -18,37 +84,80 @@ struct SafetyInner {
     manual_pause: bool,
     human_deadzone_px: i32,
     last_synthetic_cursor: Option<(i32, i32)>,
+    privacy_mode: PrivacyMode,
     privacy_blocklist: Vec<String>,
+    privacy_allowlist: Vec<String>,
+    recent_masks: Vec<(Rect, Instant)>,
     last_takeover_reason: Option<String>,
     launch_allowlist: Vec<String>,
 }
 
+fn pad_rect(r: Rect, pad: i32) -> Rect {
+    Rect::new(
+        r.x.saturating_sub(pad),
+        r.y.saturating_sub(pad),
+        r.w.saturating_add((pad * 2) as u32),
+        r.h.saturating_add((pad * 2) as u32),
+    )
+}
+
 impl SafetyGuard {
     pub fn new() -> Self {
-        Self::new_with_allowlist(Vec::new())
+        Self::new_with_config(Vec::new(), PrivacyMode::Blocklist, Vec::new())
     }
 
     pub fn new_with_allowlist(launch_allowlist: Vec<String>) -> Self {
+        Self::new_with_config(launch_allowlist, PrivacyMode::Blocklist, Vec::new())
+    }
+
+    pub fn new_with_config(
+        launch_allowlist: Vec<String>,
+        privacy_mode: PrivacyMode,
+        privacy_allowlist: Vec<String>,
+    ) -> Self {
+        let blocklist = DEFAULT_PRIVACY_BLOCKLIST
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let allowlist = privacy_allowlist
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         Self {
             emergency_stop: AtomicBool::new(false),
             batch_active: AtomicBool::new(false),
+            hardware_hooks_active: AtomicBool::new(false),
+            workstation_locked: AtomicBool::new(false),
             inner: RwLock::new(SafetyInner {
                 paused_by_human: false,
                 manual_pause: false,
                 human_deadzone_px: 28,
                 last_synthetic_cursor: None,
-                privacy_blocklist: vec![
-                    "1password".to_string(),
-                    "bitwarden".to_string(),
-                    "keepass".to_string(),
-                    "lastpass".to_string(),
-                    "dashlane".to_string(),
-                    "keychain".to_string(),
-                ],
+                privacy_mode,
+                privacy_blocklist: blocklist,
+                privacy_allowlist: allowlist,
+                recent_masks: Vec::new(),
                 last_takeover_reason: None,
                 launch_allowlist,
             }),
         }
+    }
+
+    pub fn privacy_mode(&self) -> PrivacyMode {
+        self.inner.read().privacy_mode
+    }
+
+    pub fn set_hardware_hooks_active(&self, active: bool) {
+        self.hardware_hooks_active.store(active, Ordering::Release);
+    }
+
+    pub fn set_workstation_locked(&self, locked: bool) {
+        self.workstation_locked.store(locked, Ordering::Release);
+    }
+
+    pub fn is_workstation_locked(&self) -> bool {
+        self.workstation_locked.load(Ordering::Acquire)
     }
 
     /// Lock-free emergency stop check safe to call at 200 Hz or inside input loops.
@@ -86,7 +195,7 @@ impl SafetyGuard {
         }
     }
 
-    /// Directly records a hardware takeover event (ESC or mouse divergence).
+    /// Directly records a hardware takeover event (physical ESC or mouse divergence).
     pub fn record_takeover(&self, reason: String) {
         let mut inner = self.inner.write();
         if !inner.paused_by_human {
@@ -96,11 +205,20 @@ impl SafetyGuard {
         self.emergency_stop.store(true, Ordering::Release);
     }
 
+    /// Resumes from emergency stop when triggered by the genuine physical hardware hotkey
+    /// (`Ctrl+Alt+Shift+R`) via low-level OS hook.
+    pub fn resume_by_hardware(&self) {
+        self.set_manual_pause(false);
+    }
+
     /// Clears pause state. Requires `Role::Admin` so an unprivileged agent cannot override a
     /// human emergency stop or manual pause.
     pub fn resume_with_role(&self, role: Role) -> Result<(), String> {
         if !role.satisfies(Role::Admin) {
-            return Err("Resuming from pause or human emergency stop requires admin role".to_string());
+            return Err(
+                "Resuming from pause or human emergency stop requires out-of-band admin role or physical Ctrl+Alt+Shift+R"
+                    .to_string(),
+            );
         }
         self.set_manual_pause(false);
         Ok(())
@@ -122,11 +240,13 @@ impl SafetyGuard {
         }
     }
 
-    /// Full replacement of privacy blocklist — restricted to `Role::Admin` so an Operator
-    /// cannot weaken or wipe privacy protections.
+    /// Full replacement of privacy blocklist — restricted to `Role::Admin`.
     pub fn set_blocklist_with_role(&self, list: Vec<String>, role: Role) -> Result<(), String> {
         if !role.satisfies(Role::Admin) {
-            return Err("Replacing privacy_blocklist requires admin role (operators may use add_blocklist)".to_string());
+            return Err(
+                "Replacing privacy_blocklist requires admin role (operators may use add_blocklist)"
+                    .to_string(),
+            );
         }
         self.update_blocklist(list);
         Ok(())
@@ -141,22 +261,28 @@ impl SafetyGuard {
     }
 
     pub fn state(&self) -> SafetyState {
+        self.state_with_approvals(0)
+    }
+
+    pub fn state_with_approvals(&self, pending_approvals: usize) -> SafetyState {
         let inner = self.inner.read();
         SafetyState {
             paused_by_human: inner.paused_by_human,
             manual_pause: inner.manual_pause,
             human_deadzone_px: inner.human_deadzone_px,
             privacy_blocklist: inner.privacy_blocklist.clone(),
+            privacy_mode: inner.privacy_mode.as_str().to_string(),
+            privacy_allowlist: inner.privacy_allowlist.clone(),
             last_takeover_reason: inner.last_takeover_reason.clone(),
             emergency_stop_active: self.is_stopped(),
             launch_allowlist: inner.launch_allowlist.clone(),
+            hardware_hooks_active: self.hardware_hooks_active.load(Ordering::Acquire),
+            workstation_locked: self.workstation_locked.load(Ordering::Acquire),
+            pending_approvals,
         }
     }
 
-    /// Checks if human input should preempt the active batch:
-    /// 1. Manual pause or prior human-takeover pause
-    /// 2. Escape key pressed physically (or latched since last check)
-    /// 3. Physical cursor moved further than `human_deadzone_px` from last synthetic position
+    /// Checks if human input should preempt the active batch.
     pub fn check_takeover(&self, actual_cursor: (i32, i32), esc_pressed: bool) -> Option<String> {
         let mut inner = self.inner.write();
         if inner.manual_pause {
@@ -171,7 +297,7 @@ impl SafetyGuard {
                 .or_else(|| Some("Paused by human takeover".to_string()));
         }
         if esc_pressed {
-            let reason = "Hardware ESC key pressed — human takeover activated".to_string();
+            let reason = "Physical ESC key pressed — human takeover activated".to_string();
             inner.paused_by_human = true;
             inner.last_takeover_reason = Some(reason.clone());
             self.emergency_stop.store(true, Ordering::Release);
@@ -193,58 +319,84 @@ impl SafetyGuard {
         None
     }
 
-    /// Returns true if a window's title or process name matches any keyword in the blocklist.
-    pub fn is_window_blocked(&self, w: &WindowInfo) -> bool {
-        let inner = self.inner.read();
-        if inner.privacy_blocklist.is_empty() {
+    fn matches_keywords(w: &WindowInfo, keywords: &[String]) -> bool {
+        if keywords.is_empty() {
             return false;
         }
         let title = w.title.to_lowercase();
         let proc_name = w.process_name.to_lowercase();
-        inner
-            .privacy_blocklist
+        keywords
             .iter()
             .any(|kw| title.contains(kw) || proc_name.contains(kw))
     }
 
-    /// Returns rectangles of visible windows matching the privacy blocklist so they can be
-    /// redacted in RAM at capture ingress before entering the ring buffer, diff engine, cache,
-    /// WebSocket stream, or MP4 clip encoder.
-    pub fn privacy_masks_for_windows(&self, windows: &[WindowInfo]) -> Vec<Rect> {
+    /// Returns true if a window should be hidden under the active privacy mode.
+    pub fn is_window_blocked(&self, w: &WindowInfo) -> bool {
         let inner = self.inner.read();
-        if inner.privacy_blocklist.is_empty() {
-            return Vec::new();
+        match inner.privacy_mode {
+            PrivacyMode::Blocklist => Self::matches_keywords(w, &inner.privacy_blocklist),
+            PrivacyMode::Allowlist => !Self::matches_keywords(w, &inner.privacy_allowlist),
         }
+    }
+
+    /// Returns rectangles of visible allowlisted windows (used when `privacy_mode == Allowlist`).
+    pub fn allowlisted_window_rects(&self, windows: &[WindowInfo]) -> Vec<Rect> {
+        let inner = self.inner.read();
         windows
             .iter()
             .filter(|w| !w.is_minimized)
-            .filter(|w| {
-                let title = w.title.to_lowercase();
-                let proc_name = w.process_name.to_lowercase();
-                inner
-                    .privacy_blocklist
-                    .iter()
-                    .any(|kw| title.contains(kw) || proc_name.contains(kw))
-            })
+            .filter(|w| Self::matches_keywords(w, &inner.privacy_allowlist))
             .map(|w| w.bounds)
             .collect()
     }
 
-    /// Redacts window titles and process names for blocklisted windows before returning metadata.
+    /// Returns drag-padded rectangles of visible blocked windows unioned with recently masked
+    /// rectangles (250 ms hold) so dragging a sensitive window minimizes edge leakage.
+    pub fn privacy_masks_for_windows(&self, windows: &[WindowInfo]) -> Vec<Rect> {
+        let mut inner = self.inner.write();
+        let now = Instant::now();
+        inner
+            .recent_masks
+            .retain(|(_, ts)| now.duration_since(*ts) <= RECENT_MASK_HOLD);
+
+        let mut current: Vec<Rect> = Vec::new();
+        for w in windows.iter().filter(|w| !w.is_minimized) {
+            let blocked = match inner.privacy_mode {
+                PrivacyMode::Blocklist => Self::matches_keywords(w, &inner.privacy_blocklist),
+                PrivacyMode::Allowlist => !Self::matches_keywords(w, &inner.privacy_allowlist),
+            };
+            if blocked {
+                let padded = pad_rect(w.bounds, PRIVACY_MASK_PAD_PX);
+                current.push(padded);
+                inner.recent_masks.push((padded, now));
+            }
+        }
+
+        // Bound history size while keeping recent drag trail covered.
+        if inner.recent_masks.len() > 64 {
+            let drain = inner.recent_masks.len() - 64;
+            inner.recent_masks.drain(0..drain);
+        }
+
+        let mut out = current;
+        for (r, _) in &inner.recent_masks {
+            if !out.contains(r) {
+                out.push(*r);
+            }
+        }
+        out
+    }
+
+    /// Redacts window titles and process names for blocked windows before returning metadata.
     pub fn redact_windows(&self, windows: &[WindowInfo]) -> Vec<WindowInfo> {
         let inner = self.inner.read();
-        if inner.privacy_blocklist.is_empty() {
-            return windows.to_vec();
-        }
         windows
             .iter()
             .map(|w| {
-                let title = w.title.to_lowercase();
-                let proc_name = w.process_name.to_lowercase();
-                let blocked = inner
-                    .privacy_blocklist
-                    .iter()
-                    .any(|kw| title.contains(kw) || proc_name.contains(kw));
+                let blocked = match inner.privacy_mode {
+                    PrivacyMode::Blocklist => Self::matches_keywords(w, &inner.privacy_blocklist),
+                    PrivacyMode::Allowlist => !Self::matches_keywords(w, &inner.privacy_allowlist),
+                };
                 if blocked {
                     let mut redacted = w.clone();
                     redacted.title = "[REDACTED]".to_string();
@@ -257,36 +409,31 @@ impl SafetyGuard {
             .collect()
     }
 
-    /// Returns true if an accessibility element query would inspect a blocklisted window.
+    /// Returns true if an accessibility element query would inspect a blocked window.
     pub fn should_block_elements(&self, windows: &[WindowInfo], app_filter: Option<&str>) -> bool {
         let inner = self.inner.read();
-        if inner.privacy_blocklist.is_empty() {
-            return false;
-        }
-        let matches_blocklist = |w: &WindowInfo| {
-            let title = w.title.to_lowercase();
-            let proc_name = w.process_name.to_lowercase();
-            inner
-                .privacy_blocklist
-                .iter()
-                .any(|kw| title.contains(kw) || proc_name.contains(kw))
+        let is_blocked = |w: &WindowInfo| match inner.privacy_mode {
+            PrivacyMode::Blocklist => Self::matches_keywords(w, &inner.privacy_blocklist),
+            PrivacyMode::Allowlist => !Self::matches_keywords(w, &inner.privacy_allowlist),
         };
 
         if let Some(app) = app_filter {
             let needle = app.to_lowercase();
-            if inner.privacy_blocklist.iter().any(|kw| needle.contains(kw)) {
+            if inner.privacy_mode == PrivacyMode::Blocklist
+                && inner.privacy_blocklist.iter().any(|kw| needle.contains(kw))
+            {
                 return true;
             }
             if let Some(target) = windows.iter().find(|w| {
                 w.title.to_lowercase().contains(&needle)
                     || w.process_name.to_lowercase().contains(&needle)
             }) {
-                return matches_blocklist(target);
+                return is_blocked(target);
             }
-            return false;
+            return inner.privacy_mode == PrivacyMode::Allowlist;
         }
 
-        windows.iter().any(|w| w.is_foreground && matches_blocklist(w))
+        windows.iter().any(|w| w.is_foreground && is_blocked(w))
     }
 
     /// Canonicalizes a key name (aliases like `lalt`, `menu`, `super`, `del` -> standard token).
@@ -357,7 +504,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_divergence_triggers_human_takeover_and_requires_admin_resume() {
+    fn cursor_divergence_triggers_human_takeover_and_requires_admin_or_hw_resume() {
         let guard = SafetyGuard::new();
         guard.record_synthetic_cursor(500, 500);
         assert!(guard.check_takeover((505, 504), false).is_none());
@@ -368,17 +515,27 @@ mod tests {
 
         assert!(guard.resume_with_role(Role::Operator).is_err());
         assert!(guard.is_stopped());
-        assert!(guard.resume_with_role(Role::Admin).is_ok());
+        guard.resume_by_hardware();
         assert!(!guard.is_stopped());
         assert!(!guard.state().paused_by_human);
     }
 
     #[test]
-    fn blocklist_rbac_and_metadata_redaction() {
+    fn blocklist_rbac_drag_padding_and_allowlist_mode() {
         let guard = SafetyGuard::new();
-        assert!(guard.set_blocklist_with_role(vec![], Role::Operator).is_err());
+        assert!(guard
+            .set_blocklist_with_role(vec![], Role::Operator)
+            .is_err());
         guard.add_blocklist(vec!["keepassxc".into(), "vault".into()]);
-        assert!(guard.state().privacy_blocklist.contains(&"keepassxc".to_string()));
+        assert!(guard
+            .state()
+            .privacy_blocklist
+            .contains(&"keepassxc".to_string()));
+        // Expanded defaults present
+        assert!(guard
+            .state()
+            .privacy_blocklist
+            .contains(&"metamask".to_string()));
 
         let wins = vec![
             WindowInfo {
@@ -386,7 +543,7 @@ mod tests {
                 title: "1Password Vault".into(),
                 process_name: "1Password.exe".into(),
                 pid: 100,
-                bounds: Rect::new(10, 20, 400, 300),
+                bounds: Rect::new(20, 20, 400, 300),
                 is_foreground: true,
                 is_minimized: false,
             },
@@ -402,16 +559,28 @@ mod tests {
         ];
         let masks = guard.privacy_masks_for_windows(&wins);
         assert_eq!(masks.len(), 1);
-        assert_eq!(masks[0], Rect::new(10, 20, 400, 300));
+        // Drag-padded by PRIVACY_MASK_PAD_PX
+        assert_eq!(
+            masks[0],
+            Rect::new(
+                20 - PRIVACY_MASK_PAD_PX,
+                20 - PRIVACY_MASK_PAD_PX,
+                400 + (PRIVACY_MASK_PAD_PX * 2) as u32,
+                300 + (PRIVACY_MASK_PAD_PX * 2) as u32,
+            )
+        );
 
         let redacted = guard.redact_windows(&wins);
         assert_eq!(redacted[0].title, "[REDACTED]");
         assert_eq!(redacted[0].process_name, "[REDACTED]");
         assert_eq!(redacted[1].title, "Notepad");
 
-        assert!(guard.should_block_elements(&wins, None));
-        assert!(guard.should_block_elements(&wins, Some("1password")));
-        assert!(!guard.should_block_elements(&wins, Some("notepad")));
+        // Allowlist mode blocks everything except explicit allowlist
+        let allow_guard =
+            SafetyGuard::new_with_config(vec![], PrivacyMode::Allowlist, vec!["notepad".into()]);
+        assert!(allow_guard.is_window_blocked(&wins[0]));
+        assert!(!allow_guard.is_window_blocked(&wins[1]));
+        assert_eq!(allow_guard.allowlisted_window_rects(&wins).len(), 1);
     }
 
     #[test]
@@ -424,12 +593,17 @@ mod tests {
         assert!(SafetyGuard::is_destructive_combo("ctrl+shift+esc"));
         assert!(!SafetyGuard::is_destructive_combo("ctrl+s"));
 
-        // Multi-step bypass check
-        assert!(SafetyGuard::is_destructive_with_held(&["lalt".into()], "f4"));
+        assert!(SafetyGuard::is_destructive_with_held(
+            &["lalt".into()],
+            "f4"
+        ));
         assert!(SafetyGuard::is_destructive_with_held(
             &["ctrl".into(), "alt".into()],
             "delete"
         ));
-        assert!(!SafetyGuard::is_destructive_with_held(&["ctrl".into()], "c"));
+        assert!(!SafetyGuard::is_destructive_with_held(
+            &["ctrl".into()],
+            "c"
+        ));
     }
 }

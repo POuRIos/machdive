@@ -1,16 +1,13 @@
-# ReflexBus & Visual Reflex Specification
+# MachDive v3.0.0 ReflexBus & Batch Spec
 
-## ReflexBus `ActionStep` Operations (up to 64 per batch)
-- **Window:** `focus`, `launch`, `minimize`, `maximize`, `restore`, `close_window`
-- **Pointer:** `move`, `hover`, `click`, `rclick`, `dblclick`, `triple_click`, `mouse_down`, `mouse_up`, `drag`, `scroll`
-- **Keyboard & Clipboard:** `paste` (UTF-16 + clipboard restore), `type`, `press`, `key_down`, `key_up`
-- **Live Sync & HUD:** `wait_motion`, `wait_settle`, `wait_region_change`, `sleep`, `hud_annotate`, `hud_clear`
+`POST /act` and `machdive_act` accept up to 64 atomic steps serialized by an async mutex so concurrent callers never interleave `SendInput`.
 
-Note: In v2.0, `settle_after` defaults to `false` for instant dispatch. Add an explicit `{"op": "wait_settle", "quiet_ms": 90}` step only when waiting for an animation to finish.
+- `settle_after` defaults to `false` for instant dispatch. Add `{"op": "wait_settle", "quiet_ms": 90}` explicitly when waiting for UI animations.
+- `verify_change` checks whether `dirty_tiles > 0` after mutating steps.
+- `approval_token` (optional): single-use 60s token bound to the exact SHA-256 fingerprint of `steps`, obtained out-of-band from a human via `POST /approval/request` -> Admin `POST /approval/decide` (`machdive approve <id>`).
+- `allow_destructive` is **removed** from MCP schemas and rejected for `Operator` callers with HTTP `403 Forbidden`.
 
-## `machdive_reflex` Trigger Kinds
-- `motion`: fires on the first GPU frame with `changed_ratio >= min_changed_ratio`
-- `settle`: fires when `quiet_ms` reaches threshold
-- `region_change`: fires when any tile inside `region` (`{x,y,w,h}`) mutates
-- `popup`: fires when `motion_state == popup_detected`
-- `window_appear`: fires when a visible window matches `app` substring
+## Single-Shot Visual Reflexes (`machdive_reflex`)
+- `max_fires` is enforced to `1` (single-shot).
+- `then_steps` is capped at 16 steps and **unconditionally rejects** `launch`, `close_window`, `allow_destructive`, and destructive key combos.
+- For `window_appear`, prefer `"process_name": "notepad.exe"` (exact case-insensitive match) over spoofable window title substrings.

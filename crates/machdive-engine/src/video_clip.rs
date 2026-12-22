@@ -16,7 +16,14 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-fn downscale_bgra_half_into(bgra: &[u8], src_w: u32, _src_h: u32, out: &mut [u8], dst_w: u32, dst_h: u32) {
+fn downscale_bgra_half_into(
+    bgra: &[u8],
+    src_w: u32,
+    _src_h: u32,
+    out: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     for dy in 0..dst_h as usize {
@@ -69,7 +76,10 @@ pub fn encode_ring_clip(
     let candidates = [
         ("h264_nvenc", vec!["-preset", "p1", "-tune", "ll"]),
         ("h264_qsv", vec!["-preset", "veryfast"]),
-        ("libx264", vec!["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24"]),
+        (
+            "libx264",
+            vec!["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24"],
+        ),
     ];
 
     let mut last_err = String::new();
@@ -121,7 +131,14 @@ pub fn encode_ring_clip(
             for frame in frames {
                 if frame.width == src_w && frame.height == src_h {
                     if should_half {
-                        downscale_bgra_half_into(&frame.bgra, src_w, src_h, &mut scratch, width, height);
+                        downscale_bgra_half_into(
+                            &frame.bgra,
+                            src_w,
+                            src_h,
+                            &mut scratch,
+                            width,
+                            height,
+                        );
                         if stdin.write_all(&scratch).is_err() {
                             break;
                         }

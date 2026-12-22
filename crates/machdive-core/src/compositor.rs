@@ -44,6 +44,96 @@ pub fn apply_privacy_masks(bgra: &mut [u8], width: u32, height: u32, masks: &[Re
     }
 }
 
+/// Blacks out every pixel in `bgra` outside the union of `allowed_rects` (allowlist privacy mode).
+pub fn apply_allowlist_mask(bgra: &mut [u8], width: u32, height: u32, allowed_rects: &[Rect]) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let clamped: Vec<(usize, usize, usize, usize)> = allowed_rects
+        .iter()
+        .map(|r| r.clamp_to(width, height))
+        .filter(|r| r.w > 0 && r.h > 0)
+        .map(|r| {
+            let x0 = r.x as usize;
+            let y0 = r.y as usize;
+            (x0, x0 + r.w as usize, y0, y0 + r.h as usize)
+        })
+        .collect();
+
+    let stride = width as usize * 4;
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+
+    // Fast path when nothing is allowlisted: mask the entire frame.
+    if clamped.is_empty() {
+        for y in 0..h_usize {
+            let row = y * stride;
+            for x in 0..w_usize {
+                let idx = row + x * 4;
+                if idx + 3 < bgra.len() {
+                    bgra[idx] = 12;
+                    bgra[idx + 1] = 14;
+                    bgra[idx + 2] = 18;
+                    bgra[idx + 3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(clamped.len());
+    for y in 0..h_usize {
+        spans.clear();
+        for &(x0, x1, y0, y1) in &clamped {
+            if y >= y0 && y < y1 {
+                spans.push((x0, x1));
+            }
+        }
+        let row = y * stride;
+        if spans.is_empty() {
+            for x in 0..w_usize {
+                let idx = row + x * 4;
+                if idx + 3 < bgra.len() {
+                    bgra[idx] = 12;
+                    bgra[idx + 1] = 14;
+                    bgra[idx + 2] = 18;
+                    bgra[idx + 3] = 255;
+                }
+            }
+            continue;
+        }
+        spans.sort_unstable_by_key(|s| s.0);
+        let mut cursor_x = 0usize;
+        for (sx0, sx1) in spans.iter().copied() {
+            if sx0 > cursor_x {
+                for x in cursor_x..sx0.min(w_usize) {
+                    let idx = row + x * 4;
+                    if idx + 3 < bgra.len() {
+                        bgra[idx] = 12;
+                        bgra[idx + 1] = 14;
+                        bgra[idx + 2] = 18;
+                        bgra[idx + 3] = 255;
+                    }
+                }
+            }
+            if sx1 > cursor_x {
+                cursor_x = sx1;
+            }
+        }
+        if cursor_x < w_usize {
+            for x in cursor_x..w_usize {
+                let idx = row + x * 4;
+                if idx + 3 < bgra.len() {
+                    bgra[idx] = 12;
+                    bgra[idx + 1] = 14;
+                    bgra[idx + 2] = 18;
+                    bgra[idx + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
 /// Fast 2x BGRA box/nearest downscaler (cuts raw video clip bytes by 4x).
 pub fn downscale_bgra_half(bgra: &[u8], src_w: u32, src_h: u32) -> (Vec<u8>, u32, u32) {
     let dst_w = (src_w / 2).max(2) & !1;
@@ -116,6 +206,7 @@ pub fn crop_bgra_to_rgb(bgra: &[u8], src_w: u32, src_h: u32, rect: Rect) -> RgbI
 }
 
 /// Renders an observation image in the requested `ObserveMode`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_observation(
     latest: &FrameSlot,
     filmstrip_slots: &[FrameSlot],
@@ -133,7 +224,12 @@ pub fn render_observation(
         &latest.bgra
     } else {
         masked_latest_bgra = (*latest.bgra).clone();
-        apply_privacy_masks(&mut masked_latest_bgra, latest.width, latest.height, privacy_masks);
+        apply_privacy_masks(
+            &mut masked_latest_bgra,
+            latest.width,
+            latest.height,
+            privacy_masks,
+        );
         &masked_latest_bgra
     };
 
@@ -193,7 +289,14 @@ pub fn render_observation(
                 "PATCH ({},{}) {}X{}",
                 crop_rect.x, crop_rect.y, crop_rect.w, crop_rect.h
             );
-            draw_label_badge(&mut patch, 4, 4, &label, Rgb([10, 14, 22]), Rgb([16, 185, 129]));
+            draw_label_badge(
+                &mut patch,
+                4,
+                4,
+                &label,
+                Rgb([10, 14, 22]),
+                Rgb([16, 185, 129]),
+            );
             (patch, Some(crop_rect))
         }
         ObserveMode::Foveal => {
@@ -229,7 +332,14 @@ pub fn render_observation(
                 "FOVEA 1:1 ({},{}) {}x{}",
                 crop_rect.x, crop_rect.y, crop_rect.w, crop_rect.h
             );
-            draw_label_badge(&mut fovea, 6, 6, &label, Rgb([10, 14, 22]), Rgb([0, 229, 255]));
+            draw_label_badge(
+                &mut fovea,
+                6,
+                6,
+                &label,
+                Rgb([10, 14, 22]),
+                Rgb([0, 229, 255]),
+            );
 
             let gap = 8u32;
             let out_w = overview.width() + gap + fovea.width();
@@ -315,8 +425,16 @@ fn select_delta_patch_rect(latest: &FrameSlot, cursor: (i32, i32)) -> Rect {
         return Rect::new(cx - w as i32 / 2, cy - h as i32 / 2, w, h)
             .clamp_to(latest.width, latest.height);
     }
-    let cx = if cursor.0 > 0 || cursor.1 > 0 { cursor.0 } else { latest.width as i32 / 2 };
-    let cy = if cursor.0 > 0 || cursor.1 > 0 { cursor.1 } else { latest.height as i32 / 2 };
+    let cx = if cursor.0 > 0 || cursor.1 > 0 {
+        cursor.0
+    } else {
+        latest.width as i32 / 2
+    };
+    let cy = if cursor.0 > 0 || cursor.1 > 0 {
+        cursor.1
+    } else {
+        latest.height as i32 / 2
+    };
     Rect::new(cx - 160, cy - 110, 320, 220).clamp_to(latest.width, latest.height)
 }
 
@@ -331,13 +449,8 @@ fn select_foveal_rect(latest: &FrameSlot, cursor: (i32, i32)) -> Rect {
             return Rect::new(cx - min_w as i32 / 2, cy - min_h as i32 / 2, min_w, min_h)
                 .clamp_to(latest.width, latest.height);
         }
-        return Rect::new(
-            bbox.x,
-            bbox.y,
-            bbox.w.min(760),
-            bbox.h.min(540),
-        )
-        .clamp_to(latest.width, latest.height);
+        return Rect::new(bbox.x, bbox.y, bbox.w.min(760), bbox.h.min(540))
+            .clamp_to(latest.width, latest.height);
     }
 
     // No dirty bbox (idle): focus 560x400 around cursor or screen center
@@ -364,14 +477,24 @@ pub fn encode_rgb(
         ImageFormat::Jpeg => {
             let encoder = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(35, 95));
             encoder
-                .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgb8.into())
+                .write_image(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    ColorType::Rgb8.into(),
+                )
                 .map_err(|e| format!("jpeg encode failed: {e}"))?;
             Ok((cursor.into_inner(), "image/jpeg".to_string()))
         }
         ImageFormat::Png => {
             let encoder = PngEncoder::new(&mut cursor);
             encoder
-                .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgb8.into())
+                .write_image(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    ColorType::Rgb8.into(),
+                )
                 .map_err(|e| format!("png encode failed: {e}"))?;
             Ok((cursor.into_inner(), "image/png".to_string()))
         }
@@ -516,14 +639,7 @@ fn draw_som_elements(img: &mut RgbImage, elements: &[UiElement], screen_w: u32, 
 }
 
 /// Draws a compact bitmap-text badge using a built-in 3x5 ASCII pixel font.
-pub fn draw_label_badge(
-    img: &mut RgbImage,
-    x: u32,
-    y: u32,
-    text: &str,
-    bg: Rgb<u8>,
-    fg: Rgb<u8>,
-) {
+pub fn draw_label_badge(img: &mut RgbImage, x: u32, y: u32, text: &str, bg: Rgb<u8>, fg: Rgb<u8>) {
     let chars: Vec<char> = text.chars().take(42).collect();
     let box_w = (chars.len() as u32 * 4) + 4;
     let box_h = 9u32;
@@ -619,6 +735,24 @@ mod tests {
         assert_eq!(bgra[idx], 12);
         assert_eq!(bgra[idx + 1], 14);
         assert_eq!(bgra[idx + 2], 18);
+    }
+
+    #[test]
+    fn allowlist_mask_preserves_only_allowed_rects() {
+        let w = 100u32;
+        let h = 100u32;
+        let mut bgra = vec![255u8; (w * h * 4) as usize];
+        apply_allowlist_mask(&mut bgra, w, h, &[Rect::new(20, 20, 30, 30)]);
+        let outside = (5 * w as usize + 5) * 4;
+        let inside = (30 * w as usize + 30) * 4;
+        assert_eq!(
+            (bgra[outside], bgra[outside + 1], bgra[outside + 2]),
+            (12, 14, 18)
+        );
+        assert_eq!(
+            (bgra[inside], bgra[inside + 1], bgra[inside + 2]),
+            (255, 255, 255)
+        );
     }
 
     #[test]

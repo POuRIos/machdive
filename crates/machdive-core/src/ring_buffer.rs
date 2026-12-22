@@ -43,6 +43,14 @@ impl BufferPool {
     pub fn pooled_count(&self) -> usize {
         self.buffers.lock().len()
     }
+
+    /// Zeroizes and drops all pooled buffers to release RAM during idle periods.
+    pub fn clear(&self) {
+        let mut pool = self.buffers.lock();
+        for mut buf in pool.drain(..) {
+            zeroize_bytes(&mut buf);
+        }
+    }
 }
 
 impl Default for BufferPool {
@@ -130,12 +138,24 @@ impl VideoRingBuffer {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.inner
-            .read()
-            .frames
-            .iter()
-            .map(|f| f.bgra.len())
-            .sum()
+        self.inner.read().frames.iter().map(|f| f.bgra.len()).sum()
+    }
+
+    /// Drops all stored frames, zeroizes uniquely-owned pixel buffers, resets FPS EMA,
+    /// and clears the recycled buffer pool so idle memory drops to zero.
+    pub fn clear_and_zeroize(&self) {
+        let drained: Vec<Arc<Vec<u8>>> = {
+            let mut inner = self.inner.write();
+            inner.fps_ema = 0.0;
+            inner.last_push_instant = None;
+            inner.frames.drain(..).map(|f| f.bgra).collect()
+        };
+        for arc_buf in drained {
+            if let Ok(mut raw) = Arc::try_unwrap(arc_buf) {
+                zeroize_bytes(&mut raw);
+            }
+        }
+        self.pool.clear();
     }
 
     pub fn frame_age_ms(&self, frame_ts_us: u64) -> u64 {
@@ -335,10 +355,10 @@ impl VideoRingBuffer {
                 break;
             }
             if let Some(bbox) = f.diff.dirty_bbox {
-                let x_overlap = bbox.x < (region.x + region.w as i32)
-                    && (bbox.x + bbox.w as i32) > region.x;
-                let y_overlap = bbox.y < (region.y + region.h as i32)
-                    && (bbox.y + bbox.h as i32) > region.y;
+                let x_overlap =
+                    bbox.x < (region.x + region.w as i32) && (bbox.x + bbox.w as i32) > region.x;
+                let y_overlap =
+                    bbox.y < (region.y + region.h as i32) && (bbox.y + bbox.h as i32) > region.y;
                 if x_overlap && y_overlap {
                     return true;
                 }
@@ -432,6 +452,22 @@ mod tests {
         apply_privacy_masks(&mut f2, 256, 256, &mask);
         let slot2 = rb.push_redacted_frame(f2, 256, 256, 1.0, 0.1, 1, "test");
         assert_eq!(slot2.diff.dirty_tiles, 0);
+    }
+
+    #[test]
+    fn clear_and_zeroize_empties_buffer_and_pool() {
+        let rb = VideoRingBuffer::new_with_memory_budget(8, 32);
+        for i in 0..10u8 {
+            let mut buf = rb.pool().acquire(64 * 64 * 4);
+            buf.fill(i.max(1));
+            rb.push_redacted_frame(buf, 64, 64, 1.0, 0.1, 0, "test");
+        }
+        assert!(!rb.is_empty());
+        assert!(rb.memory_bytes() > 0);
+        rb.clear_and_zeroize();
+        assert_eq!(rb.len(), 0);
+        assert_eq!(rb.memory_bytes(), 0);
+        assert_eq!(rb.pool().pooled_count(), 0);
     }
 
     #[test]

@@ -1,0 +1,715 @@
+use crate::daemon::session::now_epoch_ms;
+use crate::daemon::AppState;
+use crate::platform::{create_capture_backend_with_options, CaptureBackend, CaptureOutcome};
+use machdive_core::audit::AuditCategory;
+use machdive_core::compositor::{apply_allowlist_mask, apply_privacy_masks, render_observation};
+use machdive_core::events::VisualEventKind;
+use machdive_core::protocol::{DisplayInfo, ImageFormat, MotionState, ObserveMode, WindowInfo};
+use machdive_core::safety::PrivacyMode;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const OBSERVE_WARM_WINDOW_MS: u64 = 5000;
+
+/// Applies active privacy policy (`blocklist` drag-padded masks or `allowlist` outside mask)
+/// directly to captured BGRA pixels in RAM BEFORE ring-buffer insertion.
+pub fn redact_frame_in_place(
+    state: &AppState,
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    windows: &[WindowInfo],
+) -> usize {
+    match state.safety.privacy_mode() {
+        PrivacyMode::Blocklist => {
+            let masks = state.safety.privacy_masks_for_windows(windows);
+            let count = masks.len();
+            if !masks.is_empty() {
+                apply_privacy_masks(bgra, width, height, &masks);
+            }
+            count
+        }
+        PrivacyMode::Allowlist => {
+            let allowed = state.safety.allowlisted_window_rects(windows);
+            apply_allowlist_mask(bgra, width, height, &allowed);
+            windows
+                .iter()
+                .filter(|w| !w.is_minimized && state.safety.is_window_blocked(w))
+                .count()
+        }
+    }
+}
+
+/// Returns cached window snapshot unless focus changed or cache expired (> 33 ms).
+pub fn get_cached_windows(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
+    let fg_now = state.a11y.foreground_hwnd_id();
+    {
+        let cache = state.window_cache.read();
+        let fresh = cache
+            .updated_at
+            .map(|t| t.elapsed() < Duration::from_millis(33))
+            .unwrap_or(false);
+        if fresh && cache.fg_hwnd == fg_now && !cache.displays.is_empty() {
+            return (cache.displays.clone(), cache.windows.clone());
+        }
+    }
+    refresh_window_cache(state)
+}
+
+pub fn refresh_window_cache(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
+    let displays = state.a11y.list_displays();
+    let windows = state.a11y.list_windows();
+    let fg_hwnd = state.a11y.foreground_hwnd_id();
+    {
+        let mut cache = state.window_cache.write();
+        cache.displays = displays.clone();
+        cache.windows = windows.clone();
+        cache.fg_hwnd = fg_hwnd;
+        cache.updated_at = Some(Instant::now());
+    }
+    (displays, windows)
+}
+
+pub fn cleanup_expired_clips(dir: &std::path::Path, retention_secs: u64) {
+    if retention_secs == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let max_age = Duration::from_secs(retention_secs);
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().unwrap_or(Duration::ZERO) > max_age {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend>) {
+    // Synchronous window/privacy refresh before frame #1 so ingress redaction is never stale on wake.
+    let windows = refresh_window_cache(state).1;
+    for _ in 0..8 {
+        let t0 = Instant::now();
+        if let Ok(CaptureOutcome::Frame {
+            width,
+            height,
+            mut bgra,
+            backend,
+        }) = capturer.capture_frame(200)
+        {
+            let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let t_red = Instant::now();
+            let rc = redact_frame_in_place(state, &mut bgra, width, height, &windows);
+            state.ring.push_redacted_frame(
+                bgra,
+                width,
+                height,
+                cap_ms,
+                t_red.elapsed().as_secs_f32() * 1000.0,
+                rc,
+                backend,
+            );
+            state.frame_notify.notify_waiters();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
+/// Spawns the shared hardened background pipeline used by both `daemon` and stdio `mcp`:
+/// - Thread 1 (`machdive-foveastream`): Lazy/on-demand capture + ingress redaction + auto-idle stop
+/// - Thread 2 (`machdive-wincache`): Background window/display snapshot refresher
+/// - Thread 3A (`machdive-stream-enc`): Dedicated WS/MJPEG live stream encoder
+/// - Thread 3B (`machdive-observe-enc`): On-demand Foveal/DeltaPatch pre-encoder
+/// - Thread 4 (`machdive-safety-watch`): Always-on 200 Hz active / 20 Hz idle hardware safety watchdog
+pub fn spawn_background_threads(
+    state: Arc<AppState>,
+    initial_capturer: Option<Box<dyn CaptureBackend>>,
+) -> Result<(), String> {
+    state.input.drain_escape_latch();
+    state
+        .safety
+        .set_hardware_hooks_active(state.input.hardware_hooks_active());
+    state
+        .safety
+        .set_workstation_locked(state.input.is_desktop_locked());
+
+    // Thread 1: Lazy/on-demand FoveaStream capture + ingress redaction + auto-idle stop
+    let st_cap = state.clone();
+    let frame_interval = Duration::from_micros((1_000_000 / st_cap.target_fps.max(5)) as u64);
+    std::thread::Builder::new()
+        .name("machdive-foveastream".to_string())
+        .spawn(move || {
+            let mut capturer: Option<Box<dyn CaptureBackend>> = initial_capturer;
+            let mut last_state = MotionState::Idle;
+            let mut last_fg = st_cap.a11y.foreground_hwnd_id();
+            let pool = st_cap.ring.pool();
+
+            if let Some(cap) = capturer.as_ref() {
+                *st_cap.capture_backend_name.write() = cap.backend_name().to_string();
+                st_cap
+                    .wgc_border_hidden
+                    .store(cap.wgc_border_hidden(), Ordering::Release);
+                st_cap.capture_active.store(true, Ordering::Release);
+                st_cap.capture_wanted.store(true, Ordering::Release);
+                *st_cap.capture_state.write() = "active".to_string();
+                st_cap
+                    .last_capture_activity_ms
+                    .store(now_epoch_ms(), Ordering::Release);
+            }
+
+            while !st_cap.shutdown.load(Ordering::Relaxed) {
+                let has_stream_sub = st_cap.ws_stream_subscribers.load(Ordering::Relaxed) > 0
+                    || st_cap.ws_delta_subscribers.load(Ordering::Relaxed) > 0;
+                let wanted = st_cap.capture_wanted.load(Ordering::Acquire) || has_stream_sub;
+
+                // Park cleanly when idle (no WGC session open, 0% GPU usage, no OS capture border).
+                if capturer.is_none() {
+                    if !wanted {
+                        let mut guard = st_cap.capture_wake.0.lock();
+                        if !st_cap.shutdown.load(Ordering::Relaxed)
+                            && !st_cap.capture_wanted.load(Ordering::Acquire)
+                            && st_cap.ws_stream_subscribers.load(Ordering::Relaxed) == 0
+                            && st_cap.ws_delta_subscribers.load(Ordering::Relaxed) == 0
+                        {
+                            st_cap
+                                .capture_wake
+                                .1
+                                .wait_for(&mut guard, Duration::from_millis(200));
+                        }
+                        continue;
+                    }
+
+                    let t_wake = Instant::now();
+                    *st_cap.capture_state.write() = "starting".to_string();
+                    *st_cap.last_capture_error.write() = None;
+                    match create_capture_backend_with_options(st_cap.capture_opts) {
+                        Ok(mut cap) => {
+                            *st_cap.capture_backend_name.write() = cap.backend_name().to_string();
+                            st_cap
+                                .wgc_border_hidden
+                                .store(cap.wgc_border_hidden(), Ordering::Release);
+                            prime_first_frame(&st_cap, &mut cap);
+                            let wake_ms = t_wake.elapsed().as_secs_f32() * 1000.0;
+                            *st_cap.last_wake_ms.write() = wake_ms;
+                            st_cap
+                                .last_capture_activity_ms
+                                .store(now_epoch_ms(), Ordering::Release);
+                            st_cap.capture_active.store(true, Ordering::Release);
+                            st_cap.capture_healthy.store(true, Ordering::Release);
+                            *st_cap.capture_state.write() = "active".to_string();
+                            st_cap.audit.record(
+                                AuditCategory::Idle,
+                                "system",
+                                "wake",
+                                format!("backend={} wake_ms={wake_ms:.1}", cap.backend_name()),
+                            );
+                            last_state = MotionState::Idle;
+                            last_fg = st_cap.a11y.foreground_hwnd_id();
+                            capturer = Some(cap);
+                            st_cap.frame_notify.notify_waiters();
+                        }
+                        Err(e) => {
+                            st_cap.audit.record(
+                                AuditCategory::Idle,
+                                "system",
+                                "wake_error",
+                                e.clone(),
+                            );
+                            *st_cap.last_capture_error.write() = Some(e);
+                            *st_cap.capture_state.write() = "error".to_string();
+                            st_cap.capture_wanted.store(false, Ordering::Release);
+                            st_cap.capture_active.store(false, Ordering::Release);
+                            st_cap.capture_healthy.store(false, Ordering::Release);
+                            st_cap.wgc_border_hidden.store(false, Ordering::Release);
+                            st_cap.capture_errors.fetch_add(1, Ordering::Relaxed);
+                            st_cap.frame_notify.notify_waiters();
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    }
+                }
+
+                // Auto-idle stop: release WGC session & zeroize frame buffers when inactive.
+                if st_cap.idle_stop_secs > 0
+                    && st_cap.active_capture_leases.load(Ordering::Acquire) == 0
+                    && !has_stream_sub
+                {
+                    let last_act = st_cap.last_capture_activity_ms.load(Ordering::Acquire);
+                    if now_epoch_ms().saturating_sub(last_act) >= st_cap.idle_stop_secs * 1000 {
+                        capturer = None;
+                        st_cap.ring.clear_and_zeroize();
+                        {
+                            let mut fc = st_cap.frame_cache.write();
+                            fc.foveal = None;
+                            fc.delta_patch = None;
+                            fc.stream = None;
+                        }
+                        st_cap.capture_active.store(false, Ordering::Release);
+                        st_cap.capture_wanted.store(false, Ordering::Release);
+                        st_cap.wgc_border_hidden.store(false, Ordering::Release);
+                        *st_cap.capture_state.write() = "idle".to_string();
+                        st_cap.audit.record(
+                            AuditCategory::Idle,
+                            "system",
+                            "parked",
+                            format!("idle_stop_secs={}", st_cap.idle_stop_secs),
+                        );
+                        st_cap.frame_notify.notify_waiters();
+                        continue;
+                    }
+                }
+
+                let cap = capturer.as_mut().unwrap();
+                let t0 = Instant::now();
+                let (dw, dh) = cap.dimensions();
+                let expected = (dw as usize).saturating_mul(dh as usize).saturating_mul(4);
+                let reuse = if expected > 0 {
+                    Some(pool.acquire(expected))
+                } else {
+                    None
+                };
+
+                match cap.capture_frame_into(16, reuse) {
+                    Ok(CaptureOutcome::Frame {
+                        width,
+                        height,
+                        mut bgra,
+                        backend,
+                    }) => {
+                        let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        st_cap.capture_healthy.store(true, Ordering::Release);
+                        *st_cap.capture_backend_name.write() = backend.to_string();
+                        st_cap
+                            .wgc_border_hidden
+                            .store(cap.wgc_border_hidden(), Ordering::Release);
+
+                        // Refresh window cache synchronously if focus changed or > 33 ms stale.
+                        let fg_now = st_cap.a11y.foreground_hwnd_id();
+                        let cache_stale = {
+                            let wc = st_cap.window_cache.read();
+                            wc.fg_hwnd != fg_now
+                                || wc
+                                    .updated_at
+                                    .map(|u| u.elapsed() > Duration::from_millis(33))
+                                    .unwrap_or(true)
+                        };
+                        let windows = if cache_stale {
+                            refresh_window_cache(&st_cap).1
+                        } else {
+                            st_cap.window_cache.read().windows.clone()
+                        };
+
+                        let t_red = Instant::now();
+                        let redacted_count =
+                            redact_frame_in_place(&st_cap, &mut bgra, width, height, &windows);
+                        let redact_ms = t_red.elapsed().as_secs_f32() * 1000.0;
+
+                        let slot = st_cap.ring.push_redacted_frame(
+                            bgra,
+                            width,
+                            height,
+                            cap_ms,
+                            redact_ms,
+                            redacted_count,
+                            backend,
+                        );
+                        let ms = slot.diff.motion_state;
+
+                        if ms == MotionState::PopupDetected
+                            && last_state != MotionState::PopupDetected
+                        {
+                            st_cap.events.push(
+                                VisualEventKind::PopupAppeared,
+                                slot.seq,
+                                slot.diff.dirty_bbox,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        } else if ms == MotionState::Animating
+                            && last_state != MotionState::Animating
+                        {
+                            st_cap.events.push(
+                                VisualEventKind::MotionStarted,
+                                slot.seq,
+                                slot.diff.dirty_bbox,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        } else if ms == MotionState::Settled && last_state == MotionState::Animating
+                        {
+                            st_cap.events.push(
+                                VisualEventKind::UiSettled,
+                                slot.seq,
+                                None,
+                                0.0,
+                                None,
+                            );
+                        } else if slot.diff.dirty_tiles >= 4 {
+                            st_cap.events.push(
+                                VisualEventKind::RegionMutated,
+                                slot.seq,
+                                slot.diff.dirty_bbox,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        }
+                        last_state = ms;
+
+                        if fg_now != last_fg {
+                            last_fg = fg_now;
+                            st_cap.events.push(
+                                VisualEventKind::WindowFocusChanged,
+                                slot.seq,
+                                None,
+                                slot.diff.changed_ratio,
+                                None,
+                            );
+                        }
+
+                        st_cap.frame_notify.notify_waiters();
+                    }
+                    Ok(CaptureOutcome::Unchanged) => {
+                        st_cap.capture_healthy.store(true, Ordering::Release);
+                        st_cap.ring.mark_unchanged();
+                        let fg_now = st_cap.a11y.foreground_hwnd_id();
+                        if fg_now != last_fg {
+                            last_fg = fg_now;
+                            let seq = st_cap.ring.latest().map(|(s, _)| s.seq).unwrap_or(0);
+                            st_cap.events.push(
+                                VisualEventKind::WindowFocusChanged,
+                                seq,
+                                None,
+                                0.0,
+                                None,
+                            );
+                            st_cap.frame_notify.notify_waiters();
+                        }
+                    }
+                    Err(_) => {
+                        st_cap.capture_errors.fetch_add(1, Ordering::Relaxed);
+                        st_cap.capture_healthy.store(false, Ordering::Release);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                let elapsed = t0.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+
+    // Thread 2: WindowCache refresher (50 ms active, 250 ms idle) + periodic clip retention cleanup
+    let st_win = state.clone();
+    std::thread::Builder::new()
+        .name("machdive-wincache".to_string())
+        .spawn(move || {
+            let mut last_cleanup = Instant::now();
+            while !st_win.shutdown.load(Ordering::Relaxed) {
+                let _ = refresh_window_cache(&st_win);
+                if last_cleanup.elapsed() >= Duration::from_secs(60) {
+                    cleanup_expired_clips(&st_win.managed_clips_dir, st_win.clip_retention_secs);
+                    last_cleanup = Instant::now();
+                }
+                let sleep_ms = if st_win.capture_active.load(Ordering::Acquire) {
+                    50
+                } else {
+                    250
+                };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        })
+        .map_err(|e| format!("failed to spawn wincache thread: {e}"))?;
+
+    // Thread 3A: Dedicated WS/MJPEG live video stream encoder
+    let st_stream = state.clone();
+    std::thread::Builder::new()
+        .name("machdive-stream-enc".to_string())
+        .spawn(move || {
+            let mut last_seq = 0u64;
+            while !st_stream.shutdown.load(Ordering::Relaxed) {
+                if !st_stream.capture_active.load(Ordering::Acquire) {
+                    last_seq = 0;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let has_stream_sub = st_stream.ws_stream_subscribers.load(Ordering::Relaxed) > 0;
+                let has_delta_sub = st_stream.ws_delta_subscribers.load(Ordering::Relaxed) > 0;
+                if !has_stream_sub && !has_delta_sub {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                let Some((latest, _)) = st_stream.ring.latest() else {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                };
+                if latest.seq == last_seq {
+                    std::thread::sleep(Duration::from_millis(4));
+                    continue;
+                }
+                last_seq = latest.seq;
+                let cursor = st_stream.input.get_cursor_pos();
+
+                let mut stream_img = None;
+                if has_stream_sub {
+                    let t_s = Instant::now();
+                    stream_img = render_observation(
+                        &latest,
+                        &[],
+                        ObserveMode::Full,
+                        0.5,
+                        68,
+                        ImageFormat::Jpeg,
+                        cursor,
+                        &[],
+                        false,
+                        &[],
+                    )
+                    .ok()
+                    .map(|r| crate::daemon::CachedImage {
+                        seq: latest.seq,
+                        timestamp_us: latest.timestamp_us,
+                        width: r.width,
+                        height: r.height,
+                        mime_type: r.mime_type,
+                        bytes: Arc::new(r.bytes),
+                        base64: Arc::new(String::new()),
+                        foveal_crop_rect: None,
+                        redacted_windows: latest.redacted_windows,
+                        encode_ms: t_s.elapsed().as_secs_f32() * 1000.0,
+                        processing_ms: latest.processing_ms,
+                    });
+                }
+
+                let mut delta_img = None;
+                if has_delta_sub {
+                    let t_d = Instant::now();
+                    delta_img = render_observation(
+                        &latest,
+                        &[],
+                        ObserveMode::DeltaPatch,
+                        1.0,
+                        78,
+                        ImageFormat::Jpeg,
+                        cursor,
+                        &[],
+                        false,
+                        &[],
+                    )
+                    .ok()
+                    .map(|r| {
+                        use base64::Engine;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&r.bytes);
+                        crate::daemon::CachedImage {
+                            seq: latest.seq,
+                            timestamp_us: latest.timestamp_us,
+                            width: r.width,
+                            height: r.height,
+                            mime_type: r.mime_type,
+                            bytes: Arc::new(r.bytes),
+                            base64: Arc::new(b64),
+                            foveal_crop_rect: r.foveal_crop_rect,
+                            redacted_windows: latest.redacted_windows,
+                            encode_ms: t_d.elapsed().as_secs_f32() * 1000.0,
+                            processing_ms: latest.processing_ms,
+                        }
+                    });
+                }
+
+                {
+                    let mut fc = st_stream.frame_cache.write();
+                    if stream_img.is_some() {
+                        fc.stream = stream_img;
+                    }
+                    if delta_img.is_some() {
+                        fc.delta_patch = delta_img;
+                    }
+                }
+                st_stream.stream_notify.notify_waiters();
+            }
+        })
+        .map_err(|e| format!("failed to spawn stream encoder thread: {e}"))?;
+
+    // Thread 3B: On-demand Foveal / DeltaPatch pre-encoder
+    let st_obs = state.clone();
+    std::thread::Builder::new()
+        .name("machdive-observe-enc".to_string())
+        .spawn(move || {
+            let mut last_seq = 0u64;
+            let mut warmed = false;
+            while !st_obs.shutdown.load(Ordering::Relaxed) {
+                if !st_obs.capture_active.load(Ordering::Acquire) {
+                    last_seq = 0;
+                    warmed = false;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let last_obs = st_obs.last_observe_ms.load(Ordering::Relaxed);
+                let now_ms = now_epoch_ms();
+                let obs_active =
+                    !warmed || now_ms.saturating_sub(last_obs) <= OBSERVE_WARM_WINDOW_MS;
+                if !obs_active {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                let Some((latest, _)) = st_obs.ring.latest() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                if latest.seq == last_seq {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+                last_seq = latest.seq;
+                warmed = true;
+                let cursor = st_obs.input.get_cursor_pos();
+
+                let t_d = Instant::now();
+                let delta_img = render_observation(
+                    &latest,
+                    &[],
+                    ObserveMode::DeltaPatch,
+                    1.0,
+                    78,
+                    ImageFormat::Jpeg,
+                    cursor,
+                    &[],
+                    false,
+                    &[],
+                )
+                .ok()
+                .map(|r| {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&r.bytes);
+                    crate::daemon::CachedImage {
+                        seq: latest.seq,
+                        timestamp_us: latest.timestamp_us,
+                        width: r.width,
+                        height: r.height,
+                        mime_type: r.mime_type,
+                        bytes: Arc::new(r.bytes),
+                        base64: Arc::new(b64),
+                        foveal_crop_rect: r.foveal_crop_rect,
+                        redacted_windows: latest.redacted_windows,
+                        encode_ms: t_d.elapsed().as_secs_f32() * 1000.0,
+                        processing_ms: latest.processing_ms,
+                    }
+                });
+
+                let t_f = Instant::now();
+                let foveal_img = render_observation(
+                    &latest,
+                    &[],
+                    ObserveMode::Foveal,
+                    0.55,
+                    78,
+                    ImageFormat::Jpeg,
+                    cursor,
+                    &[],
+                    true,
+                    &[],
+                )
+                .ok()
+                .map(|r| {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&r.bytes);
+                    crate::daemon::CachedImage {
+                        seq: latest.seq,
+                        timestamp_us: latest.timestamp_us,
+                        width: r.width,
+                        height: r.height,
+                        mime_type: r.mime_type,
+                        bytes: Arc::new(r.bytes),
+                        base64: Arc::new(b64),
+                        foveal_crop_rect: r.foveal_crop_rect,
+                        redacted_windows: latest.redacted_windows,
+                        encode_ms: t_f.elapsed().as_secs_f32() * 1000.0,
+                        processing_ms: latest.processing_ms,
+                    }
+                });
+
+                {
+                    let mut fc = st_obs.frame_cache.write();
+                    if delta_img.is_some() {
+                        fc.delta_patch = delta_img;
+                    }
+                    if foveal_img.is_some() {
+                        fc.foveal = foveal_img;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn observe encoder thread: {e}"))?;
+
+    // Thread 4: Always-on Hardware Emergency Stop Watchdog (200 Hz active batch, 20 Hz idle).
+    // NEVER stops during lazy capture idle so physical ESC and Ctrl+Alt+Shift+R always respond.
+    let st_safe = state;
+    std::thread::Builder::new()
+        .name("machdive-safety-watch".to_string())
+        .spawn(move || {
+            let mut lock_check_tick = 0u32;
+            while !st_safe.shutdown.load(Ordering::Relaxed) {
+                let batch_active = st_safe.safety.is_batch_active();
+
+                // Update workstation lock flag periodically (~1 Hz idle, ~5 Hz active).
+                lock_check_tick = lock_check_tick.wrapping_add(1);
+                let lock_div = if batch_active { 40 } else { 20 };
+                if lock_check_tick.is_multiple_of(lock_div) {
+                    st_safe
+                        .safety
+                        .set_workstation_locked(st_safe.input.is_desktop_locked());
+                }
+
+                // Physical hardware resume hotkey (Ctrl+Alt+Shift+R) clears emergency stop.
+                if st_safe.input.consume_hardware_resume() && st_safe.safety.is_stopped() {
+                    st_safe.safety.resume_by_hardware();
+                    st_safe.input.drain_escape_latch();
+                    st_safe.audit.record(
+                        AuditCategory::Safety,
+                        "hardware",
+                        "resumed",
+                        "Physical Ctrl+Alt+Shift+R cleared emergency stop",
+                    );
+                } else if batch_active || !st_safe.safety.is_stopped() {
+                    if st_safe.input.is_escape_pressed() {
+                        st_safe.safety.record_takeover(
+                            "Physical ESC key pressed — emergency stop activated".to_string(),
+                        );
+                        st_safe.input.release_all_held();
+                        st_safe.audit.record(
+                            AuditCategory::Safety,
+                            "hardware",
+                            "emergency_stop",
+                            "Physical ESC key pressed",
+                        );
+                    } else if batch_active {
+                        let cursor = st_safe.input.get_cursor_pos();
+                        if let Some(reason) = st_safe.safety.check_takeover(cursor, false) {
+                            st_safe.input.release_all_held();
+                            st_safe.audit.record(
+                                AuditCategory::Safety,
+                                "hardware",
+                                "mouse_takeover",
+                                reason,
+                            );
+                        }
+                    }
+                }
+                let sleep_ms = if batch_active { 5 } else { 50 };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        })
+        .map_err(|e| format!("failed to spawn safety watchdog thread: {e}"))?;
+
+    Ok(())
+}

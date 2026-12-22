@@ -1,4 +1,4 @@
-"""CLI entry point for MachDive v2.0 HyperLive Python SDK."""
+"""CLI entry point for MachDive v3.0.0 Sentinel Python SDK."""
 
 from __future__ import annotations
 
@@ -12,12 +12,16 @@ from .client import MachDiveClient
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v2.0 HyperLive CLI")
+    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v3.0.0 Sentinel CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status")
     sub.add_parser("windows")
     sub.add_parser("stop")
+
+    p_aud = sub.add_parser("audit")
+    p_aud.add_argument("--since-id", type=int, default=0)
+    p_aud.add_argument("--limit", type=int, default=50)
 
     p_obs = sub.add_parser("observe")
     p_obs.add_argument(
@@ -68,6 +72,8 @@ def main() -> None:
         print(json.dumps(client.watch(event=args.event, timeout_ms=args.timeout_ms, quiet_ms=args.quiet_ms), indent=2))
     elif args.cmd == "events":
         print(json.dumps(client.events(since_id=args.since_id, limit=args.limit), indent=2))
+    elif args.cmd == "audit":
+        print(json.dumps(client.audit(since_id=args.since_id, limit=args.limit), indent=2))
     elif args.cmd == "reflex":
         raw = sys.stdin.read() if args.json == "-" else (Path(args.json).read_text(encoding="utf-8") if Path(args.json).is_file() else args.json)
         data = json.loads(raw)

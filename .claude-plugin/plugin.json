@@ -1,7 +1,7 @@
 {
   "name": "machdive",
-  "version": "2.1.0",
-  "description": "Sub-millisecond live-video desktop vision (DXGI 60 FPS ring buffer, Foveal Delta Vision), ReflexBus control, MachHUD overlay, and MCP server for AI agents.",
+  "version": "3.0.0",
+  "description": "Hardware-accelerated 60 FPS live-video desktop vision, hardened ReflexBus control, MachHUD overlay, and universal AI agent MCP server.",
   "author": {
     "name": "Pouria Omidi",
     "url": "https://github.com/POuRIos"

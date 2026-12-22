@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "machdive"
-version = "2.1.0"
-description = "Sub-millisecond live-video desktop vision, ReflexBus control, and universal AI agent skill."
+version = "3.0.0"
+description = "Hardware-accelerated 60 FPS live-video desktop vision, hardened ReflexBus control, and universal AI agent MCP server."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

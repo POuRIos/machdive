@@ -1,4 +1,4 @@
-"""End-to-end live integration tests for MachDive v2.1.0 HyperLive daemon, SDK, WS, and 10 MCP tools."""
+"""End-to-end live integration tests for MachDive v3.0.0 Sentinel daemon, SDK, WS, and 11 MCP tools."""
 
 from __future__ import annotations
 
@@ -34,11 +34,17 @@ class TestMachDiveLive(unittest.TestCase):
             cls.admin.stop()
         except Exception:
             pass
+        if cls.admin._proc is not None and cls.admin._proc.poll() is None:
+            cls.admin._proc.terminate()
+            try:
+                cls.admin._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                cls.admin._proc.kill()
 
     def test_status_and_windows(self) -> None:
         st = self.client.status()
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "2.1.0")
+        self.assertEqual(st["version"], "3.0.0")
         self.assertGreater(st["screen_width"], 0)
         self.assertGreater(st["screen_height"], 0)
         self.assertGreaterEqual(st["ring_len"], 1)
@@ -140,9 +146,10 @@ class TestMachDiveLive(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         tools = data["result"]["tools"]
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 11)
+        self.assertNotIn("allow_destructive", json.dumps(tools))
 
-    def test_stdio_mcp_handshake_and_ten_tools(self) -> None:
+    def test_stdio_mcp_handshake_and_eleven_tools(self) -> None:
         native = find_native_binary()
         cmd = [str(native), "mcp"] if native else [sys.executable, "-m", "machdive.mcp_server"]
         reqs = "\n".join([
@@ -155,8 +162,103 @@ class TestMachDiveLive(unittest.TestCase):
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "machdive")
-        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "2.1.0")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 10)
+        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "3.0.0")
+        tools = lines[1]["result"]["tools"]
+        self.assertEqual(len(tools), 11)
+        self.assertNotIn("allow_destructive", json.dumps(tools))
+        self.assertIn("machdive_audit", [t["name"] for t in tools])
+        if native:
+            st = json.loads(lines[2]["result"]["content"][0]["text"])
+            self.assertFalse(st["capture_active"])
+            self.assertEqual(st["capture_state"], "idle")
+            self.assertEqual(st["ring_len"], 0)
+
+    def test_stdio_mcp_lazy_capture_auto_idle_stop_and_rewake(self) -> None:
+        import time
+
+        native = find_native_binary()
+        if not native:
+            self.skipTest("Native binary required for lazy WGC auto-idle-stop test")
+
+        proc = subprocess.Popen(
+            [str(native), "mcp", "--fps", "60", "--role", "operator", "--idle-stop-secs", "2"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def rpc(obj: dict) -> dict:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            self.assertTrue(line, "EOF from machdive mcp")
+            return json.loads(line)
+
+        try:
+            # 1. Start idle: initialize + tools/list + status must NOT start WGC
+            init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(init["result"]["serverInfo"]["name"], "machdive")
+            st0 = json.loads(
+                rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "machdive_status", "arguments": {}}})["result"]["content"][0]["text"]
+            )
+            self.assertFalse(st0["capture_active"])
+            self.assertEqual(st0["capture_state"], "idle")
+            self.assertEqual(st0["ring_len"], 0)
+            self.assertEqual(st0["idle_stop_secs"], 2)
+
+            # 2. First observe wakes capture on demand
+            obs1 = rpc({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "machdive_observe", "arguments": {"mode": "delta_patch"}},
+            })
+            self.assertNotIn("isError", obs1["result"])
+            img1 = next(c for c in obs1["result"]["content"] if c["type"] == "image")
+            self.assertGreater(len(base64.b64decode(img1["data"])), 500)
+
+            st1 = json.loads(
+                rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "machdive_status", "arguments": {}}})["result"]["content"][0]["text"]
+            )
+            self.assertTrue(st1["capture_active"])
+            self.assertEqual(st1["capture_state"], "active")
+            self.assertGreaterEqual(st1["ring_len"], 1)
+
+            # 3. Wait past idle-stop-secs -> capture stops and ring buffer is zeroized
+            time.sleep(3.2)
+            st2 = json.loads(
+                rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "machdive_status", "arguments": {}}})["result"]["content"][0]["text"]
+            )
+            self.assertFalse(st2["capture_active"])
+            self.assertEqual(st2["capture_state"], "idle")
+            self.assertEqual(st2["ring_len"], 0)
+            self.assertEqual(st2["ring_memory_mb"], 0.0)
+
+            # 4. Second observe wakes capture again automatically on the same MCP process
+            obs2 = rpc({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "machdive_observe", "arguments": {"mode": "delta_patch"}},
+            })
+            self.assertNotIn("isError", obs2["result"])
+            img2 = next(c for c in obs2["result"]["content"] if c["type"] == "image")
+            self.assertGreater(len(base64.b64decode(img2["data"])), 500)
+
+            st3 = json.loads(
+                rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "machdive_status", "arguments": {}}})["result"]["content"][0]["text"]
+            )
+            self.assertTrue(st3["capture_active"])
+            self.assertEqual(st3["capture_state"], "active")
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
 
 
 if __name__ == "__main__":

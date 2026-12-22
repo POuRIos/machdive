@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v2.1 — HyperLive Cockpit</title>
+  <title>MachDive v3.0 — Sentinel Cockpit</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,8 +58,8 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v2.1 Session Sign-In</h2>
-      <p>Enter a scoped bearer token from <code>~/.machdive/session.json</code> (observer, operator, or admin). Tokens stay in memory only and are never placed in URLs.</p>
+      <h2>MachDive v3.0 Session Sign-In</h2>
+      <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
       <button class="primary" style="width:100%;" onclick="connectWithToken()">Connect Securely</button>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v2.1 HYPERLIVE</span>
+      <span>MACHDIVE v3.0 SENTINEL</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -94,6 +94,10 @@
       <div class="card">
         <h3>Safety, Role &amp; Ring Buffer</h3>
         <div id="safetyText" style="font-size:13px;line-height:1.6;">Sign in to inspect daemon state.</div>
+      </div>
+      <div class="card">
+        <h3>Pending Human Approvals</h3>
+        <div id="approvalList" style="font-size:12px;line-height:1.5;color:#94a3b8;">No pending approvals.</div>
       </div>
       <div class="card" style="flex:1;">
         <h3>Live Optical Event Timeline</h3>
@@ -163,8 +167,52 @@
       document.getElementById("pauseBtn").textContent = paused ? "RESUME (ADMIN)" : "EMERGENCY PAUSE";
       document.getElementById("statusDot").className = paused ? "dot paused" : (d.capture_healthy === false ? "dot warn" : "dot");
       document.getElementById("safetyText").textContent =
-        `Ring: ${d.ring_len}/${d.ring_capacity} (${(d.ring_memory_mb || 0).toFixed(1)} MB) | Paused: ${paused ? "YES" : "NO"} | ` +
-        `Privacy rules: ${d.safety.privacy_blocklist.length} | Token TTL: ${d.token_expires_in_secs || 0}s`;
+        `Capture: ${(d.capture_state || "active").toUpperCase()} | Ring: ${d.ring_len}/${d.ring_capacity} (${(d.ring_memory_mb || 0).toFixed(1)} MB) | ` +
+        `Hooks: ${d.safety.hardware_hooks_active ? "ACTIVE" : "FALLBACK"} | Privacy: ${d.safety.privacy_mode || "blocklist"} | ` +
+        `Locked: ${d.safety.workstation_locked ? "YES" : "NO"} | TTL: ${d.token_expires_in_secs || 0}s`;
+      if ((d.auth_role || authRole) === "admin") {
+        refreshApprovals();
+      }
+    }
+
+    async function refreshApprovals() {
+      if (!authToken) return;
+      try {
+        const res = await fetch("/approval/pending", { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        const box = document.getElementById("approvalList");
+        const items = data.pending || [];
+        if (!items.length) { box.textContent = "No pending approvals."; return; }
+        box.innerHTML = "";
+        items.forEach(item => {
+          const row = document.createElement("div");
+          row.style.marginBottom = "8px";
+          row.innerHTML = `<div><strong>${item.summary}</strong> (${item.expires_in_secs}s)</div>`;
+          const okBtn = document.createElement("button");
+          okBtn.textContent = "Approve";
+          okBtn.className = "primary";
+          okBtn.style.marginRight = "6px";
+          okBtn.onclick = () => decideApproval(item.request_id, true);
+          const noBtn = document.createElement("button");
+          noBtn.textContent = "Deny";
+          noBtn.className = "danger";
+          noBtn.onclick = () => decideApproval(item.request_id, false);
+          row.appendChild(okBtn);
+          row.appendChild(noBtn);
+          box.appendChild(row);
+        });
+      } catch {}
+    }
+
+    async function decideApproval(requestId, approve) {
+      await fetch("/approval/decide", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ request_id: requestId, approve })
+      });
+      log(`approval:${approve ? "approved" : "denied"} ${requestId.slice(0, 8)}`);
+      refreshApprovals();
     }
 
     async function refreshStatus() {

@@ -1,11 +1,11 @@
 use machdive_core::protocol::{DisplayInfo, Rect, UiElement, WindowInfo};
 
-#[cfg(target_os = "windows")]
-pub mod windows;
-#[cfg(target_os = "macos")]
-pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 /// Captured frame outcome from the GPU/OS display backend.
 pub enum CaptureOutcome {
@@ -18,11 +18,32 @@ pub enum CaptureOutcome {
     Unchanged,
 }
 
+/// Options controlling display capture initialization and platform privacy indicators.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureOptions {
+    pub display_index: usize,
+    pub hide_wgc_border: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            display_index: 0,
+            hide_wgc_border: true,
+        }
+    }
+}
+
 /// Platform-independent display capture interface.
 pub trait CaptureBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn dimensions(&self) -> (u32, u32);
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, String>;
+
+    /// Returns true if the active WGC capture session successfully hid the OS capture border.
+    fn wgc_border_hidden(&self) -> bool {
+        false
+    }
 
     /// Captures into a reusable BGRA buffer when supported to avoid per-frame allocations.
     fn capture_frame_into(
@@ -40,6 +61,18 @@ pub trait InputBackend: Send + Sync {
     fn is_escape_pressed(&self) -> bool;
     /// Clears any latched Escape key press state before arming a new watch cycle.
     fn drain_escape_latch(&self) {}
+    /// Returns true when low-level OS hooks distinguish physical vs synthetic input.
+    fn hardware_hooks_active(&self) -> bool {
+        false
+    }
+    /// Returns true once when a genuine physical human resume hotkey (`Ctrl+Alt+Shift+R`) was pressed.
+    fn consume_hardware_resume(&self) -> bool {
+        false
+    }
+    /// Returns true if the OS workstation/desktop is locked or on a secure desktop (e.g. Winlogon).
+    fn is_desktop_locked(&self) -> bool {
+        false
+    }
     /// Returns the virtual desktop bounds used for coordinate input validation.
     fn virtual_screen_bounds(&self) -> Rect {
         Rect::new(-16384, -16384, 49152, 49152)
@@ -87,17 +120,26 @@ pub fn init_platform() {
 }
 
 pub fn create_capture_backend(display_index: usize) -> Result<Box<dyn CaptureBackend>, String> {
+    create_capture_backend_with_options(CaptureOptions {
+        display_index,
+        hide_wgc_border: true,
+    })
+}
+
+pub fn create_capture_backend_with_options(
+    opts: CaptureOptions,
+) -> Result<Box<dyn CaptureBackend>, String> {
     #[cfg(target_os = "windows")]
     {
-        Ok(Box::new(windows::WindowsCapturer::new(display_index)?))
+        Ok(Box::new(windows::WindowsCapturer::new_with_options(opts)?))
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(Box::new(macos::MacCapturer::new(display_index)?))
+        Ok(Box::new(macos::MacCapturer::new(opts.display_index)?))
     }
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(linux::LinuxCapturer::new(display_index)?))
+        Ok(Box::new(linux::LinuxCapturer::new(opts.display_index)?))
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod compositor;
 pub mod diff;
 pub mod events;

@@ -86,7 +86,7 @@ impl TileGrid {
                 }
 
                 let tile_idx = ty * GRID_COLS + tx;
-                mean_luma[tile_idx] = if count > 0 { (sum / count) as u8 } else { 0 };
+                mean_luma[tile_idx] = sum.checked_div(count).unwrap_or(0) as u8;
                 edge_hash[tile_idx] = ((hash >> 16) ^ hash) as u16;
             }
         }

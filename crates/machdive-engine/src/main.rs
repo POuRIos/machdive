@@ -2,18 +2,20 @@ mod daemon;
 mod platform;
 mod video_clip;
 
+use crate::daemon::actions::ActValidationError;
 use crate::daemon::{
     act_internal, build_status, dispatch_mcp_request, managed_clips_dir, observe_internal,
-    read_session_file, reflex_internal, run_daemon, session_file_path, spawn_background_threads,
-    watch_internal, AppState, CachedWindows, DaemonConfig, PreEncodedCache,
+    read_session_file, redact_frame_in_place, reflex_internal, run_daemon, session_file_path,
+    spawn_background_threads, watch_internal, AppState, CachedWindows, DaemonConfig,
+    PreEncodedCache,
 };
 use crate::platform::{
-    create_a11y_backend, create_capture_backend, create_hud_backend, create_input_backend,
-    init_platform, CaptureOutcome,
+    create_a11y_backend, create_capture_backend, create_capture_backend_with_options,
+    create_hud_backend, create_input_backend, init_platform, CaptureOptions, CaptureOutcome,
 };
 use crate::video_clip::{encode_ring_clip, ffmpeg_available};
 use base64::Engine;
-use machdive_core::compositor::apply_privacy_masks;
+use machdive_core::audit::AuditLog;
 use machdive_core::events::EventTimeline;
 use machdive_core::mcp::JsonRpcRequest;
 use machdive_core::protocol::{
@@ -21,9 +23,9 @@ use machdive_core::protocol::{
     WatchEvent, WatchRequest,
 };
 use machdive_core::ring_buffer::VideoRingBuffer;
-use machdive_core::safety::SafetyGuard;
+use machdive_core::safety::{PrivacyMode, SafetyGuard};
 use machdive_core::security::{
-    validate_clip_path, LaunchPolicy, Role, SessionTokenStore, TokenBucketLimiter,
+    validate_clip_path, ApprovalStore, LaunchPolicy, Role, SessionTokenStore, TokenBucketLimiter,
 };
 use parking_lot::RwLock;
 use serde_json::{json, Value};
@@ -53,7 +55,7 @@ async fn main() {
             println!("machdive {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "doctor" => cmd_doctor(),
+        "doctor" => cmd_doctor(rest),
         "bench" => cmd_bench(rest),
         "daemon" => cmd_daemon(rest).await,
         "mcp" => cmd_mcp(rest).await,
@@ -62,12 +64,16 @@ async fn main() {
         "watch" => cmd_watch_client(rest).await,
         "reflex" => cmd_reflex_client(rest).await,
         "events" => cmd_events_client(rest),
+        "audit" => cmd_audit_client(rest),
+        "approve" => cmd_approve_client(rest),
         "clip" => cmd_clip_client(rest),
         "act" => cmd_act_client(rest).await,
         "windows" => cmd_windows_client(),
         "elements" => cmd_elements_client(rest),
         "stop" => cmd_stop_client(),
-        other => Err(format!("Unknown subcommand '{other}'. Run `machdive --help`.")),
+        other => Err(format!(
+            "Unknown subcommand '{other}'. Run `machdive --help`."
+        )),
     };
 
     if let Err(e) = res {
@@ -86,23 +92,31 @@ USAGE:
 COMMANDS:
   daemon   Start persistent WGC/DXGI FoveaStream + ReflexBus HTTP/WS/MJPEG/MCP daemon
            Options: --port 17420 --fps 60 --display 0 --hud off
-                    --token-ttl-secs 28800 --ring-frames 60 --ring-max-mb 512
-                    --launch-allowlist \"app1,app2\" --clip-retention-secs 3600
+                    --idle-stop-secs 0 --wgc-border hide|show
+                    --token-ttl-secs 28800 --max-session-secs 604800
+                    --ring-frames 60 --ring-max-mb 512
+                    --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
+                    --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path>
+                    --print-admin-token --clip-retention-secs 3600
                     --allow-arbitrary-clip-paths
-  mcp      Run stdio MCP JSON-RPC 2.0 server (10 tools, ingress-redacted live pipeline)
-           Options: --fps 60 --role operator
-  doctor   Verify GPU capture backend (WGC/DXGI/GDI), DPI, FFmpeg, and display
+  mcp      Run stdio MCP JSON-RPC 2.0 server (11 tools, lazy capture + auto-idle stop)
+           Options: --fps 60 --role operator --idle-stop-secs 20 --wgc-border hide|show
+                    --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
+  doctor   Verify GPU capture backend, hardware hooks, desktop lock state, DPI, FFmpeg
+           Options: --wgc-border hide|show
   bench    Run native Rust 60-frame capture + ingress redaction + 16x16 tile diff benchmark
   status   Query running daemon status
   observe  Capture live observation (foveal | delta_patch | filmstrip | full | annotated | telemetry_only)
   watch    Wait on live video stream for settle or motion
-  reflex   Arm a closed-loop visual trigger -> immediate action inside daemon
+  reflex   Arm a single-shot closed-loop visual trigger -> safe action inside daemon
   events   Read live optical event timeline
+  audit    Read structured security & control audit log
+  approve  Decide a pending human approval request (requires MACHDIVE_ADMIN_TOKEN)
   clip     Encode fast H.264 MP4 micro-clip from RAM video ring buffer
   act      Execute ReflexBus JSON action batch from file or stdin
-  windows  List displays and visible windows (blocklisted windows redacted)
+  windows  List displays and visible windows (blocked windows redacted)
   elements List interactive UIA elements
-  stop     Shut down running daemon (uses admin token)",
+  stop     Shut down running daemon (requires MACHDIVE_ADMIN_TOKEN env var)",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -118,14 +132,23 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 /// Sends a fast localhost HTTP/1.1 request with TCP_NODELAY to the warm daemon if running.
-fn send_daemon_http(method: &str, path: &str, body_json: Option<&str>, prefer_admin: bool) -> Option<Value> {
+/// Admin operations strictly require the out-of-band `MACHDIVE_ADMIN_TOKEN` env var (never read from disk).
+fn send_daemon_http(
+    method: &str,
+    path: &str,
+    body_json: Option<&str>,
+    prefer_admin: bool,
+) -> Option<Value> {
     let session = read_session_file()?;
-    let tok = if prefer_admin && !session.tokens.admin.is_empty() {
-        &session.tokens.admin
+    let env_admin = std::env::var("MACHDIVE_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tok: String = if prefer_admin {
+        env_admin?
     } else if !session.tokens.operator.is_empty() {
-        &session.tokens.operator
+        session.tokens.operator.clone()
     } else {
-        &session.token
+        session.token.clone()
     };
     let addr = format!("127.0.0.1:{}", session.port);
     let mut stream = TcpStream::connect(&addr).ok()?;
@@ -158,14 +181,27 @@ fn send_daemon_http(method: &str, path: &str, body_json: Option<&str>, prefer_ad
     serde_json::from_slice(&resp[pos + 4..]).ok()
 }
 
-fn cmd_doctor() -> Result<(), String> {
-    let mut cap = create_capture_backend(0)?;
+fn parse_hide_wgc_border(args: &[String]) -> bool {
+    !matches!(
+        get_arg(args, "--wgc-border").map(|s| s.trim().to_ascii_lowercase()),
+        Some(ref v) if v == "show" || v == "on" || v == "true"
+    )
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), String> {
+    let hide_wgc_border = parse_hide_wgc_border(args);
+    let mut cap = create_capture_backend_with_options(CaptureOptions {
+        display_index: 0,
+        hide_wgc_border,
+    })?;
     let backend = cap.backend_name().to_string();
+    let border_hidden = cap.wgc_border_hidden();
     let (w, h) = cap.dimensions();
     let t0 = Instant::now();
     let frame_ok = matches!(cap.capture_frame(250), Ok(CaptureOutcome::Frame { .. }));
     let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
     let a11y = create_a11y_backend();
+    let input = create_input_backend();
     let displays = a11y.list_displays();
     let windows = a11y.list_windows();
     let session = read_session_file();
@@ -176,13 +212,16 @@ fn cmd_doctor() -> Result<(), String> {
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
             "capture_backend": backend,
+            "wgc_border_hidden": border_hidden,
+            "hardware_hooks_active": input.hardware_hooks_active(),
+            "workstation_locked": input.is_desktop_locked(),
             "dimensions": [w, h],
             "test_frame_captured": frame_ok,
             "test_frame_ms": cap_ms,
             "ffmpeg_available": ffmpeg_available(),
             "displays": displays.len(),
             "visible_windows": windows.len(),
-            "daemon_session": session.map(|s| json!({ "pid": s.pid, "port": s.port, "backend": s.backend, "expires_at": s.expires_at }))
+            "daemon_session": session.map(|s| json!({ "pid": s.pid, "port": s.port, "backend": s.backend, "privacy_mode": s.privacy_mode, "expires_at": s.expires_at }))
         }))
         .unwrap_or_default()
     );
@@ -231,10 +270,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 let masks = safety.privacy_masks_for_windows(&windows);
                 let rc = masks.len();
                 if !masks.is_empty() {
-                    apply_privacy_masks(&mut bgra, width, height, &masks);
+                    machdive_core::compositor::apply_privacy_masks(
+                        &mut bgra, width, height, &masks,
+                    );
                 }
                 let redact_ms = t_red.elapsed().as_secs_f32() * 1000.0;
-                let slot = ring.push_redacted_frame(bgra, width, height, c_ms, redact_ms, rc, backend);
+                let slot =
+                    ring.push_redacted_frame(bgra, width, height, c_ms, redact_ms, rc, backend);
                 cap_times.push(c_ms);
                 diff_times.push(slot.diff_ms);
                 proc_times.push(slot.processing_ms);
@@ -248,7 +290,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let total_ms = t_total.elapsed().as_secs_f32() * 1000.0;
-    let avg = |v: &[f32]| if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 };
+    let avg = |v: &[f32]| {
+        if v.is_empty() {
+            0.0
+        } else {
+            v.iter().sum::<f32>() / v.len() as f32
+        }
+    };
     let mut foveal_bytes = 0usize;
     let mut foveal_ms = 0.0f32;
     let mut delta_bytes = 0usize;
@@ -310,32 +358,59 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_daemon(args: &[String]) -> Result<(), String> {
-    let port: u16 = get_arg(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(17420);
-    let fps: u32 = get_arg(args, "--fps").and_then(|s| s.parse().ok()).unwrap_or(60);
-    let display: usize = get_arg(args, "--display").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let hud_on = get_arg(args, "--hud").unwrap_or("off") == "on";
-    let token_ttl_secs: u64 = get_arg(args, "--token-ttl-secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(28_800);
-    let ring_frames: usize = get_arg(args, "--ring-frames")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
-    let ring_max_mb: usize = get_arg(args, "--ring-max-mb")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(512);
-    let launch_allowlist: Vec<String> = get_arg(args, "--launch-allowlist")
+fn parse_privacy_mode(args: &[String]) -> PrivacyMode {
+    get_arg(args, "--privacy-mode")
+        .and_then(PrivacyMode::parse)
+        .unwrap_or(PrivacyMode::Blocklist)
+}
+
+fn parse_csv_arg(args: &[String], flag: &str) -> Vec<String> {
+    get_arg(args, flag)
         .map(|s| {
             s.split(',')
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+async fn cmd_daemon(args: &[String]) -> Result<(), String> {
+    let port: u16 = get_arg(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(17420);
+    let fps: u32 = get_arg(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let display: usize = get_arg(args, "--display")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let hud_on = get_arg(args, "--hud").unwrap_or("off") == "on";
+    let token_ttl_secs: u64 = get_arg(args, "--token-ttl-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(28_800);
+    let max_session_secs: u64 = get_arg(args, "--max-session-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7 * 86_400);
+    let ring_frames: usize = get_arg(args, "--ring-frames")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let ring_max_mb: usize = get_arg(args, "--ring-max-mb")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let launch_allowlist = parse_csv_arg(args, "--launch-allowlist");
+    let privacy_mode = parse_privacy_mode(args);
+    let privacy_allowlist = parse_csv_arg(args, "--privacy-allowlist");
+    let audit_log_path = get_arg(args, "--audit-log").map(std::path::PathBuf::from);
+    let print_admin_token = has_flag(args, "--print-admin-token");
     let clip_retention_secs: u64 = get_arg(args, "--clip-retention-secs")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3_600);
     let allow_arbitrary_clip_paths = has_flag(args, "--allow-arbitrary-clip-paths");
+    let idle_stop_secs: u64 = get_arg(args, "--idle-stop-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let hide_wgc_border = parse_hide_wgc_border(args);
 
     run_daemon(DaemonConfig {
         port,
@@ -343,22 +418,44 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         display_index: display,
         hud_on,
         token_ttl_secs,
+        max_session_secs,
         ring_frames,
         ring_max_mb,
         launch_allowlist,
+        privacy_mode,
+        privacy_allowlist,
+        audit_log_path,
+        print_admin_token,
         clip_retention_secs,
         allow_arbitrary_clip_paths,
+        idle_stop_secs,
+        hide_wgc_border,
     })
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_embedded_state(
     ring: Arc<VideoRingBuffer>,
     backend_name: String,
     fps: u32,
+    capture_opts: CaptureOptions,
+    idle_stop_secs: u64,
+    initial_active: bool,
+    initial_border_hidden: bool,
+    privacy_mode: PrivacyMode,
+    privacy_allowlist: Vec<String>,
 ) -> AppState {
     let clips_dir = managed_clips_dir();
     let _ = std::fs::create_dir_all(&clips_dir);
+    let input = Arc::new(create_input_backend());
+    let safety = Arc::new(SafetyGuard::new_with_config(
+        Vec::new(),
+        privacy_mode,
+        privacy_allowlist,
+    ));
+    safety.set_hardware_hooks_active(input.hardware_hooks_active());
+    safety.set_workstation_locked(input.is_desktop_locked());
     AppState {
         started_at: Instant::now(),
         port: 0,
@@ -367,16 +464,22 @@ fn make_embedded_state(
             String::new(),
             String::new(),
             String::new(),
+            String::new(),
             3600,
+            86_400,
         )),
+        approvals: Arc::new(ApprovalStore::new()),
+        audit: Arc::new(AuditLog::default()),
         limiter: Arc::new(TokenBucketLimiter::new()),
         launch_policy: Arc::new(LaunchPolicy::new(Vec::new())),
         target_fps: fps,
+        capture_opts,
+        idle_stop_secs,
         ring,
-        input: Arc::new(create_input_backend()),
+        input,
         a11y: Arc::new(create_a11y_backend()),
         hud: Arc::new(create_hud_backend(false)),
-        safety: Arc::new(SafetyGuard::new()),
+        safety,
         events: Arc::new(EventTimeline::new(256)),
         window_cache: Arc::new(RwLock::new(CachedWindows::default())),
         frame_cache: Arc::new(RwLock::new(PreEncodedCache::default())),
@@ -387,6 +490,18 @@ fn make_embedded_state(
         last_observe_ms: Arc::new(AtomicU64::new(0)),
         capture_healthy: Arc::new(AtomicBool::new(true)),
         capture_errors: Arc::new(AtomicU64::new(0)),
+        capture_active: Arc::new(AtomicBool::new(initial_active)),
+        capture_wanted: Arc::new(AtomicBool::new(initial_active)),
+        capture_state: Arc::new(RwLock::new(
+            if initial_active { "active" } else { "idle" }.to_string(),
+        )),
+        capture_backend_name: Arc::new(RwLock::new(backend_name.clone())),
+        wgc_border_hidden: Arc::new(AtomicBool::new(initial_border_hidden)),
+        last_capture_error: Arc::new(RwLock::new(None)),
+        last_capture_activity_ms: Arc::new(AtomicU64::new(0)),
+        last_wake_ms: Arc::new(RwLock::new(0.0)),
+        active_capture_leases: Arc::new(AtomicUsize::new(0)),
+        capture_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
         act_mutex: Arc::new(AsyncMutex::new(())),
         clip_semaphore: Arc::new(Semaphore::new(2)),
         managed_clips_dir: clips_dir,
@@ -407,42 +522,67 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let role = get_arg(args, "--role")
         .and_then(Role::parse)
         .unwrap_or(Role::Operator);
+    let idle_stop_secs: u64 = get_arg(args, "--idle-stop-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let hide_wgc_border = parse_hide_wgc_border(args);
+    let privacy_mode = parse_privacy_mode(args);
+    let privacy_allowlist = parse_csv_arg(args, "--privacy-allowlist");
+    let capture_opts = CaptureOptions {
+        display_index: 0,
+        hide_wgc_border,
+    };
 
     let ring = Arc::new(VideoRingBuffer::new_with_memory_budget(60, 512));
-    let mut capturer = create_capture_backend(0)?;
-    let backend_name = capturer.backend_name().to_string();
 
-    let state = Arc::new(make_embedded_state(ring.clone(), backend_name, fps));
+    let (initial_capturer, backend_name, initial_border_hidden) = if idle_stop_secs == 0 {
+        let cap = create_capture_backend_with_options(capture_opts)?;
+        let bn = cap.backend_name().to_string();
+        let bh = cap.wgc_border_hidden();
+        (Some(cap), bn, bh)
+    } else {
+        (None, "idle (lazy)".to_string(), false)
+    };
 
-    // Prime window cache + first ingress-redacted frame before starting background threads.
-    {
+    let state = Arc::new(make_embedded_state(
+        ring.clone(),
+        backend_name,
+        fps,
+        capture_opts,
+        idle_stop_secs,
+        initial_capturer.is_some(),
+        initial_border_hidden,
+        privacy_mode,
+        privacy_allowlist,
+    ));
+
+    let windows_init = {
         let displays = state.a11y.list_displays();
         let windows = state.a11y.list_windows();
         let fg = state.a11y.foreground_hwnd_id();
         let mut wc = state.window_cache.write();
         wc.displays = displays;
-        wc.windows = windows;
+        wc.windows = windows.clone();
         wc.fg_hwnd = fg;
         wc.updated_at = Some(Instant::now());
-    }
-    if let Ok(CaptureOutcome::Frame {
-        width,
-        height,
-        mut bgra,
-        backend,
-    }) = capturer.capture_frame(200)
-    {
-        let masks = state
-            .safety
-            .privacy_masks_for_windows(&state.window_cache.read().windows);
-        let rc = masks.len();
-        if !masks.is_empty() {
-            apply_privacy_masks(&mut bgra, width, height, &masks);
+        windows
+    };
+
+    let mut initial_capturer = initial_capturer;
+    if let Some(cap) = initial_capturer.as_mut() {
+        if let Ok(CaptureOutcome::Frame {
+            width,
+            height,
+            mut bgra,
+            backend,
+        }) = cap.capture_frame(200)
+        {
+            let rc = redact_frame_in_place(&state, &mut bgra, width, height, &windows_init);
+            ring.push_redacted_frame(bgra, width, height, 1.0, 0.0, rc, backend);
         }
-        ring.push_redacted_frame(bgra, width, height, 1.0, 0.0, rc, backend);
     }
 
-    spawn_background_threads(state.clone(), capturer)?;
+    spawn_background_threads(state.clone(), initial_capturer)?;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -454,7 +594,11 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 -32600,
                 "Request line exceeds 64 KB limit",
             );
-            let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap_or_default());
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string(&err_resp).unwrap_or_default()
+            );
             let _ = stdout.flush();
             continue;
         }
@@ -470,7 +614,11 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
                     -32700,
                     format!("Parse error: {e}"),
                 );
-                let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap_or_default());
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string(&err_resp).unwrap_or_default()
+                );
                 let _ = stdout.flush();
                 continue;
             }
@@ -478,21 +626,41 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
         let is_notification = req.id.is_none();
         let resp = dispatch_mcp_request(&state, req, role).await;
         if !is_notification {
-            let _ = writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap_or_default());
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string(&resp).unwrap_or_default()
+            );
             let _ = stdout.flush();
         }
     }
 
     state.shutdown.store(true, Ordering::Relaxed);
+    {
+        let _lk = state.capture_wake.0.lock();
+        state.capture_wake.1.notify_all();
+    }
     state.input.release_all_held();
     Ok(())
 }
 
 fn make_oneshot_state() -> Result<AppState, String> {
     let ring = Arc::new(VideoRingBuffer::new_with_memory_budget(16, 128));
-    let mut cap = create_capture_backend(0)?;
+    let capture_opts = CaptureOptions::default();
+    let mut cap = create_capture_backend_with_options(capture_opts)?;
     let backend_name = cap.backend_name().to_string();
-    let st = make_embedded_state(ring, backend_name, 60);
+    let border_hidden = cap.wgc_border_hidden();
+    let st = make_embedded_state(
+        ring,
+        backend_name,
+        60,
+        capture_opts,
+        0,
+        true,
+        border_hidden,
+        PrivacyMode::Blocklist,
+        Vec::new(),
+    );
     let windows = st.a11y.list_windows();
     {
         let mut wc = st.window_cache.write();
@@ -509,11 +677,7 @@ fn make_oneshot_state() -> Result<AppState, String> {
         backend,
     }) = cap.capture_frame(250)
     {
-        let masks = st.safety.privacy_masks_for_windows(&windows);
-        let rc = masks.len();
-        if !masks.is_empty() {
-            apply_privacy_masks(&mut bgra, width, height, &masks);
-        }
+        let rc = redact_frame_in_place(&st, &mut bgra, width, height, &windows);
         st.ring.push_redacted_frame(
             bgra,
             width,
@@ -543,7 +707,9 @@ fn cmd_status_client() -> Result<(), String> {
 fn cmd_observe_client(args: &[String]) -> Result<(), String> {
     let mode_str = get_arg(args, "--mode").unwrap_or("foveal");
     let out_path = get_arg(args, "--out").map(|s| s.to_string());
-    let scale: f32 = get_arg(args, "--scale").and_then(|s| s.parse().ok()).unwrap_or(0.55);
+    let scale: f32 = get_arg(args, "--scale")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.55);
 
     if let Some(mut v) = send_daemon_http(
         "POST",
@@ -551,7 +717,8 @@ fn cmd_observe_client(args: &[String]) -> Result<(), String> {
         Some(&json!({ "mode": mode_str, "scale": scale }).to_string()),
         false,
     ) {
-        if let (Some(path), Some(b64)) = (out_path, v.get("image_base64").and_then(|x| x.as_str())) {
+        if let (Some(path), Some(b64)) = (out_path, v.get("image_base64").and_then(|x| x.as_str()))
+        {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
                 .map_err(|e| e.to_string())?;
@@ -609,8 +776,12 @@ fn cmd_observe_client(args: &[String]) -> Result<(), String> {
 
 async fn cmd_watch_client(args: &[String]) -> Result<(), String> {
     let ev_str = get_arg(args, "--type").unwrap_or("settle");
-    let timeout_ms: u64 = get_arg(args, "--timeout-ms").and_then(|s| s.parse().ok()).unwrap_or(1500);
-    let quiet_ms: u64 = get_arg(args, "--quiet-ms").and_then(|s| s.parse().ok()).unwrap_or(80);
+    let timeout_ms: u64 = get_arg(args, "--timeout-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1500);
+    let quiet_ms: u64 = get_arg(args, "--quiet-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80);
     let payload = json!({ "event": ev_str, "timeout_ms": timeout_ms, "quiet_ms": quiet_ms });
     if let Some(v) = send_daemon_http("POST", "/watch", Some(&payload.to_string()), false) {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -632,7 +803,10 @@ async fn cmd_watch_client(args: &[String]) -> Result<(), String> {
         },
     )
     .await?;
-    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -640,7 +814,9 @@ async fn cmd_reflex_client(args: &[String]) -> Result<(), String> {
     let json_arg = get_arg(args, "--json").ok_or("Provide --json <file-or-json>")?;
     let raw = if json_arg == "-" {
         let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
         s
     } else if std::path::Path::new(json_arg).exists() {
         std::fs::read_to_string(json_arg).map_err(|e| e.to_string())?
@@ -654,12 +830,17 @@ async fn cmd_reflex_client(args: &[String]) -> Result<(), String> {
     let req: ReflexRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let st = make_oneshot_state()?;
     let resp = reflex_internal(&st, req, Role::Operator).await?;
-    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
     Ok(())
 }
 
 fn cmd_events_client(args: &[String]) -> Result<(), String> {
-    let since_id: u64 = get_arg(args, "--since-id").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let since_id: u64 = get_arg(args, "--since-id")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let path = format!("/events?since_id={since_id}");
     if let Some(v) = send_daemon_http("GET", &path, None, false) {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -669,8 +850,39 @@ fn cmd_events_client(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_audit_client(args: &[String]) -> Result<(), String> {
+    let since_id: u64 = get_arg(args, "--since-id")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let limit: usize = get_arg(args, "--limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50);
+    let path = format!("/audit?since_id={since_id}&limit={limit}");
+    if let Some(v) = send_daemon_http("GET", &path, None, false) {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(());
+    }
+    println!("{}", json!({ "ok": true, "latest_id": 0, "entries": [] }));
+    Ok(())
+}
+
+fn cmd_approve_client(args: &[String]) -> Result<(), String> {
+    let req_id = args
+        .first()
+        .ok_or("Usage: machdive approve <request_id> [--deny]")?;
+    let approve = !has_flag(args, "--deny");
+    let body = json!({ "request_id": req_id, "approve": approve }).to_string();
+    let v = send_daemon_http("POST", "/approval/decide", Some(&body), true).ok_or(
+        "Failed to decide approval (ensure daemon is running and MACHDIVE_ADMIN_TOKEN is set)",
+    )?;
+    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    Ok(())
+}
+
 fn cmd_clip_client(args: &[String]) -> Result<(), String> {
-    let seconds: f32 = get_arg(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let seconds: f32 = get_arg(args, "--seconds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2.0);
     let out_path = get_arg(args, "--out").map(|s| s.to_string());
     let payload = json!({ "seconds": seconds, "fps": 30, "out_path": out_path });
     if let Some(v) = send_daemon_http("POST", "/clip", Some(&payload.to_string()), false) {
@@ -679,10 +891,18 @@ fn cmd_clip_client(args: &[String]) -> Result<(), String> {
     }
     let st = make_oneshot_state()?;
     let tmp = std::env::temp_dir();
-    let target = validate_clip_path(out_path.as_deref(), &st.managed_clips_dir, Some(&tmp), false)?;
+    let target = validate_clip_path(
+        out_path.as_deref(),
+        &st.managed_clips_dir,
+        Some(&tmp),
+        false,
+    )?;
     let frames = st.ring.window_seconds(seconds);
     let resp = encode_ring_clip(&frames, 30, target)?;
-    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -690,7 +910,9 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
     let json_arg = get_arg(args, "--json").ok_or("Provide --json <file-or-json>")?;
     let raw = if json_arg == "-" {
         let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
         s
     } else if std::path::Path::new(json_arg).exists() {
         std::fs::read_to_string(json_arg).map_err(|e| e.to_string())?
@@ -704,6 +926,7 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
             steps,
             verify_change: false,
             allow_destructive: false,
+            approval_token: None,
             settle_after: false,
             settle_quiet_ms: 80,
             return_observation: false,
@@ -712,13 +935,23 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
 
-    if let Some(v) = send_daemon_http("POST", "/act", Some(&serde_json::to_string(&req).unwrap_or_default()), false) {
+    if let Some(v) = send_daemon_http(
+        "POST",
+        "/act",
+        Some(&serde_json::to_string(&req).unwrap_or_default()),
+        false,
+    ) {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return Ok(());
     }
     let st = make_oneshot_state()?;
-    let resp = act_internal(&st, req, Role::Operator).await?;
-    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    let resp = act_internal(&st, req, Role::Operator)
+        .await
+        .map_err(ActValidationError::into_message)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -755,7 +988,10 @@ fn cmd_elements_client(args: &[String]) -> Result<(), String> {
     let safety = SafetyGuard::new();
     let wins = a11y.list_windows();
     if safety.should_block_elements(&wins, app) {
-        println!("{}", json!({ "ok": true, "redacted": true, "elements": [] }));
+        println!(
+            "{}",
+            json!({ "ok": true, "redacted": true, "elements": [] })
+        );
         return Ok(());
     }
     println!(
@@ -775,11 +1011,24 @@ fn cmd_stop_client() -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return Ok(());
     }
+    if std::env::var("MACHDIVE_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_none()
+    {
+        return Err(
+            "MACHDIVE_ADMIN_TOKEN env var is required to stop a running daemon (admin token is never stored in session.json)"
+                .to_string(),
+        );
+    }
     if let Some(s) = read_session_file() {
         let _ = std::fs::remove_file(session_file_path());
         println!("{}", json!({ "ok": true, "removed_session_pid": s.pid }));
     } else {
-        println!("{}", json!({ "ok": true, "message": "no active session file" }));
+        println!(
+            "{}",
+            json!({ "ok": true, "message": "no active session file" })
+        );
     }
     Ok(())
 }

@@ -1,10 +1,12 @@
+use crate::protocol::ActionStep;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Constant-time byte-slice comparison to avoid timing side channels on token checks.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -22,24 +24,26 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
-/// Securely zeroes memory so sensitive frame pixels or tokens do not linger in RAM.
+/// Securely zeroes memory using the `zeroize` crate so sensitive pixels or tokens do not linger.
 pub fn zeroize_bytes(buf: &mut [u8]) {
-    let ptr = buf.as_mut_ptr();
-    for i in 0..buf.len() {
-        unsafe {
-            std::ptr::write_volatile(ptr.add(i), 0u8);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
+    buf.zeroize();
 }
 
-/// Securely zeroes a UTF-8 `String`'s backing buffer.
+/// Securely zeroes a UTF-8 `String`'s backing buffer using the `zeroize` crate.
 pub fn zeroize_string(s: &mut String) {
-    // SAFETY: all-zero bytes are valid UTF-8.
-    unsafe {
-        zeroize_bytes(s.as_bytes_mut());
+    s.zeroize();
+}
+
+/// Deterministic SHA-256 hex digest binding a human approval token to the exact action batch.
+pub fn steps_fingerprint(steps: &[ActionStep]) -> String {
+    let serialized = serde_json::to_vec(steps).unwrap_or_default();
+    let digest = Sha256::digest(&serialized);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
     }
-    s.clear();
+    out
 }
 
 /// Least-privilege access roles enforced on HTTP, WebSocket, and MCP endpoints.
@@ -87,18 +91,28 @@ struct WsTicket {
 
 struct TokenState {
     session_id: String,
-    observer_token: String,
-    operator_token: String,
-    admin_token: String,
+    observer_token: Zeroizing<String>,
+    operator_token: Zeroizing<String>,
+    admin_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
     issued_at_unix: u64,
     expires_at: Instant,
+    max_session_expires_at: Instant,
     ttl_secs: u64,
+    max_session_secs: u64,
     revoked: bool,
     ws_tickets: HashMap<String, WsTicket>,
 }
 
-/// Thread-safe session token store with RBAC roles, TTL, rotation, revocation,
-/// and single-use short-lived WebSocket/MJPEG stream tickets.
+impl Drop for TokenState {
+    fn drop(&mut self) {
+        self.ws_tickets.clear();
+    }
+}
+
+/// Thread-safe session token store with RBAC roles, out-of-band Admin isolation,
+/// sliding TTL renewal, non-admin refresh tokens (so long idle sessions never wedge),
+/// rotation, revocation, and single-use short-lived WebSocket/MJPEG stream tickets.
 pub struct SessionTokenStore {
     inner: RwLock<TokenState>,
 }
@@ -109,9 +123,13 @@ impl SessionTokenStore {
         observer_token: String,
         operator_token: String,
         admin_token: String,
+        refresh_token: String,
         ttl_secs: u64,
+        max_session_secs: u64,
     ) -> Self {
-        let ttl = ttl_secs.max(30);
+        let ttl = ttl_secs.max(5);
+        let max_secs = max_session_secs.max(ttl);
+        let now = Instant::now();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -119,12 +137,15 @@ impl SessionTokenStore {
         Self {
             inner: RwLock::new(TokenState {
                 session_id,
-                observer_token,
-                operator_token,
-                admin_token,
+                observer_token: Zeroizing::new(observer_token),
+                operator_token: Zeroizing::new(operator_token),
+                admin_token: Zeroizing::new(admin_token),
+                refresh_token: Zeroizing::new(refresh_token),
                 issued_at_unix: now_unix,
-                expires_at: Instant::now() + Duration::from_secs(ttl),
+                expires_at: now + Duration::from_secs(ttl),
+                max_session_expires_at: now + Duration::from_secs(max_secs),
                 ttl_secs: ttl,
+                max_session_secs: max_secs,
                 revoked: false,
                 ws_tickets: HashMap::new(),
             }),
@@ -145,6 +166,16 @@ impl SessionTokenStore {
             .as_secs()
     }
 
+    pub fn max_session_expires_in_secs(&self) -> u64 {
+        let st = self.inner.read();
+        if st.revoked {
+            return 0;
+        }
+        st.max_session_expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+    }
+
     pub fn issued_at_unix(&self) -> u64 {
         self.inner.read().issued_at_unix
     }
@@ -153,12 +184,20 @@ impl SessionTokenStore {
         self.inner.read().ttl_secs
     }
 
+    pub fn max_session_secs(&self) -> u64 {
+        self.inner.read().max_session_secs
+    }
+
     pub fn is_revoked(&self) -> bool {
         self.inner.read().revoked
     }
 
     /// Authenticates an `Authorization: Bearer <token>` header against scoped role tokens
     /// using constant-time comparison. Never accepts query-string tokens.
+    ///
+    /// - `admin_token` remains valid until `revoked` or `max_session_expires_at` (never wedges during idle).
+    /// - `observer_token` / `operator_token` enforce `expires_at` and automatically slide forward
+    ///   when remaining TTL drops below 50% (bounded by `max_session_expires_at`).
     pub fn authenticate_bearer(
         &self,
         auth_header: Option<&str>,
@@ -173,10 +212,13 @@ impl SessionTokenStore {
         if tok.is_empty() {
             return Err(AuthError::Unauthorized);
         }
-        let st = self.inner.read();
-        if st.revoked || Instant::now() >= st.expires_at {
+
+        let mut st = self.inner.write();
+        let now = Instant::now();
+        if st.revoked || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
+
         let tok_bytes = tok.as_bytes();
         // Check all three tokens unconditionally so timing does not leak which role matched.
         let is_admin = ct_eq(tok_bytes, st.admin_token.as_bytes());
@@ -185,10 +227,22 @@ impl SessionTokenStore {
 
         let matched = if is_admin {
             Role::Admin
-        } else if is_operator {
-            Role::Operator
-        } else if is_observer {
-            Role::Observer
+        } else if is_operator || is_observer {
+            if now >= st.expires_at {
+                return Err(AuthError::Unauthorized);
+            }
+            // Sliding renewal for active local agent sessions within max session window.
+            let remaining = st.expires_at.saturating_duration_since(now);
+            if remaining < Duration::from_secs(st.ttl_secs / 2) {
+                let next_exp =
+                    (now + Duration::from_secs(st.ttl_secs)).min(st.max_session_expires_at);
+                st.expires_at = next_exp;
+            }
+            if is_operator {
+                Role::Operator
+            } else {
+                Role::Observer
+            }
         } else {
             return Err(AuthError::Unauthorized);
         };
@@ -200,16 +254,55 @@ impl SessionTokenStore {
         }
     }
 
+    /// Renews `observer`, `operator`, and `refresh` tokens using the current `refresh_token`.
+    /// Works even AFTER `expires_at` elapsed during a long idle period (as long as the session
+    /// has not been revoked and `max_session_expires_at` has not passed).
+    /// NEVER mints, changes, or reveals `admin_token`.
+    pub fn refresh_non_admin(
+        &self,
+        presented_refresh: &str,
+        new_observer: String,
+        new_operator: String,
+        new_refresh: String,
+    ) -> Result<u64, AuthError> {
+        if presented_refresh.is_empty() {
+            return Err(AuthError::Unauthorized);
+        }
+        let mut st = self.inner.write();
+        let now = Instant::now();
+        if st.revoked || now >= st.max_session_expires_at {
+            return Err(AuthError::Unauthorized);
+        }
+        if !ct_eq(presented_refresh.as_bytes(), st.refresh_token.as_bytes()) {
+            return Err(AuthError::Unauthorized);
+        }
+        st.observer_token.zeroize();
+        st.operator_token.zeroize();
+        st.refresh_token.zeroize();
+        st.observer_token = Zeroizing::new(new_observer);
+        st.operator_token = Zeroizing::new(new_operator);
+        st.refresh_token = Zeroizing::new(new_refresh);
+        st.expires_at = (now + Duration::from_secs(st.ttl_secs)).min(st.max_session_expires_at);
+        st.issued_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        st.ws_tickets.clear();
+        Ok(st.expires_at.saturating_duration_since(now).as_secs())
+    }
+
     /// Issues a single-use short-lived ticket for WebSocket / MJPEG streaming (30 s TTL, max 64 live).
     pub fn issue_ws_ticket(&self, ticket: String, role: Role, ttl_secs: u64) -> Result<(), String> {
         let mut st = self.inner.write();
-        if st.revoked || Instant::now() >= st.expires_at {
+        let now = Instant::now();
+        if st.revoked || now >= st.max_session_expires_at {
             return Err("Session expired or revoked".to_string());
         }
-        let now = Instant::now();
+        if role != Role::Admin && now >= st.expires_at {
+            return Err("Session expired".to_string());
+        }
         st.ws_tickets.retain(|_, v| v.expires_at > now);
         if st.ws_tickets.len() >= 64 {
-            // Drop earliest-expiring ticket to keep memory strictly bounded.
             if let Some(oldest_key) = st
                 .ws_tickets
                 .iter()
@@ -232,13 +325,12 @@ impl SessionTokenStore {
     /// Consumes a single-use WS/MJPEG ticket immediately so replay attempts fail.
     pub fn consume_ws_ticket(&self, ticket: &str, required: Role) -> Result<Role, AuthError> {
         let mut st = self.inner.write();
-        if st.revoked || Instant::now() >= st.expires_at {
+        let now = Instant::now();
+        if st.revoked || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
-        let now = Instant::now();
         st.ws_tickets.retain(|_, v| v.expires_at > now);
 
-        // Constant-time lookup across live tickets.
         let mut found_key: Option<String> = None;
         for k in st.ws_tickets.keys() {
             if ct_eq(ticket.as_bytes(), k.as_bytes()) {
@@ -259,26 +351,34 @@ impl SessionTokenStore {
         }
     }
 
-    /// Rotates all role tokens, zeroes old token buffers, clears live WS tickets, and resets TTL.
-    pub fn rotate(&self, new_tokens: [(Role, String); 3], ttl_secs: u64) {
+    /// Rotates all four tokens (observer, operator, admin, refresh), zeroes old buffers,
+    /// clears live WS tickets, and resets both TTL and max session window.
+    pub fn rotate(
+        &self,
+        new_observer: String,
+        new_operator: String,
+        new_admin: String,
+        new_refresh: String,
+        ttl_secs: u64,
+    ) {
         let mut st = self.inner.write();
-        zeroize_string(&mut st.observer_token);
-        zeroize_string(&mut st.operator_token);
-        zeroize_string(&mut st.admin_token);
-        for (role, val) in new_tokens {
-            match role {
-                Role::Observer => st.observer_token = val,
-                Role::Operator => st.operator_token = val,
-                Role::Admin => st.admin_token = val,
-            }
-        }
-        let ttl = ttl_secs.max(30);
+        st.observer_token.zeroize();
+        st.operator_token.zeroize();
+        st.admin_token.zeroize();
+        st.refresh_token.zeroize();
+        st.observer_token = Zeroizing::new(new_observer);
+        st.operator_token = Zeroizing::new(new_operator);
+        st.admin_token = Zeroizing::new(new_admin);
+        st.refresh_token = Zeroizing::new(new_refresh);
+        let ttl = ttl_secs.max(5);
+        let now = Instant::now();
         st.ttl_secs = ttl;
         st.issued_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        st.expires_at = Instant::now() + Duration::from_secs(ttl);
+        st.expires_at = now + Duration::from_secs(ttl);
+        st.max_session_expires_at = now + Duration::from_secs(st.max_session_secs.max(ttl));
         st.revoked = false;
         st.ws_tickets.clear();
     }
@@ -288,21 +388,216 @@ impl SessionTokenStore {
         let mut st = self.inner.write();
         st.revoked = true;
         st.ws_tickets.clear();
-        zeroize_string(&mut st.observer_token);
-        zeroize_string(&mut st.operator_token);
-        zeroize_string(&mut st.admin_token);
+        st.observer_token.zeroize();
+        st.operator_token.zeroize();
+        st.admin_token.zeroize();
+        st.refresh_token.zeroize();
+    }
+}
+
+/// Status of an out-of-band human approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    Pending,
+    Approved,
+    Denied,
+    Consumed,
+    Expired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalView {
+    pub request_id: String,
+    pub steps_hash: String,
+    pub summary: String,
+    pub reason: String,
+    pub state: ApprovalState,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalStatusView {
+    pub request_id: String,
+    pub state: ApprovalState,
+    pub expires_in_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+}
+
+struct ApprovalRecord {
+    request_id: String,
+    steps_hash: String,
+    summary: String,
+    reason: String,
+    state: ApprovalState,
+    expires_at: Instant,
+    token: Option<Zeroizing<String>>,
+}
+
+/// Out-of-band single-use human approval store binding approvals to exact SHA-256 action hashes.
+pub struct ApprovalStore {
+    inner: RwLock<HashMap<String, ApprovalRecord>>,
+}
+
+impl ApprovalStore {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+        }
     }
 
-    pub fn token_for(&self, role: Role) -> Option<String> {
-        let st = self.inner.read();
-        if st.revoked {
-            return None;
+    fn prune(map: &mut HashMap<String, ApprovalRecord>, now: Instant) {
+        map.retain(|_, r| r.expires_at > now && r.state != ApprovalState::Consumed);
+    }
+
+    pub fn request(
+        &self,
+        request_id: String,
+        steps_hash: String,
+        summary: String,
+        reason: String,
+        ttl_secs: u64,
+    ) -> Result<PendingApprovalView, String> {
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        Self::prune(&mut map, now);
+        if map.len() >= 16 {
+            return Err("Too many pending approval requests (max 16)".to_string());
         }
-        Some(match role {
-            Role::Observer => st.observer_token.clone(),
-            Role::Operator => st.operator_token.clone(),
-            Role::Admin => st.admin_token.clone(),
+        let ttl = ttl_secs.clamp(10, 300);
+        let rec = ApprovalRecord {
+            request_id: request_id.clone(),
+            steps_hash: steps_hash.clone(),
+            summary: summary.chars().take(240).collect(),
+            reason: reason.chars().take(240).collect(),
+            state: ApprovalState::Pending,
+            expires_at: now + Duration::from_secs(ttl),
+            token: None,
+        };
+        let view = PendingApprovalView {
+            request_id: rec.request_id.clone(),
+            steps_hash: rec.steps_hash.clone(),
+            summary: rec.summary.clone(),
+            reason: rec.reason.clone(),
+            state: rec.state,
+            expires_in_secs: ttl,
+        };
+        map.insert(request_id, rec);
+        Ok(view)
+    }
+
+    pub fn list_pending(&self) -> Vec<PendingApprovalView> {
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        Self::prune(&mut map, now);
+        map.values()
+            .filter(|r| r.state == ApprovalState::Pending)
+            .map(|r| PendingApprovalView {
+                request_id: r.request_id.clone(),
+                steps_hash: r.steps_hash.clone(),
+                summary: r.summary.clone(),
+                reason: r.reason.clone(),
+                state: r.state,
+                expires_in_secs: r.expires_at.saturating_duration_since(now).as_secs(),
+            })
+            .collect()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        let now = Instant::now();
+        self.inner
+            .read()
+            .values()
+            .filter(|r| r.state == ApprovalState::Pending && r.expires_at > now)
+            .count()
+    }
+
+    pub fn decide(
+        &self,
+        request_id: &str,
+        approve: bool,
+        new_token: String,
+    ) -> Result<ApprovalStatusView, String> {
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        Self::prune(&mut map, now);
+        let rec = map
+            .get_mut(request_id)
+            .ok_or_else(|| "Approval request not found or expired".to_string())?;
+        if rec.state != ApprovalState::Pending {
+            return Err(format!("Approval request already in state {:?}", rec.state));
+        }
+        if approve {
+            rec.state = ApprovalState::Approved;
+            rec.expires_at = now + Duration::from_secs(60);
+            rec.token = Some(Zeroizing::new(new_token));
+        } else {
+            rec.state = ApprovalState::Denied;
+            rec.token = None;
+        }
+        Ok(ApprovalStatusView {
+            request_id: rec.request_id.clone(),
+            state: rec.state,
+            expires_in_secs: rec.expires_at.saturating_duration_since(now).as_secs(),
+            approval_token: rec.token.as_ref().map(|t| (**t).clone()),
         })
+    }
+
+    pub fn status(&self, request_id: &str) -> Option<ApprovalStatusView> {
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        Self::prune(&mut map, now);
+        let rec = map.get(request_id)?;
+        Some(ApprovalStatusView {
+            request_id: rec.request_id.clone(),
+            state: rec.state,
+            expires_in_secs: rec.expires_at.saturating_duration_since(now).as_secs(),
+            approval_token: if rec.state == ApprovalState::Approved {
+                rec.token.as_ref().map(|t| (**t).clone())
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Atomically consumes a single-use approval token if it matches `expected_steps_hash`.
+    pub fn consume(&self, approval_token: &str, expected_steps_hash: &str) -> Result<(), String> {
+        if approval_token.is_empty() {
+            return Err("Empty approval_token".to_string());
+        }
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        Self::prune(&mut map, now);
+
+        let mut matched_id: Option<String> = None;
+        for (id, rec) in map.iter() {
+            if rec.state == ApprovalState::Approved {
+                if let Some(ref tok) = rec.token {
+                    if ct_eq(approval_token.as_bytes(), tok.as_bytes()) {
+                        matched_id = Some(id.clone());
+                    }
+                }
+            }
+        }
+        let Some(id) = matched_id else {
+            return Err("Invalid, expired, or already-used approval_token".to_string());
+        };
+        let rec = map
+            .get_mut(&id)
+            .ok_or_else(|| "Approval record missing".to_string())?;
+        if !ct_eq(expected_steps_hash.as_bytes(), rec.steps_hash.as_bytes()) {
+            return Err("approval_token does not match the submitted action steps".to_string());
+        }
+        rec.state = ApprovalState::Consumed;
+        rec.token = None;
+        Ok(())
+    }
+}
+
+impl Default for ApprovalStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -311,7 +606,7 @@ struct Bucket {
     last_refill: Instant,
 }
 
-/// Thread-safe per-endpoint token bucket rate limiter.
+/// Thread-safe per-client, per-endpoint token bucket rate limiter with bounded memory.
 pub struct TokenBucketLimiter {
     buckets: RwLock<HashMap<String, Bucket>>,
 }
@@ -329,6 +624,9 @@ impl TokenBucketLimiter {
         let cap = burst.max(1.0);
         let now = Instant::now();
         let mut map = self.buckets.write();
+        if map.len() >= 1024 {
+            map.retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(300));
+        }
         let bucket = map.entry(key.to_string()).or_insert_with(|| Bucket {
             tokens: cap,
             last_refill: now,
@@ -355,7 +653,6 @@ impl Default for TokenBucketLimiter {
 /// Validates HTTP `Host` header against loopback-only addresses to prevent DNS rebinding.
 pub fn validate_host_header(host: Option<&str>, port: u16) -> bool {
     let Some(raw) = host else {
-        // Missing Host header rejected for HTTP/1.1 security hygiene.
         return false;
     };
     let h = raw.trim().to_ascii_lowercase();
@@ -370,7 +667,6 @@ pub fn validate_host_header(host: Option<&str>, port: u16) -> bool {
 /// Validates HTTP `Origin` header to block cross-site requests and cross-site WebSocket hijacking.
 pub fn validate_origin_header(origin: Option<&str>, port: u16) -> bool {
     let Some(raw) = origin else {
-        // Non-browser CLI/SDK/MCP clients omit Origin.
         return true;
     };
     let o = raw.trim().to_ascii_lowercase();
@@ -382,7 +678,68 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> bool {
     allowed.iter().any(|a| a == &o)
 }
 
-/// Validates and resolves an MP4 output path to prevent arbitrary file writes and path traversal.
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_canonical_for_compare(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stripped = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(&s);
+    let mut out = PathBuf::new();
+    for c in Path::new(stripped).components() {
+        if cfg!(windows) {
+            out.push(c.as_os_str().to_string_lossy().to_ascii_lowercase());
+        } else {
+            out.push(c.as_os_str());
+        }
+    }
+    out
+}
+
+fn has_unsafe_path_syntax(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return true;
+    }
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return true;
+    }
+    // Reject NTFS Alternate Data Streams (any ':' after a single Windows drive letter like C:).
+    let colon_positions: Vec<usize> = raw.match_indices(':').map(|(i, _)| i).collect();
+    if cfg!(windows) {
+        for pos in colon_positions {
+            if pos != 1 {
+                return true;
+            }
+        }
+    } else if !colon_positions.is_empty() {
+        return true;
+    }
+    false
+}
+
+/// Validates and resolves an MP4 output path against UNC, device paths, ADS, symlinks/junctions,
+/// path traversal, and non-`.mp4` extensions using canonicalized parent directory checks.
 pub fn validate_clip_path(
     requested: Option<&str>,
     managed_dir: &Path,
@@ -403,14 +760,19 @@ pub fn validate_clip_path(
     if raw.is_empty() {
         return Err("Clip out_path cannot be empty".to_string());
     }
-    if raw.contains('\0') {
-        return Err("Clip out_path contains NUL byte".to_string());
+    if has_unsafe_path_syntax(raw) {
+        return Err(
+            "Clip out_path rejected (contains NUL, UNC/device prefix, ADS stream, or trailing dot/space)"
+                .to_string(),
+        );
     }
 
     let path = PathBuf::from(raw);
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err("Clip out_path must not contain parent directory traversal ('..')".to_string());
+            return Err(
+                "Clip out_path must not contain parent directory traversal ('..')".to_string(),
+            );
         }
     }
 
@@ -429,22 +791,67 @@ pub fn validate_clip_path(
         managed_dir.join(path)
     };
 
+    // Reject symlinks or reparse points on the target or any existing ancestor.
+    let mut check_anc: Option<&Path> = Some(&resolved);
+    while let Some(cur) = check_anc {
+        if cur.exists() && is_reparse_or_symlink(cur) {
+            return Err("Clip out_path must not traverse symlinks or reparse points".to_string());
+        }
+        check_anc = cur.parent();
+    }
+
     if allow_arbitrary {
         return Ok(resolved);
     }
 
-    let check_under = |root: &Path, target: &Path| -> bool {
-        let root_norm = normalize_lexical(root);
-        let target_norm = normalize_lexical(target);
-        target_norm.starts_with(&root_norm)
+    verify_canonical_clip_target(&resolved, managed_dir, extra_allowed_root, allow_arbitrary)?;
+    Ok(resolved)
+}
+
+/// Canonicalizes the nearest existing ancestor of `target` and verifies it resides under
+/// canonicalized `managed_dir` or `extra_allowed_root`.
+pub fn verify_canonical_clip_target(
+    target: &Path,
+    managed_dir: &Path,
+    extra_allowed_root: Option<&Path>,
+    allow_arbitrary: bool,
+) -> Result<(), String> {
+    if allow_arbitrary {
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all(managed_dir);
+    let managed_canon = std::fs::canonicalize(managed_dir)
+        .map(|p| normalize_canonical_for_compare(&p))
+        .unwrap_or_else(|_| normalize_canonical_for_compare(managed_dir));
+
+    let extra_canon = extra_allowed_root.map(|r| {
+        std::fs::canonicalize(r)
+            .map(|p| normalize_canonical_for_compare(&p))
+            .unwrap_or_else(|_| normalize_canonical_for_compare(r))
+    });
+
+    let mut ancestor = target;
+    let canon_ancestor = loop {
+        if ancestor.exists() {
+            if is_reparse_or_symlink(ancestor) {
+                return Err("Clip out_path ancestor is a symlink or reparse point".to_string());
+            }
+            break std::fs::canonicalize(ancestor)
+                .map_err(|e| format!("Failed to canonicalize clip path ancestor: {e}"))?;
+        }
+        let Some(p) = ancestor.parent() else {
+            return Err("Clip out_path has no existing ancestor directory".to_string());
+        };
+        ancestor = p;
     };
 
-    if check_under(managed_dir, &resolved) {
-        return Ok(resolved);
+    let anc_norm = normalize_canonical_for_compare(&canon_ancestor);
+    if anc_norm.starts_with(&managed_canon) {
+        return Ok(());
     }
-    if let Some(extra) = extra_allowed_root {
-        if check_under(extra, &resolved) {
-            return Ok(resolved);
+    if let Some(ref extra) = extra_canon {
+        if anc_norm.starts_with(extra) {
+            return Ok(());
         }
     }
 
@@ -454,99 +861,193 @@ pub fn validate_clip_path(
     ))
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        if cfg!(windows) {
-            let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-            out.push(s);
-        } else {
-            out.push(c.as_os_str());
-        }
-    }
-    out
-}
-
-const DEFAULT_BLOCKED_SHELLS: &[&str] = &[
+const DEFAULT_BLOCKED_EXECUTABLES: &[&str] = &[
     "cmd",
     "powershell",
     "pwsh",
     "bash",
     "sh",
     "zsh",
+    "fish",
+    "dash",
+    "ksh",
     "wscript",
     "cscript",
     "mshta",
     "rundll32",
     "regsvr32",
+    "python",
+    "python3",
+    "pythonw",
+    "py",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "wsl",
+    "wslg",
+    "certutil",
+    "msiexec",
+    "curl",
+    "wget",
+    "bitsadmin",
+    "schtasks",
+    "at",
+    "sc",
+    "net",
+    "net1",
+    "reg",
+    "regedit",
+    "forfiles",
+    "pcalua",
+    "ftp",
+    "tftp",
+    "ssh",
+    "scp",
+    "sftp",
+    "nc",
+    "ncat",
+    "telnet",
+    "java",
+    "javaw",
+    "dotnet",
+    "msbuild",
+    "installutil",
+    "regasm",
+    "regsvcs",
 ];
 
-/// Fail-closed application launch policy with explicit allowlist normalization.
+fn contains_shell_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\0' | '\r' | '\n' | ';' | '|' | '&' | '<' | '>' | '`' | '$'
+        )
+    })
+}
+
+/// Resolves an executable command to its canonical absolute path on disk.
+pub fn resolve_executable(command: &str) -> Result<PathBuf, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Launch command cannot be empty".to_string());
+    }
+    if contains_shell_metachar(trimmed) {
+        return Err("Launch command contains forbidden shell metacharacters".to_string());
+    }
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let p = Path::new(trimmed);
+    if trimmed.contains(' ') && !p.is_file() {
+        return Err(
+            "Launch command must not contain embedded arguments or whitespace (pass arguments via `args` array)"
+                .to_string(),
+        );
+    }
+
+    if has_sep {
+        if !p.is_file() {
+            return Err(format!("Launch executable not found: '{trimmed}'"));
+        }
+        return std::fs::canonicalize(p)
+            .map_err(|e| format!("Failed to canonicalize executable '{trimmed}': {e}"));
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let mut candidates = vec![trimmed.to_string()];
+        if cfg!(windows) && !trimmed.to_ascii_lowercase().ends_with(".exe") {
+            candidates.push(format!("{trimmed}.exe"));
+        }
+        for dir in std::env::split_paths(&path_var) {
+            for cand in &candidates {
+                let full = dir.join(cand);
+                if full.is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&full) {
+                        return Ok(canon);
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!("Launch executable '{trimmed}' not found on PATH"))
+}
+
+/// Fail-closed application launch policy matching **canonical full executable paths**.
 pub struct LaunchPolicy {
-    allowlist: RwLock<HashSet<String>>,
+    allowlist_paths: RwLock<HashSet<PathBuf>>,
+    allowlist_display: RwLock<Vec<String>>,
 }
 
 impl LaunchPolicy {
     pub fn new(allowlist: Vec<String>) -> Self {
-        let set = allowlist
-            .into_iter()
-            .map(|s| normalize_exe_basename(&s))
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut set = HashSet::new();
+        let mut display = Vec::new();
+        for entry in allowlist {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(canon) = resolve_executable(trimmed) {
+                set.insert(normalize_canonical_for_compare(&canon));
+                display.push(canon.to_string_lossy().to_string());
+            } else {
+                // Keep unresolved explicit full paths normalized so tests/config remain visible.
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() {
+                    set.insert(normalize_canonical_for_compare(&p));
+                    display.push(trimmed.to_string());
+                }
+            }
+        }
+        display.sort();
         Self {
-            allowlist: RwLock::new(set),
+            allowlist_paths: RwLock::new(set),
+            allowlist_display: RwLock::new(display),
         }
     }
 
     pub fn allowlist(&self) -> Vec<String> {
-        let mut items: Vec<String> = self.allowlist.read().iter().cloned().collect();
-        items.sort();
-        items
+        self.allowlist_display.read().clone()
     }
 
+    /// Validates a launch request and returns the verified canonical executable path.
     pub fn check_launch(
         &self,
         command: &str,
-        role: Role,
-        allow_destructive: bool,
-    ) -> Result<(), String> {
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
-            return Err("Launch command cannot be empty".to_string());
-        }
-        if trimmed.contains('\0') {
-            return Err("Launch command contains NUL byte".to_string());
-        }
-        let base = normalize_exe_basename(trimmed);
-        let allowlist = self.allowlist.read();
-        let is_allowlisted = allowlist.contains(&base);
-        let is_shell = DEFAULT_BLOCKED_SHELLS.contains(&base.as_str());
+        _role: Role,
+        authorized_destructive: bool,
+    ) -> Result<PathBuf, String> {
+        let canon = resolve_executable(command)?;
+        let key = normalize_canonical_for_compare(&canon);
+        let stem = canon
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
 
-        if !is_allowlisted {
-            if is_shell {
-                return Err(format!(
-                    "Blocked shell/interpreter launch '{trimmed}': not present in --launch-allowlist"
-                ));
-            }
-            if !role.satisfies(Role::Admin) {
-                return Err(format!(
-                    "Blocked launch '{trimmed}': operator role may only launch allowlisted apps (configure --launch-allowlist)"
-                ));
-            }
-            if !allow_destructive {
-                return Err(format!(
-                    "Blocked non-allowlisted launch '{trimmed}': set allow_destructive=true to override as admin"
-                ));
-            }
-            return Ok(());
+        if self.allowlist_paths.read().contains(&key) {
+            return Ok(canon);
         }
 
-        if !allow_destructive {
+        if DEFAULT_BLOCKED_EXECUTABLES.contains(&stem.as_str()) {
             return Err(format!(
-                "Launch '{trimmed}' is allowlisted but requires allow_destructive=true"
+                "Blocked shell/interpreter/LOLBin launch '{}' (resolved to '{}'): not in canonical --launch-allowlist",
+                command.trim(),
+                canon.display()
             ));
         }
-        Ok(())
+
+        if !authorized_destructive {
+            return Err(format!(
+                "Blocked non-allowlisted launch '{}' (resolved to '{}'): requires admin or single-use human approval_token",
+                command.trim(),
+                canon.display()
+            ));
+        }
+
+        Ok(canon)
     }
 }
 
@@ -575,13 +1076,15 @@ mod tests {
     }
 
     #[test]
-    fn rbac_rotation_revocation_and_single_use_tickets() {
+    fn rbac_refresh_rotation_revocation_and_single_use_tickets() {
         let store = SessionTokenStore::new(
             "sess1".into(),
             "obs_tok".into(),
             "op_tok".into(),
             "adm_tok".into(),
+            "ref_tok".into(),
             60,
+            3600,
         );
         assert_eq!(
             store.authenticate_bearer(Some("Bearer obs_tok"), Role::Observer),
@@ -609,7 +1112,9 @@ mod tests {
         );
 
         // Single-use WS ticket succeeds once and rejects replay
-        store.issue_ws_ticket("tkt_1".into(), Role::Observer, 30).unwrap();
+        store
+            .issue_ws_ticket("tkt_1".into(), Role::Observer, 30)
+            .unwrap();
         assert_eq!(
             store.consume_ws_ticket("tkt_1", Role::Observer),
             Ok(Role::Observer)
@@ -619,13 +1124,30 @@ mod tests {
             Err(AuthError::Unauthorized)
         );
 
-        // Rotation invalidates old tokens and activates new ones
+        // Non-admin refresh rotates obs/op/refresh without affecting admin
+        let rem = store
+            .refresh_non_admin("ref_tok", "obs_r1".into(), "op_r1".into(), "ref_r1".into())
+            .unwrap();
+        assert!(rem > 0);
+        assert_eq!(
+            store.authenticate_bearer(Some("Bearer op_tok"), Role::Operator),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            store.authenticate_bearer(Some("Bearer op_r1"), Role::Operator),
+            Ok(Role::Operator)
+        );
+        assert_eq!(
+            store.authenticate_bearer(Some("Bearer adm_tok"), Role::Admin),
+            Ok(Role::Admin)
+        );
+
+        // Full rotation invalidates old admin too
         store.rotate(
-            [
-                (Role::Observer, "obs_2".into()),
-                (Role::Operator, "op_2".into()),
-                (Role::Admin, "adm_2".into()),
-            ],
+            "obs_2".into(),
+            "op_2".into(),
+            "adm_2".into(),
+            "ref_2".into(),
             60,
         );
         assert_eq!(
@@ -643,46 +1165,98 @@ mod tests {
             store.authenticate_bearer(Some("Bearer adm_2"), Role::Observer),
             Err(AuthError::Unauthorized)
         );
+        assert_eq!(
+            store.refresh_non_admin("ref_2", "a".into(), "b".into(), "c".into()),
+            Err(AuthError::Unauthorized)
+        );
     }
 
     #[test]
-    fn host_origin_and_clip_path_validation() {
+    fn approval_store_binds_hash_and_is_single_use() {
+        let store = ApprovalStore::new();
+        let req = store
+            .request(
+                "req_1".into(),
+                "hash_abc".into(),
+                "close_window Notepad".into(),
+                "cleanup".into(),
+                60,
+            )
+            .unwrap();
+        assert_eq!(req.state, ApprovalState::Pending);
+        assert_eq!(store.pending_count(), 1);
+
+        let dec = store.decide("req_1", true, "tok_xyz".into()).unwrap();
+        assert_eq!(dec.state, ApprovalState::Approved);
+        assert!(store.consume("tok_xyz", "hash_wrong").is_err());
+        assert!(store.consume("tok_xyz", "hash_abc").is_ok());
+        // Replay rejected
+        assert!(store.consume("tok_xyz", "hash_abc").is_err());
+    }
+
+    #[test]
+    fn host_origin_and_canonical_clip_path_validation() {
         assert!(validate_host_header(Some("127.0.0.1:17420"), 17420));
         assert!(validate_host_header(Some("localhost:17420"), 17420));
         assert!(!validate_host_header(Some("evil.example:17420"), 17420));
         assert!(!validate_host_header(None, 17420));
 
         assert!(validate_origin_header(None, 17420));
-        assert!(validate_origin_header(Some("http://127.0.0.1:17420"), 17420));
+        assert!(validate_origin_header(
+            Some("http://127.0.0.1:17420"),
+            17420
+        ));
         assert!(!validate_origin_header(Some("https://evil.example"), 17420));
 
-        let managed = std::env::temp_dir().join("machdive_test_clips");
+        let managed = std::env::temp_dir().join("machdive_test_clips_v3");
+        let _ = std::fs::create_dir_all(&managed);
         assert!(validate_clip_path(None, &managed, None, false).is_ok());
         assert!(validate_clip_path(Some("../escape.mp4"), &managed, None, false).is_err());
         assert!(validate_clip_path(Some("bad.exe"), &managed, None, false).is_err());
+        assert!(validate_clip_path(Some(r"\\server\share\x.mp4"), &managed, None, false).is_err());
+        assert!(validate_clip_path(Some(r"\\?\C:\temp\x.mp4"), &managed, None, false).is_err());
+        assert!(validate_clip_path(Some("clip.mp4:ads"), &managed, None, false).is_err());
         let ok_p = managed.join("good.mp4");
         assert!(validate_clip_path(ok_p.to_str(), &managed, None, false).is_ok());
+        let _ = std::fs::remove_dir_all(&managed);
     }
 
     #[test]
     fn token_bucket_rate_limiter_enforces_burst() {
         let lim = TokenBucketLimiter::new();
-        assert!(lim.check("/act", 10.0, 2.0).is_ok());
-        assert!(lim.check("/act", 10.0, 2.0).is_ok());
-        assert!(lim.check("/act", 10.0, 2.0).is_err());
+        assert!(lim.check("operator:/act", 10.0, 2.0).is_ok());
+        assert!(lim.check("operator:/act", 10.0, 2.0).is_ok());
+        assert!(lim.check("operator:/act", 10.0, 2.0).is_err());
+        // Different client key has its own independent bucket
+        assert!(lim.check("admin:/act", 10.0, 2.0).is_ok());
     }
 
     #[test]
-    fn launch_policy_is_fail_closed() {
+    fn launch_policy_rejects_args_shells_and_fake_basename() {
         let empty = LaunchPolicy::new(vec![]);
-        assert!(empty.check_launch("cmd.exe", Role::Admin, true).is_err());
-        assert!(empty.check_launch("notepad.exe", Role::Operator, true).is_err());
-        assert!(empty.check_launch("notepad.exe", Role::Admin, false).is_err());
-        assert!(empty.check_launch("notepad.exe", Role::Admin, true).is_ok());
+        assert!(empty
+            .check_launch("cmd /c calc", Role::Admin, true)
+            .is_err());
+        assert!(empty.check_launch("python", Role::Admin, true).is_err());
+        assert!(empty.check_launch("powershell", Role::Admin, true).is_err());
 
-        let allowed = LaunchPolicy::new(vec!["notepad.exe".into()]);
-        assert!(allowed.check_launch("notepad.exe", Role::Operator, false).is_err());
-        assert!(allowed.check_launch("C:\\Windows\\notepad.exe", Role::Operator, true).is_ok());
-        assert!(allowed.check_launch("powershell.exe", Role::Operator, true).is_err());
+        // Fake executable sharing basename must not match an allowlisted path.
+        let temp_dir = std::env::temp_dir().join("machdive_launch_test_v3");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let real_bin = temp_dir.join("allowed_app.exe");
+        let fake_sub = temp_dir.join("evil");
+        let _ = std::fs::create_dir_all(&fake_sub);
+        let fake_bin = fake_sub.join("allowed_app.exe");
+        std::fs::write(&real_bin, b"stub").unwrap();
+        std::fs::write(&fake_bin, b"stub").unwrap();
+
+        let policy = LaunchPolicy::new(vec![real_bin.to_string_lossy().to_string()]);
+        assert!(policy
+            .check_launch(&real_bin.to_string_lossy(), Role::Operator, false)
+            .is_ok());
+        assert!(policy
+            .check_launch(&fake_bin.to_string_lossy(), Role::Operator, false)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

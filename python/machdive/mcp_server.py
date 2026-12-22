@@ -1,4 +1,4 @@
-"""Universal MCP stdio server for MachDive v2.1 (10 tools, RBAC & payload bounds)."""
+"""Universal MCP stdio server for MachDive v3.0.0 (11 tools, RBAC & no agent allow_destructive)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ MAX_STDIN_LINE_BYTES = 65_536
 TOOLS = [
     {
         "name": "machdive_status",
-        "description": "Check MachDive HyperLive daemon health, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth/memory, capture health, token TTL, auth role, and safety state.",
+        "description": "Check MachDive Sentinel daemon health, lazy/on-demand capture state, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth/memory, hardware hooks, workstation lock, token TTL, auth role, and safety state.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -50,14 +50,14 @@ TOOLS = [
     },
     {
         "name": "machdive_act",
-        "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions (operator role required).",
+        "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions. Destructive actions cannot be self-approved; supply an out-of-band human approval_token when required.",
         "inputSchema": {
             "type": "object",
             "required": ["steps"],
             "properties": {
                 "steps": {"type": "array", "items": {"type": "object"}},
                 "verify_change": {"type": "boolean", "default": False},
-                "allow_destructive": {"type": "boolean", "default": False},
+                "approval_token": {"type": "string"},
                 "settle_after": {"type": "boolean", "default": False},
                 "settle_quiet_ms": {"type": "integer", "default": 90},
                 "return_observation": {"type": "boolean", "default": False},
@@ -66,7 +66,7 @@ TOOLS = [
     },
     {
         "name": "machdive_reflex",
-        "description": "Closed-loop visual reflex: watches live GPU video for a trigger and fires then_steps immediately inside the daemon (operator role required).",
+        "description": "Single-shot closed-loop visual reflex: watches live GPU video for a trigger and fires safe non-destructive then_steps immediately inside the daemon.",
         "inputSchema": {
             "type": "object",
             "required": ["trigger", "then_steps"],
@@ -74,7 +74,7 @@ TOOLS = [
                 "trigger": {"type": "object"},
                 "then_steps": {"type": "array", "items": {"type": "object"}},
                 "timeout_ms": {"type": "integer", "default": 5000},
-                "allow_destructive": {"type": "boolean", "default": False},
+                "max_fires": {"type": "integer", "default": 1},
                 "return_observation": {"type": "boolean", "default": False},
             },
         },
@@ -82,6 +82,17 @@ TOOLS = [
     {
         "name": "machdive_events",
         "description": "Read the live optical event timeline without taking a screenshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_id": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 40},
+            },
+        },
+    },
+    {
+        "name": "machdive_audit",
+        "description": "Read the structured security and control audit log.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -104,7 +115,7 @@ TOOLS = [
     },
     {
         "name": "machdive_windows",
-        "description": "List visible desktop windows (blocklisted windows redacted) and optional interactive UIA elements.",
+        "description": "List visible desktop windows (blocked windows redacted) and optional interactive UIA elements.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -130,7 +141,7 @@ TOOLS = [
     },
     {
         "name": "machdive_safety",
-        "description": "Inspect, pause, or resume MachDive safety state (resume and set_blocklist require admin role; operators may use pause or add_blocklist).",
+        "description": "Inspect, pause, or resume MachDive safety state (resume and set_blocklist require out-of-band admin role; operators may use pause or add_blocklist).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -186,6 +197,8 @@ def _handle_tool(client: MachDiveClient, name: str, raw_args: Any) -> Dict[str, 
         return {"content": [{"type": "text", "text": json.dumps(client.reflex(**args))}]}
     if name == "machdive_events":
         return {"content": [{"type": "text", "text": json.dumps(client.events(**args))}]}
+    if name == "machdive_audit":
+        return {"content": [{"type": "text", "text": json.dumps(client.audit(**args))}]}
     if name == "machdive_clip":
         return {"content": [{"type": "text", "text": json.dumps(client.clip(**args))}]}
     if name == "machdive_windows":
@@ -202,15 +215,24 @@ def _handle_tool(client: MachDiveClient, name: str, raw_args: Any) -> Dict[str, 
 
 def main() -> None:
     role = "operator"
-    if "--role" in sys.argv:
-        idx = sys.argv.index("--role")
-        if idx + 1 < len(sys.argv):
-            role = sys.argv[idx + 1]
+    passthrough: list[str] = []
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--role" and i + 1 < len(args):
+            role = args[i + 1]
+            i += 2
+        elif a in ("--idle-stop-secs", "--wgc-border", "--privacy-mode", "--privacy-allowlist") and i + 1 < len(args):
+            passthrough.extend([a, args[i + 1]])
+            i += 2
+        else:
+            i += 1
 
     if "--python-only" not in sys.argv:
         native = find_native_binary()
         if native:
-            proc = subprocess.run([str(native), "mcp", "--role", role])
+            proc = subprocess.run([str(native), "mcp", "--role", role, *passthrough])
             sys.exit(proc.returncode)
 
     client = MachDiveClient(role=role)
@@ -248,7 +270,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "2.1.0"},
+                "serverInfo": {"name": "machdive", "version": "3.0.0"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

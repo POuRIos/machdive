@@ -1,21 +1,18 @@
-"""Honest, reproducible Windows benchmark suite for MachDive v2.1.0.
+"""Honest, multi-run, device-agnostic benchmark suite for MachDive v3.0.0 (Sentinel).
 
-Reports full hardware/OS/encoder environment metadata and separates:
-- Native capture latency (WGC GPU pool)
-- Processing latency (ingress privacy redaction + 16x16 tile diff)
-- Cached RAM read latency (pre-encoded matching request)
-- Fresh on-demand JPEG encode latency (cache bypassed)
+Measures across multiple trials (mean, stdev, min, max, p50, p95, p99) without recording
+any host device names, hardware models, OS build numbers, or local user paths:
+- Native 60-frame WGC capture + ingress privacy redaction + 16x16 tile diff
+- Cached RAM read latency vs fresh on-demand CPU JPEG encode latency
+- Cold idle-to-active wake latency (5 cycles) and active vs idle ring-buffer RAM
 - Live binary WebSocket video throughput, frame_age_ms, and dropped_frames
-- End-to-end live Notepad reflex + H.264 clip encode (with exact output resolution)
+- Multi-trial E2E live GUI task benchmark (5 trials) with measured success rate
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
-import platform
-import shutil
 import statistics
 import subprocess
 import sys
@@ -31,14 +28,6 @@ sys.path.insert(0, str(ROOT / "python"))
 from machdive import MachDiveClient, find_native_binary  # noqa: E402
 
 
-def find_agent_desktop_bin() -> str | None:
-    appdata = os.environ.get("APPDATA", "")
-    candidate = Path(appdata) / "npm" / "node_modules" / "agent-desktop" / "bin" / "agent-desktop-win32-x64.exe"
-    if candidate.is_file():
-        return str(candidate)
-    return shutil.which("agent-desktop")
-
-
 def percentile(vals: List[float], p: float) -> float:
     if not vals:
         return 0.0
@@ -49,9 +38,13 @@ def percentile(vals: List[float], p: float) -> float:
 
 def stats_summary(vals: List[float]) -> Dict[str, float]:
     if not vals:
-        return {"mean": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0}
+        return {"n": 0, "mean": 0.0, "stdev": 0.0, "min": 0.0, "max": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0}
     return {
+        "n": len(vals),
         "mean": round(statistics.mean(vals), 3),
+        "stdev": round(statistics.stdev(vals), 3) if len(vals) > 1 else 0.0,
+        "min": round(min(vals), 3),
+        "max": round(max(vals), 3),
         "p50": percentile(vals, 50),
         "p95": percentile(vals, 95),
         "p99": percentile(vals, 99),
@@ -59,13 +52,7 @@ def stats_summary(vals: List[float]) -> Dict[str, float]:
 
 
 def collect_environment_manifest() -> Dict[str, Any]:
-    """Collects device-agnostic pipeline and encoder parameters (no personal hardware specs)."""
-    if sys.platform == "win32":
-        family = "windows"
-    elif sys.platform == "darwin":
-        family = "macos"
-    else:
-        family = "linux"
+    family = "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
     return {
         "platform_family": family,
         "jpeg_cache_quality": 78,
@@ -121,31 +108,107 @@ async def measure_ws_live_video(ws_url: str, ws_headers: Dict[str, str], duratio
     }
 
 
+def measure_idle_wake_cycles(native_bin: Path, cycles: int = 5) -> Dict[str, Any]:
+    proc = subprocess.Popen(
+        [str(native_bin), "mcp", "--fps", "60", "--role", "operator", "--idle-stop-secs", "1"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def rpc(obj: dict) -> dict:
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("EOF from machdive mcp during idle wake benchmark")
+        return json.loads(line)
+
+    wake_wall_ms: List[float] = []
+    wake_reported_ms: List[float] = []
+    idle_mem_mb: List[float] = []
+    active_mem_mb: List[float] = []
+    rid = 1
+    try:
+        rpc({"jsonrpc": "2.0", "id": rid, "method": "initialize", "params": {}})
+        rid += 1
+        for _ in range(cycles):
+            st_idle = json.loads(
+                rpc({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "machdive_status", "arguments": {}}})["result"]["content"][0]["text"]
+            )
+            rid += 1
+            idle_mem_mb.append(float(st_idle["ring_memory_mb"]))
+
+            t0 = time.perf_counter()
+            obs = rpc({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "machdive_observe", "arguments": {"mode": "delta_patch"}}})
+            rid += 1
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            if "isError" not in obs["result"]:
+                wake_wall_ms.append(wall_ms)
+
+            st_act = json.loads(
+                rpc({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "machdive_status", "arguments": {}}})["result"]["content"][0]["text"]
+            )
+            rid += 1
+            wake_reported_ms.append(float(st_act.get("last_wake_ms", 0.0)))
+            active_mem_mb.append(float(st_act["ring_memory_mb"]))
+
+            time.sleep(1.5)
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    return {
+        "cycles": cycles,
+        "wake_wall_ms": stats_summary(wake_wall_ms),
+        "wake_backend_init_ms": stats_summary(wake_reported_ms),
+        "idle_ring_memory_mb": stats_summary(idle_mem_mb),
+        "active_ring_memory_mb": stats_summary(active_mem_mb),
+    }
+
+
 def main() -> int:
     native_bin = find_native_binary()
     if not native_bin:
         raise RuntimeError("Native machdive binary not found. Build release first.")
 
-    ad_bin = find_agent_desktop_bin()
     results: Dict[str, Any] = {
-        "version": "2.1.0",
-        "platform": sys.platform,
+        "version": "3.0.0",
         "environment": collect_environment_manifest(),
-        "native_binary": native_bin.name,
-        "agent_desktop_binary": Path(ad_bin).name if ad_bin else None,
+        "trials_per_suite": 5,
         "suites": {},
     }
 
-    # 1. Native Rust 60-frame GPU capture + ingress privacy redaction + 16x16 tile diff
-    bench_proc = subprocess.run(
-        [str(native_bin), "bench", "--frames", "60"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    native_bench = json.loads(bench_proc.stdout)
-    results["suites"]["native_capture_60frames"] = native_bench
+    # 1. Native Rust 60-frame GPU capture (5 runs)
+    cap_avgs: List[float] = []
+    diff_avgs: List[float] = []
+    proc_avgs: List[float] = []
+    last_native: Dict[str, Any] = {}
+    for _ in range(5):
+        bp = subprocess.run([str(native_bin), "bench", "--frames", "60"], capture_output=True, text=True, check=True)
+        last_native = json.loads(bp.stdout)
+        cap_avgs.append(float(last_native["avg_capture_ms"]))
+        diff_avgs.append(float(last_native["avg_tile_diff_ms"]))
+        proc_avgs.append(float(last_native["avg_processing_ms"]))
 
+    results["suites"]["native_capture_60frames_x5"] = {
+        "backend": last_native.get("backend"),
+        "avg_capture_ms": stats_summary(cap_avgs),
+        "avg_tile_diff_ms": stats_summary(diff_avgs),
+        "avg_processing_ms": stats_summary(proc_avgs),
+        "foveal_payload_bytes": last_native.get("foveal_payload_bytes"),
+        "delta_patch_bytes": last_native.get("delta_patch_bytes"),
+    }
+
+    # 2. Cold idle-to-active wake latency & memory drop (5 cycles)
+    results["suites"]["idle_wake_lifecycle_x5"] = measure_idle_wake_cycles(native_bin, cycles=5)
+
+    # 3. Warm daemon multi-trial suites
     admin_client = MachDiveClient(port=17420, fps=60, role="admin")
     admin_client.ensure_running()
     obs_client = MachDiveClient(port=17420, fps=60, role="observer", auto_start=False)
@@ -159,8 +222,8 @@ def main() -> int:
         results["environment"]["capture_backend"] = st["capture_backend"]
         results["environment"]["ring_capacity"] = st["ring_capacity"]
         results["environment"]["ring_memory_mb"] = round(st.get("ring_memory_mb", 0.0), 2)
+        results["environment"]["hardware_hooks_active"] = st["safety"].get("hardware_hooks_active", False)
 
-        # Suite A: Clearly separated RAM-cached reads vs fresh on-demand CPU JPEG encodes
         tel_lat: List[float] = []
         fov_cached_lat: List[float] = []
         fov_cached_age: List[float] = []
@@ -191,7 +254,6 @@ def main() -> int:
             delta_cached_lat.append((time.perf_counter() - t0) * 1000.0)
             delta_bytes.append(int(obs_d["payload_bytes"]))
 
-        # Fresh on-demand encodes (cache explicitly bypassed by non-default quality=82)
         for _ in range(10):
             t0 = time.perf_counter()
             obs_client.observe(mode="foveal", scale=0.55, quality=82, draw_grid=True)
@@ -207,69 +269,20 @@ def main() -> int:
             full_jpg_lat.append((time.perf_counter() - t0) * 1000.0)
             full_jpg_bytes.append(int(obs_full["payload_bytes"]))
 
-        ad_shot_lat: List[float] = []
-        ad_shot_bytes: List[int] = []
-        if ad_bin:
-            with tempfile.TemporaryDirectory() as td:
-                for i in range(5):
-                    out_png = Path(td) / f"ad_{i}.png"
-                    t0 = time.perf_counter()
-                    subprocess.run([ad_bin, "screenshot", "--screen", "0", str(out_png)], capture_output=True, check=True)
-                    ad_shot_lat.append((time.perf_counter() - t0) * 1000.0)
-                    ad_shot_bytes.append(out_png.stat().st_size)
-
-        results["suites"]["capture_and_observe"] = {
-            "machdive_telemetry_ms": stats_summary(tel_lat),
-            "machdive_foveal_cached_ms": stats_summary(fov_cached_lat),
-            "machdive_foveal_cached_frame_age_ms": stats_summary(fov_cached_age),
-            "machdive_foveal_fresh_ms": stats_summary(fov_fresh_lat),
-            "machdive_foveal_cache_hits": cache_hits,
-            "machdive_delta_patch_cached_ms": stats_summary(delta_cached_lat),
-            "machdive_delta_patch_fresh_ms": stats_summary(delta_fresh_lat),
-            "machdive_full_jpeg_ms": stats_summary(full_jpg_lat),
-            "machdive_foveal_bytes_mean": int(statistics.mean(fov_bytes)),
-            "machdive_delta_patch_bytes_mean": int(statistics.mean(delta_bytes)),
-            "machdive_full_jpeg_bytes_mean": int(statistics.mean(full_jpg_bytes)),
-            "agent_desktop_screenshot_ms_mean": round(statistics.mean(ad_shot_lat), 3) if ad_shot_lat else None,
-            "agent_desktop_screenshot_bytes_mean": int(statistics.mean(ad_shot_bytes)) if ad_shot_bytes else None,
+        results["suites"]["observe_latency_breakdown"] = {
+            "telemetry_only_ms": stats_summary(tel_lat),
+            "foveal_cached_ms": stats_summary(fov_cached_lat),
+            "foveal_cached_frame_age_ms": stats_summary(fov_cached_age),
+            "foveal_cache_hits": f"{cache_hits}/30",
+            "foveal_fresh_encode_ms": stats_summary(fov_fresh_lat),
+            "delta_patch_cached_ms": stats_summary(delta_cached_lat),
+            "delta_patch_fresh_encode_ms": stats_summary(delta_fresh_lat),
+            "full_jpeg_encode_ms": stats_summary(full_jpg_lat),
+            "foveal_bytes_mean": int(statistics.mean(fov_bytes)),
+            "delta_patch_bytes_mean": int(statistics.mean(delta_bytes)),
+            "full_jpeg_bytes_mean": int(statistics.mean(full_jpg_bytes)),
         }
 
-        # Suite B: Dispatch Overhead (Keep-Alive TCP_NODELAY + WindowCache)
-        md_status_lat: List[float] = []
-        md_win_lat: List[float] = []
-        md_ev_lat: List[float] = []
-        for _ in range(30):
-            t0 = time.perf_counter()
-            obs_client.status()
-            md_status_lat.append((time.perf_counter() - t0) * 1000.0)
-
-            t0 = time.perf_counter()
-            obs_client.windows()
-            md_win_lat.append((time.perf_counter() - t0) * 1000.0)
-
-            t0 = time.perf_counter()
-            obs_client.events(since_id=0, limit=10)
-            md_ev_lat.append((time.perf_counter() - t0) * 1000.0)
-
-        results["suites"]["dispatch_overhead"] = {
-            "machdive_status_ms": stats_summary(md_status_lat),
-            "machdive_windows_ms": stats_summary(md_win_lat),
-            "machdive_events_ms": stats_summary(md_ev_lat),
-        }
-
-        # Suite C: Payload Reduction
-        delta_b = int(statistics.mean(delta_bytes))
-        foveal_b = int(statistics.mean(fov_bytes))
-        baseline_b = int(statistics.mean(ad_shot_bytes)) if ad_shot_bytes else int(statistics.mean(full_jpg_bytes))
-        results["suites"]["payload_compression"] = {
-            "delta_patch_bytes": delta_b,
-            "foveal_bytes": foveal_b,
-            "baseline_screenshot_bytes": baseline_b,
-            "foveal_reduction_percent": round((1.0 - (foveal_b / max(1, baseline_b))) * 100.0, 2),
-            "delta_patch_reduction_percent": round((1.0 - (delta_b / max(1, baseline_b))) * 100.0, 2),
-        }
-
-        # Suite D: Dedicated Stream Encoder WebSocket Live Video Throughput (Header Auth)
         ws_url = obs_client.ws_live_url(frames=True, fps=60, mode="stream")
         ws_headers = obs_client.ws_auth_headers()
         stop_jiggle = threading.Event()
@@ -294,69 +307,86 @@ def main() -> int:
             jt.join(timeout=1.0)
         results["suites"]["ws_live_video"] = ws_stats
 
-        # Suite E: End-to-End Live Notepad Reflex + H.264 Clip (discloses output resolution!)
-        t_e2e = time.perf_counter()
-        with tempfile.TemporaryDirectory() as td:
-            clip_path = str(Path(td) / "e2e_v21.mp4")
+        # 4. Multi-trial E2E live GUI task (5 trials) with measured success rate
+        e2e_totals: List[float] = []
+        e2e_waits: List[float] = []
+        e2e_reacts: List[float] = []
+        clip_encodes: List[float] = []
+        successes = 0
+        last_clip_meta: Dict[str, Any] = {}
 
-            def spawn_notepad() -> None:
-                time.sleep(0.15)
-                subprocess.Popen(["notepad.exe"])
+        if sys.platform == "win32":
+            for trial in range(5):
+                t_e2e = time.perf_counter()
+                with tempfile.TemporaryDirectory() as td:
+                    clip_path = str(Path(td) / f"e2e_v3_{trial}.mp4")
 
-            st_t = threading.Thread(target=spawn_notepad, daemon=True)
-            st_t.start()
-            reflex_res = op_client.reflex(
-                trigger={"kind": "window_appear", "app": "Notepad"},
-                then_steps=[
-                    {"op": "focus", "app": "Notepad"},
-                    {"op": "paste", "text": "MachDive v2.1 Hardened HyperLive Verification", "enter": True},
-                ],
-                timeout_ms=4000,
-                return_observation=False,
-            )
-            st_t.join(timeout=1.0)
-            clip_res = op_client.clip(seconds=1.2, fps=30, out_path=clip_path)
+                    def spawn_notepad() -> None:
+                        time.sleep(0.12)
+                        subprocess.Popen(["notepad.exe"])
 
-            op_client.act(
-                steps=[
-                    {"op": "focus", "app": "Notepad"},
-                    {"op": "press", "combo": "ctrl+a"},
-                    {"op": "press", "combo": "backspace"},
-                    {"op": "sleep", "ms": 30},
-                    {"op": "close_window", "app": "Notepad"},
-                ],
-                allow_destructive=True,
-                settle_after=False,
-                return_observation=False,
-            )
-            e2e_ms = round((time.perf_counter() - t_e2e) * 1000.0, 2)
+                    st_t = threading.Thread(target=spawn_notepad, daemon=True)
+                    st_t.start()
+                    reflex_res = op_client.reflex(
+                        trigger={"kind": "window_appear", "process_name": "notepad.exe"},
+                        then_steps=[
+                            {"op": "focus", "app": "Notepad"},
+                            {"op": "paste", "text": f"MachDive v3.0.0 Trial {trial + 1}", "enter": True},
+                        ],
+                        timeout_ms=4000,
+                        return_observation=False,
+                    )
+                    st_t.join(timeout=1.0)
+                    clip_res = op_client.clip(seconds=1.0, fps=30, out_path=clip_path)
 
-            ffprobe_ok = False
-            if Path(clip_path).is_file():
-                pr = subprocess.run(
-                    ["ffprobe", "-v", "error", "-show_entries", "format=duration,size", "-of", "json", clip_path],
-                    capture_output=True,
-                    text=True,
-                )
-                ffprobe_ok = pr.returncode == 0
+                    # Clean close via Admin role (operators can no longer self-approve close_window!)
+                    admin_client.act(
+                        steps=[
+                            {"op": "focus", "app": "Notepad"},
+                            {"op": "press", "combo": "ctrl+a"},
+                            {"op": "press", "combo": "backspace"},
+                            {"op": "sleep", "ms": 30},
+                            {"op": "close_window", "app": "Notepad"},
+                        ],
+                        allow_destructive=True,
+                        settle_after=False,
+                        return_observation=False,
+                    )
 
-            results["suites"]["e2e_live_workflow"] = {
-                "total_e2e_ms": e2e_ms,
-                "reflex_triggered": reflex_res["triggered"],
-                "reflex_wait_ms": round(reflex_res.get("wait_ms", 0.0), 2),
-                "reflex_reaction_ms": round(reflex_res.get("reaction_ms", 0.0), 2),
-                "clip_ok": clip_res["ok"],
-                "clip_encoder": clip_res.get("encoder"),
-                "clip_resolution": f"{clip_res.get('width', 0)}x{clip_res.get('height', 0)}",
-                "clip_source_resolution": f"{clip_res.get('source_width', 0)}x{clip_res.get('source_height', 0)}",
-                "clip_redacted_frames": clip_res.get("redacted_frames", 0),
-                "clip_bytes": clip_res.get("bytes"),
-                "clip_encode_ms": round(clip_res.get("encode_ms", 0.0), 2),
-                "ffprobe_verified": ffprobe_ok,
-            }
+                    ffprobe_ok = False
+                    if Path(clip_path).is_file():
+                        pr = subprocess.run(
+                            ["ffprobe", "-v", "error", "-show_entries", "format=duration,size", "-of", "json", clip_path],
+                            capture_output=True,
+                            text=True,
+                        )
+                        ffprobe_ok = pr.returncode == 0
 
+                    ok = bool(reflex_res.get("triggered")) and bool(clip_res.get("ok")) and ffprobe_ok
+                    if ok:
+                        successes += 1
+                    e2e_totals.append((time.perf_counter() - t_e2e) * 1000.0)
+                    e2e_waits.append(float(reflex_res.get("wait_ms", 0.0)))
+                    e2e_reacts.append(float(reflex_res.get("reaction_ms", 0.0)))
+                    clip_encodes.append(float(clip_res.get("encode_ms", 0.0)))
+                    last_clip_meta = clip_res
+                time.sleep(0.25)
+
+        results["suites"]["e2e_live_task_x5"] = {
+            "trials": 5 if sys.platform == "win32" else 0,
+            "successes": successes,
+            "success_rate_pct": round((successes / 5.0) * 100.0, 1) if sys.platform == "win32" else 0.0,
+            "total_e2e_ms": stats_summary(e2e_totals),
+            "reflex_wait_ms": stats_summary(e2e_waits),
+            "reflex_reaction_ms": stats_summary(e2e_reacts),
+            "clip_encode_ms": stats_summary(clip_encodes),
+            "clip_encoder": last_clip_meta.get("encoder"),
+            "clip_resolution": f"{last_clip_meta.get('width', 0)}x{last_clip_meta.get('height', 0)}",
+        }
     finally:
         admin_client.stop()
+        if admin_client._proc is not None and admin_client._proc.poll() is None:
+            admin_client._proc.terminate()
 
     out_dir = ROOT / "benchmarks" / "results"
     out_dir.mkdir(parents=True, exist_ok=True)

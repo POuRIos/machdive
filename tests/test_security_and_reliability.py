@@ -1,8 +1,9 @@
-"""Live security, privacy, RBAC, rate-limiting, and reliability tests for MachDive v2.1.0."""
+"""Live security, privacy, RBAC, approval, hardware-hook, and reliability tests for MachDive v3.0.0."""
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import http.client
 import json
 import os
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
 from machdive import MachDiveClient  # noqa: E402
-from machdive.client import MachDiveError, session_file_path  # noqa: E402
+from machdive.client import MachDiveError, find_native_binary, session_file_path  # noqa: E402
 
 
 class TestMachDiveSecurityAndReliability(unittest.TestCase):
@@ -40,23 +41,33 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             cls.admin.stop()
         except Exception:
             pass
+        if cls.admin._proc is not None and cls.admin._proc.poll() is None:
+            cls.admin._proc.terminate()
+            try:
+                cls.admin._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                cls.admin._proc.kill()
 
-    def _raw_http(self, method: str, path: str, headers: dict | None = None, body: str | None = None) -> int:
+    def _raw_http(self, method: str, path: str, headers: dict | None = None, body: str | None = None) -> tuple[int, str]:
         conn = http.client.HTTPConnection("127.0.0.1", self.admin._port, timeout=5)
         conn.request(method, path, body=body, headers=headers or {})
         resp = conn.getresponse()
-        resp.read()
+        raw = resp.read().decode("utf-8", errors="replace")
         code = resp.status
         conn.close()
-        return code
+        return code, raw
 
-    def test_01_session_file_schema_and_owner_only_acl(self) -> None:
+    def test_01_session_file_excludes_admin_and_is_owner_only(self) -> None:
         sp = session_file_path()
         self.assertTrue(sp.is_file())
-        data = json.loads(sp.read_text(encoding="utf-8"))
+        raw_text = sp.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
         self.assertIn("tokens", data)
-        for role in ("observer", "operator", "admin"):
-            self.assertGreaterEqual(len(data["tokens"][role]), 32)
+        self.assertIn("observer", data["tokens"])
+        self.assertIn("operator", data["tokens"])
+        self.assertNotIn("admin", data["tokens"])
+        self.assertIn("refresh_token", data)
+        self.assertNotIn(self.admin._token, raw_text)
         self.assertTrue(data.get("expires_at"))
 
         if os.name == "nt":
@@ -70,13 +81,18 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             for ident in identities:
                 self.assertIn(user, ident.lower(), f"Unexpected non-owner ACL entry: {ident}")
 
-    def test_02_query_string_token_is_rejected(self) -> None:
-        tok = self.admin._token
-        self.assertEqual(self._raw_http("GET", f"/status?token={tok}"), 401)
-        self.assertEqual(self._raw_http("GET", f"/events?token={tok}"), 401)
-        self.assertEqual(self._raw_http("GET", f"/stream/mjpeg?token={tok}"), 401)
+    def test_02_minimal_health_endpoint(self) -> None:
+        code, raw = self._raw_http("GET", "/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), {"ok": True})
 
-    def test_03_single_use_ws_ticket_prevents_replay(self) -> None:
+    def test_03_query_string_token_is_rejected(self) -> None:
+        tok = self.admin._token
+        self.assertEqual(self._raw_http("GET", f"/status?token={tok}")[0], 401)
+        self.assertEqual(self._raw_http("GET", f"/events?token={tok}")[0], 401)
+        self.assertEqual(self._raw_http("GET", f"/stream/mjpeg?token={tok}")[0], 401)
+
+    def test_04_single_use_ws_ticket_prevents_replay(self) -> None:
         import websockets
 
         tkt = self.obs.create_ws_ticket()["ticket"]
@@ -88,45 +104,42 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 self.assertIn("telemetry", msg)
 
         asyncio.run(connect_once())
-
         with self.assertRaises(Exception):
             asyncio.run(connect_once())
 
-    def test_04_host_and_origin_validation_blocks_rebinding_and_csurf(self) -> None:
+    def test_05_host_and_origin_validation_blocks_rebinding_and_csrf(self) -> None:
         tok = self.obs._token
-        # Bad Host header
         self.assertEqual(
-            self._raw_http("GET", "/status", {"Host": "evil.example:17431", "Authorization": f"Bearer {tok}"}),
+            self._raw_http("GET", "/status", {"Host": "evil.example:17431", "Authorization": f"Bearer {tok}"})[0],
             403,
         )
-        # Cross-site Origin header
         self.assertEqual(
-            self._raw_http("GET", "/status", {"Origin": "https://evil.example", "Authorization": f"Bearer {tok}"}),
+            self._raw_http("GET", "/status", {"Origin": "https://evil.example", "Authorization": f"Bearer {tok}"})[0],
             403,
         )
 
-    def test_05_rbac_boundaries_enforced(self) -> None:
-        # Observer cannot act, reflex, clip, or stop
+    def test_06_rbac_boundaries_enforced(self) -> None:
         for path, body in (
             ("/act", {"steps": [{"op": "sleep", "ms": 1}]}),
             ("/clip", {"seconds": 0.5}),
             ("/stop", {}),
+            ("/approval/pending", {}),
         ):
-            code = self._raw_http(
-                "POST",
+            method = "GET" if path == "/approval/pending" else "POST"
+            code, _ = self._raw_http(
+                method,
                 path,
                 {"Authorization": f"Bearer {self.obs._token}", "Content-Type": "application/json"},
-                json.dumps(body),
+                None if method == "GET" else json.dumps(body),
             )
             self.assertEqual(code, 403, f"Expected 403 for observer on {path}, got {code}")
 
-        # Operator cannot stop, rotate, or wipe blocklist
         for path, body in (
             ("/stop", {}),
             ("/session/rotate", {}),
             ("/safety", {"action": "set_blocklist", "blocklist": []}),
         ):
-            code = self._raw_http(
+            code, _ = self._raw_http(
                 "POST",
                 path,
                 {"Authorization": f"Bearer {self.op._token}", "Content-Type": "application/json"},
@@ -134,30 +147,78 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             )
             self.assertEqual(code, 403, f"Expected 403 for operator on {path}, got {code}")
 
-    def test_06_reflexbus_launch_close_and_destructive_combo_gates(self) -> None:
-        # Launch shell blocked
-        with self.assertRaises(MachDiveError):
-            self.op.act([{"op": "launch", "command": "cmd.exe"}], allow_destructive=True)
-        # CloseWindow blocked without allow_destructive
-        with self.assertRaises(MachDiveError):
-            self.op.act([{"op": "close_window", "app": "Notepad"}], allow_destructive=False)
-        # Canonical reversed destructive combo blocked
-        with self.assertRaises(MachDiveError):
-            self.op.act([{"op": "press", "combo": "f4+lalt"}], allow_destructive=False)
-        # Multi-step held-key bypass blocked
-        with self.assertRaises(MachDiveError):
-            self.op.act(
-                [{"op": "key_down", "key": "lalt"}, {"op": "press", "combo": "f4"}],
-                allow_destructive=False,
+    def test_07_operator_cannot_self_approve_destructive_and_oob_approval_works(self) -> None:
+        # Operator self-approval with allow_destructive=True MUST fail with HTTP 403
+        for steps in (
+            [{"op": "launch", "command": "cmd /c calc"}],
+            [{"op": "launch", "command": "python"}],
+            [{"op": "close_window", "app": "Notepad"}],
+            [{"op": "press", "combo": "f4+lalt"}],
+            [{"op": "key_down", "key": "lalt"}, {"op": "press", "combo": "f4"}],
+        ):
+            code, _ = self._raw_http(
+                "POST",
+                "/act",
+                {"Authorization": f"Bearer {self.op._token}", "Content-Type": "application/json"},
+                json.dumps({"steps": steps, "allow_destructive": True}),
             )
+            self.assertEqual(code, 403, f"Expected 403 for self-approved operator steps={steps}")
 
-    def test_07_clip_path_traversal_and_extension_rejected(self) -> None:
-        with self.assertRaises(MachDiveError):
-            self.op.clip(seconds=0.5, out_path="../escape.mp4")
-        with self.assertRaises(MachDiveError):
-            self.op.clip(seconds=0.5, out_path="evil.exe")
+        # Out-of-band human approval workflow
+        target_steps = [{"op": "press", "combo": "ctrl+s"}, {"op": "close_window", "app": "NonExistentMachDiveWindow"}]
+        req_res = self.op.request_approval(target_steps, reason="security test")
+        req_id = req_res["approval"]["request_id"]
+        self.assertGreaterEqual(len(self.admin.pending_approvals()["pending"]), 1)
 
-    def test_08_mid_batch_emergency_stop_requires_admin_resume(self) -> None:
+        dec = self.admin.decide_approval(req_id, approve=True)
+        app_tok = dec["decision"]["approval_token"]
+        self.assertTrue(app_tok)
+
+        # Mismatched steps rejected
+        with self.assertRaises(MachDiveError):
+            self.op.act([{"op": "close_window", "app": "OtherWindow"}], approval_token=app_tok)
+
+        # Exact bound steps accepted once (even though window does not exist, validation passes)
+        res = self.op.act(target_steps, approval_token=app_tok)
+        self.assertIn("results", res)
+
+        # Replay of single-use approval_token rejected
+        with self.assertRaises(MachDiveError):
+            self.op.act(target_steps, approval_token=app_tok)
+
+    def test_08_reflex_hardening_and_audit_log(self) -> None:
+        with self.assertRaises(MachDiveError):
+            self.op.reflex(
+                trigger={"kind": "settle", "quiet_ms": 0},
+                then_steps=[{"op": "close_window", "app": "Notepad"}],
+            )
+        with self.assertRaises(MachDiveError):
+            self.op.reflex(
+                trigger={"kind": "settle", "quiet_ms": 0},
+                then_steps=[{"op": "sleep", "ms": 1}],
+                allow_destructive=True,
+            )
+        audit = self.obs.audit(since_id=0, limit=50)
+        self.assertTrue(audit["ok"])
+        self.assertGreaterEqual(len(audit["entries"]), 1)
+
+    def test_09_hardware_hooks_ignore_synthetic_escape(self) -> None:
+        st = self.op.status()
+        if os.name == "nt":
+            self.assertTrue(st["safety"]["hardware_hooks_active"], "Expected WH_KEYBOARD_LL/WH_MOUSE_LL hooks active")
+        # Sending a synthetic Escape key must NOT trigger emergency stop when hardware hooks are active.
+        res = self.op.act([{"op": "press", "combo": "escape"}], settle_after=False, return_observation=False)
+        self.assertTrue(res["ok"])
+        time.sleep(0.1)
+        st_after = self.op.status()
+        self.assertFalse(st_after["safety"]["emergency_stop_active"], "Synthetic ESC false-triggered emergency stop!")
+
+    def test_10_clip_path_traversal_unc_ads_and_ext_rejected(self) -> None:
+        for bad in ("../escape.mp4", "evil.exe", r"\\server\share\x.mp4", r"\\?\C:\temp\x.mp4", "clip.mp4:ads"):
+            with self.assertRaises(MachDiveError, msg=f"Should reject clip path: {bad}"):
+                self.op.clip(seconds=0.5, out_path=bad)
+
+    def test_11_mid_batch_emergency_stop_requires_admin_resume(self) -> None:
         holder: dict = {}
 
         def run_batch() -> None:
@@ -171,7 +232,6 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         t.start()
         time.sleep(0.12)
         t0 = time.perf_counter()
-        # Use a separate client so we don't wait on self.op._lock while op.act() is sleeping.
         self.admin.safety("pause")
         t.join(timeout=2.0)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -179,16 +239,14 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         self.assertIn("res", holder)
         self.assertFalse(holder["res"]["ok"])
         self.assertTrue(holder["res"]["paused_by_human"])
-        self.assertLess(elapsed_ms, 500.0, f"Emergency stop took too long: {elapsed_ms:.1f} ms")
+        self.assertLess(elapsed_ms, 500.0)
 
-        # Operator cannot resume after pause
         with self.assertRaises(MachDiveError):
             self.op.safety("resume")
-        # Admin can resume cleanly
         res = self.admin.safety("resume")
         self.assertFalse(res["safety"]["manual_pause"])
 
-    def test_09_privacy_metadata_redaction(self) -> None:
+    def test_12_privacy_metadata_redaction(self) -> None:
         wins = self.obs.windows().get("windows", [])
         if not wins:
             self.skipTest("No visible windows to test metadata redaction")
@@ -200,7 +258,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         orig = self.admin.safety("status")["safety"]["privacy_blocklist"]
         try:
             self.op.safety("add_blocklist", blocklist=[keyword])
-            time.sleep(0.2)
+            time.sleep(0.15)
             red_wins = self.obs.windows()["windows"]
             matching = [w for w in red_wins if w["id"] == target["id"]]
             self.assertTrue(matching)
@@ -212,23 +270,25 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         finally:
             self.admin.safety("set_blocklist", blocklist=orig)
 
-    def test_10_token_rotation_invalidates_old_tokens(self) -> None:
+    def test_13_token_rotation_keeps_admin_off_disk(self) -> None:
         old_obs = self.obs._token
-        self.admin.rotate_session()
-        code = self._raw_http("GET", "/status", {"Authorization": f"Bearer {old_obs}"})
+        rot = self.admin.rotate_session()
+        self.assertIn("admin_token", rot)
+        raw_disk = session_file_path().read_text(encoding="utf-8")
+        self.assertNotIn(rot["admin_token"], raw_disk)
+
+        code, _ = self._raw_http("GET", "/status", {"Authorization": f"Bearer {old_obs}"})
         self.assertEqual(code, 401)
-        # Refresh client tokens from updated session.json
         self.obs._explicit_token = None
         self.op._explicit_token = None
         self.obs._load_session()
         self.op._load_session()
         self.assertTrue(self.obs.status()["ok"])
 
-    def test_11_rate_limiter_returns_429_on_clip_burst(self) -> None:
-        # /clip allows burst=4; issuing 6 rapid requests should hit HTTP 429
+    def test_14_rate_limiter_returns_429_on_clip_burst(self) -> None:
         got_429 = False
         for _ in range(7):
-            code = self._raw_http(
+            code, _ = self._raw_http(
                 "POST",
                 "/clip",
                 {"Authorization": f"Bearer {self.op._token}", "Content-Type": "application/json"},
@@ -238,6 +298,77 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 got_429 = True
                 break
         self.assertTrue(got_429, "Expected HTTP 429 Too Many Requests from /clip rate limiter")
+
+    def test_15_idle_concurrent_wake_and_active_reflex_lease(self) -> None:
+        import secrets as _secrets
+
+        native = find_native_binary()
+        if not native:
+            self.skipTest("Native binary required for idle wake test")
+        adm_tok = _secrets.token_hex(32)
+        env = os.environ.copy()
+        env["MACHDIVE_ADMIN_TOKEN"] = adm_tok
+        proc = subprocess.Popen(
+            [str(native), "daemon", "--port", "17435", "--fps", "60", "--idle-stop-secs", "2"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        sp = session_file_path()
+        deadline = time.monotonic() + 8.0
+        sess = None
+        while time.monotonic() < deadline:
+            if sp.is_file():
+                try:
+                    data = json.loads(sp.read_text(encoding="utf-8"))
+                    if data.get("port") == 17435:
+                        sess = data
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+        self.assertIsNotNone(sess, "Idle daemon on 17435 did not start")
+        assert sess is not None
+
+        obs_tok = sess["tokens"]["observer"]
+        op_tok = sess["tokens"]["operator"]
+        idle_admin = MachDiveClient(port=17435, fps=60, role="admin", token=adm_tok, auto_start=False)
+        idle_obs = MachDiveClient(port=17435, fps=60, role="observer", token=obs_tok, auto_start=False)
+        idle_op = MachDiveClient(port=17435, fps=60, role="operator", token=op_tok, auto_start=False)
+        try:
+            st0 = idle_obs.status()
+            self.assertFalse(st0["capture_active"])
+
+            # Concurrent wake burst from idle
+            def do_obs(_i: int) -> bool:
+                c = MachDiveClient(port=17435, fps=60, role="observer", token=obs_tok, auto_start=False)
+                return c.observe(mode="delta_patch")["ok"]
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                results = list(ex.map(do_obs, range(3)))
+            self.assertEqual(results, [True, True, True])
+
+            # Reflex waiting longer than idle-stop-secs keeps CaptureLease active
+            ref_res = idle_op.reflex(
+                trigger={"kind": "window_appear", "process_name": "nonexistent_machdive_proc_xyz.exe"},
+                then_steps=[{"op": "sleep", "ms": 1}],
+                timeout_ms=2600,
+            )
+            self.assertTrue(ref_res["ok"])
+            self.assertFalse(ref_res["triggered"])
+            st_mid = idle_obs.status()
+            self.assertTrue(st_mid["capture_active"], "Active reflex must hold CaptureLease past idle-stop-secs")
+        finally:
+            try:
+                idle_admin.stop()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
 
 if __name__ == "__main__":

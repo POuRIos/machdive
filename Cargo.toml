@@ -3,12 +3,12 @@ members = ["crates/machdive-core", "crates/machdive-engine"]
 resolver = "2"
 
 [workspace.package]
-version = "2.1.0"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Pouria Omidi <POuRIos@users.noreply.github.com>"]
 repository = "https://github.com/POuRIos/machdive"
-description = "Sub-millisecond live-video desktop vision, ReflexBus control, and universal AI agent skill."
+description = "Hardware-accelerated live-video desktop vision, hardened ReflexBus control, and universal AI agent skill."
 
 [profile.release]
 opt-level = 3

@@ -1,6 +1,59 @@
+//! Experimental non-60-FPS macOS backend.
+//!
+//! Uses a unique `0600` temp file inside owner-only `~/.machdive/tmp` (never a predictable
+//! `/tmp` path), reads it into RAM, zeroes the file bytes, and unlinks immediately via RAII drop.
+
 use crate::platform::{A11yBackend, CaptureBackend, CaptureOutcome, InputBackend};
 use machdive_core::protocol::{DisplayInfo, UiElement, WindowInfo};
+use machdive_core::security::zeroize_bytes;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
+
+struct SecureTempGuard(PathBuf);
+
+impl Drop for SecureTempGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::metadata(&self.0) {
+            let len = meta.len().min(64 * 1024 * 1024) as usize;
+            if len > 0 {
+                if let Ok(mut f) = OpenOptions::new().write(true).open(&self.0) {
+                    let mut zeros = vec![0u8; len.min(64 * 1024)];
+                    let mut rem = len;
+                    while rem > 0 {
+                        let chunk = rem.min(zeros.len());
+                        if f.write_all(&zeros[..chunk]).is_err() {
+                            break;
+                        }
+                        rem -= chunk;
+                    }
+                    zeroize_bytes(&mut zeros);
+                }
+            }
+        }
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn private_tmp_file() -> Result<SecureTempGuard, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = home.join(".machdive").join("tmp");
+    fs::create_dir_all(&dir).map_err(|e| format!("create private tmp dir: {e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let p = dir.join(format!("cap_{}.png", uuid::Uuid::new_v4().simple()));
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&p)
+        .map_err(|e| format!("create private tmp file: {e}"))?;
+    drop(f);
+    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    Ok(SecureTempGuard(p))
+}
 
 pub struct MacCapturer {
     width: u32,
@@ -18,7 +71,7 @@ impl MacCapturer {
 
 impl CaptureBackend for MacCapturer {
     fn backend_name(&self) -> &'static str {
-        "macos_screencapture"
+        "macos_experimental_screencapture"
     }
 
     fn dimensions(&self) -> (u32, u32) {
@@ -26,20 +79,27 @@ impl CaptureBackend for MacCapturer {
     }
 
     fn capture_frame(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, String> {
-        let tmp = std::env::temp_dir().join("machdive_mac_cap.png");
+        let tmp = private_tmp_file()?;
+        let path_str = tmp
+            .0
+            .to_str()
+            .ok_or_else(|| "invalid temp path encoding".to_string())?;
         let status = Command::new("screencapture")
-            .args(["-x", "-C", tmp.to_str().unwrap_or("/tmp/machdive_mac_cap.png")])
+            .args(["-x", "-C", path_str])
             .status()
             .map_err(|e| format!("screencapture failed: {e}"))?;
         if !status.success() {
             return Err("screencapture returned non-zero".to_string());
         }
-        let img = image::open(&tmp)
+        let mut raw_png = fs::read(&tmp.0).map_err(|e| format!("read mac screenshot: {e}"))?;
+        drop(tmp);
+        let img = image::load_from_memory(&raw_png)
             .map_err(|e| format!("decode mac screenshot: {e}"))?
             .to_rgba8();
+        zeroize_bytes(&mut raw_png);
         self.width = img.width();
         self.height = img.height();
-        let mut bgra = Vec::with_capacity((self.width * self.height * 4) as usize);
+        let mut bgra = Vec::with_capacity((self.width as usize) * (self.height as usize) * 4);
         for px in img.pixels() {
             bgra.push(px[2]);
             bgra.push(px[1]);
@@ -50,7 +110,7 @@ impl CaptureBackend for MacCapturer {
             width: self.width,
             height: self.height,
             bgra,
-            backend: "macos_screencapture",
+            backend: "macos_experimental_screencapture",
         })
     }
 }
@@ -70,11 +130,7 @@ impl InputBackend for MacInput {
     fn is_escape_pressed(&self) -> bool {
         false
     }
-    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {
-        let script = format!(
-            "tell application \"System Events\" to click at {{{x}, {y}}}"
-        );
-        let _ = script;
+    fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
         Ok(())
     }
     fn mouse_button(&self, _x: i32, _y: i32, _button: &str, _down: bool) -> Result<(), String> {
@@ -82,7 +138,10 @@ impl InputBackend for MacInput {
     }
     fn click(&self, x: i32, y: i32, _button: &str, _count: u32) -> Result<(), String> {
         let _ = Command::new("osascript")
-            .args(["-e", &format!("tell application \"System Events\" to click at {{{x}, {y}}}")])
+            .args([
+                "-e",
+                &format!("tell application \"System Events\" to click at {{{x}, {y}}}"),
+            ])
             .status();
         Ok(())
     }
@@ -90,9 +149,12 @@ impl InputBackend for MacInput {
         Ok(())
     }
     fn type_text(&self, text: &str) -> Result<(), String> {
-        let escaped = text.replace('"', "\\\"");
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
         let _ = Command::new("osascript")
-            .args(["-e", &format!("tell application \"System Events\" to keystroke \"{escaped}\"")])
+            .args([
+                "-e",
+                &format!("tell application \"System Events\" to keystroke \"{escaped}\""),
+            ])
             .status();
         Ok(())
     }
@@ -103,11 +165,12 @@ impl InputBackend for MacInput {
         Ok(())
     }
     fn get_clipboard_text(&self) -> Result<String, String> {
-        let out = Command::new("pbpaste").output().map_err(|e| e.to_string())?;
+        let out = Command::new("pbpaste")
+            .output()
+            .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
     fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
-        use std::io::Write;
         let mut child = Command::new("pbcopy")
             .stdin(std::process::Stdio::piped())
             .spawn()

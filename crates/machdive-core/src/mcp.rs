@@ -58,7 +58,7 @@ pub fn mcp_tools_list() -> Value {
         "tools": [
             {
                 "name": "machdive_status",
-                "description": "Check MachDive HyperLive daemon health, GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth/memory, capture health, token TTL, auth role, and safety state.",
+                "description": "Check MachDive HyperLive daemon health, lazy/on-demand capture state (capture_active, capture_state, idle_stop_secs, wgc_border_hidden), GPU capture backend (WGC/DXGI/GDI), FPS, ring-buffer depth/memory, token TTL, auth role, and safety state.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -113,7 +113,7 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "machdive_act",
-                "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions in a single zero-cold-start call with hardware human-takeover protection.",
+                "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions in a single call with hardware human-takeover protection. Destructive actions cannot be self-approved by agents; pass an out-of-band human approval_token when required.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["steps"],
@@ -130,7 +130,7 @@ pub fn mcp_tools_list() -> Value {
                             }
                         },
                         "verify_change": { "type": "boolean", "default": false },
-                        "allow_destructive": { "type": "boolean", "default": false },
+                        "approval_token": { "type": "string" },
                         "settle_after": { "type": "boolean", "default": true },
                         "settle_quiet_ms": { "type": "integer", "default": 90 },
                         "return_observation": { "type": "boolean", "default": true }
@@ -206,7 +206,7 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "machdive_reflex",
-                "description": "Closed-loop sub-20ms visual reflex: watches the live 60 FPS GPU stream for a trigger (motion, settle, region_change, popup, window_appear) and fires then_steps immediately inside the daemon with zero LLM round-trip.",
+                "description": "Single-shot closed-loop visual reflex: watches the live 60 FPS GPU stream for a trigger (motion, settle, region_change, popup, window_appear) and fires safe non-destructive then_steps immediately inside the daemon with zero LLM round-trip. Destructive, close_window, and launch steps are unconditionally rejected.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["trigger", "then_steps"],
@@ -218,12 +218,13 @@ pub fn mcp_tools_list() -> Value {
                                 "min_changed_ratio": { "type": "number", "default": 0.002 },
                                 "quiet_ms": { "type": "integer", "default": 90 },
                                 "region": { "type": "object" },
-                                "app": { "type": "string" }
+                                "app": { "type": "string" },
+                                "process_name": { "type": "string" }
                             }
                         },
                         "then_steps": { "type": "array", "items": { "type": "object" } },
                         "timeout_ms": { "type": "integer", "default": 5000 },
-                        "allow_destructive": { "type": "boolean", "default": false },
+                        "max_fires": { "type": "integer", "default": 1 },
                         "return_observation": { "type": "boolean", "default": false }
                     }
                 }
@@ -231,6 +232,17 @@ pub fn mcp_tools_list() -> Value {
             {
                 "name": "machdive_events",
                 "description": "Read the live optical event timeline (window_focus_changed, popup_appeared, region_mutated, motion_started, ui_settled, reflex_fired) without taking a screenshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since_id": { "type": "integer", "default": 0 },
+                        "limit": { "type": "integer", "default": 40 }
+                    }
+                }
+            },
+            {
+                "name": "machdive_audit",
+                "description": "Read the structured security and control audit log (auth events, destructive denials, human approvals, reflex arm/fire/reject, safety takeovers, idle transitions).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -261,15 +273,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_tools_list_contains_all_ten_tools() {
+    fn mcp_tools_list_contains_eleven_tools_without_allow_destructive() {
         let v = mcp_tools_list();
         let tools = v["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"machdive_observe"));
         assert!(names.contains(&"machdive_act"));
         assert!(names.contains(&"machdive_clip"));
         assert!(names.contains(&"machdive_reflex"));
         assert!(names.contains(&"machdive_events"));
+        assert!(names.contains(&"machdive_audit"));
+
+        let serialized = serde_json::to_string(&v).unwrap();
+        assert!(!serialized.contains("allow_destructive"));
     }
 }

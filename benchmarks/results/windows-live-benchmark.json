@@ -1,6 +1,5 @@
 {
-  "version": "2.1.0",
-  "platform": "win32",
+  "version": "3.0.0",
   "environment": {
     "platform_family": "windows",
     "jpeg_cache_quality": 78,
@@ -11,137 +10,239 @@
     "screen_height": 1080,
     "capture_backend": "wgc_gpu_60fps",
     "ring_capacity": 60,
-    "ring_memory_mb": 245.21
+    "ring_memory_mb": 245.21,
+    "hardware_hooks_active": true
   },
-  "native_binary": "machdive.exe",
-  "agent_desktop_binary": "agent-desktop.exe",
+  "trials_per_suite": 5,
   "suites": {
-    "native_capture_60frames": {
-      "avg_capture_ms": 16.118520736694336,
-      "avg_processing_ms": 0.24092994630336761,
-      "avg_tile_diff_ms": 0.22136998176574707,
+    "native_capture_60frames_x5": {
       "backend": "wgc_gpu_60fps",
-      "delta_patch_bytes": 10065,
-      "delta_patch_encode_ms": 2.934000015258789,
-      "foveal_encode_ms": 34.86289978027344,
-      "foveal_payload_bytes": 104684,
-      "frames_captured": 60,
-      "iterations": 60,
-      "ok": true,
-      "ring_memory_mb": 474.609375,
-      "total_ms": 982.748046875,
-      "unchanged_skips": 0
+      "avg_capture_ms": {
+        "n": 5,
+        "mean": 16.282,
+        "stdev": 0.053,
+        "min": 16.202,
+        "max": 16.331,
+        "p50": 16.288,
+        "p95": 16.331,
+        "p99": 16.331
+      },
+      "avg_tile_diff_ms": {
+        "n": 5,
+        "mean": 0.207,
+        "stdev": 0.004,
+        "min": 0.204,
+        "max": 0.213,
+        "p50": 0.207,
+        "p95": 0.213,
+        "p99": 0.213
+      },
+      "avg_processing_ms": {
+        "n": 5,
+        "mean": 0.246,
+        "stdev": 0.002,
+        "min": 0.244,
+        "max": 0.249,
+        "p50": 0.245,
+        "p95": 0.249,
+        "p99": 0.249
+      },
+      "foveal_payload_bytes": 121572,
+      "delta_patch_bytes": 13200
     },
-    "capture_and_observe": {
-      "machdive_telemetry_ms": {
-        "mean": 2.098,
-        "p50": 1.977,
-        "p95": 2.844,
-        "p99": 3.775
+    "idle_wake_lifecycle_x5": {
+      "cycles": 5,
+      "wake_wall_ms": {
+        "n": 5,
+        "mean": 235.491,
+        "stdev": 19.374,
+        "min": 218.026,
+        "max": 268.088,
+        "p50": 229.596,
+        "p95": 268.088,
+        "p99": 268.088
       },
-      "machdive_foveal_cached_ms": {
-        "mean": 36.446,
-        "p50": 39.354,
-        "p95": 46.121,
-        "p99": 46.124
+      "wake_backend_init_ms": {
+        "n": 5,
+        "mean": 232.675,
+        "stdev": 19.442,
+        "min": 215.302,
+        "max": 265.416,
+        "p50": 226.845,
+        "p95": 265.416,
+        "p99": 265.416
       },
-      "machdive_foveal_cached_frame_age_ms": {
-        "mean": 10.733,
-        "p50": 7.0,
-        "p95": 50.0,
-        "p99": 50.0
+      "idle_ring_memory_mb": {
+        "n": 5,
+        "mean": 0.0,
+        "stdev": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
       },
-      "machdive_foveal_fresh_ms": {
-        "mean": 41.012,
-        "p50": 40.949,
-        "p95": 50.329,
-        "p99": 50.329
-      },
-      "machdive_foveal_cache_hits": 3,
-      "machdive_delta_patch_cached_ms": {
-        "mean": 5.581,
-        "p50": 5.386,
-        "p95": 7.63,
-        "p99": 10.475
-      },
-      "machdive_delta_patch_fresh_ms": {
-        "mean": 5.309,
-        "p50": 5.288,
-        "p95": 5.734,
-        "p99": 5.734
-      },
-      "machdive_full_jpeg_ms": {
-        "mean": 103.883,
-        "p50": 101.06,
-        "p95": 115.557,
-        "p99": 115.557
-      },
-      "machdive_foveal_bytes_mean": 95476,
-      "machdive_delta_patch_bytes_mean": 11852,
-      "machdive_full_jpeg_bytes_mean": 251780,
-      "agent_desktop_screenshot_ms_mean": 455.824,
-      "agent_desktop_screenshot_bytes_mean": 342780
-    },
-    "dispatch_overhead": {
-      "machdive_status_ms": {
-        "mean": 1.683,
-        "p50": 1.583,
-        "p95": 2.404,
-        "p99": 2.414
-      },
-      "machdive_windows_ms": {
-        "mean": 1.862,
-        "p50": 1.762,
-        "p95": 2.549,
-        "p99": 3.418
-      },
-      "machdive_events_ms": {
-        "mean": 2.168,
-        "p50": 1.654,
-        "p95": 2.999,
-        "p99": 13.307
+      "active_ring_memory_mb": {
+        "n": 5,
+        "mean": 7.91,
+        "stdev": 0.0,
+        "min": 7.91,
+        "max": 7.91,
+        "p50": 7.91,
+        "p95": 7.91,
+        "p99": 7.91
       }
     },
-    "payload_compression": {
-      "delta_patch_bytes": 11852,
-      "foveal_bytes": 95476,
-      "baseline_screenshot_bytes": 342780,
-      "foveal_reduction_percent": 72.15,
-      "delta_patch_reduction_percent": 96.54
+    "observe_latency_breakdown": {
+      "telemetry_only_ms": {
+        "n": 30,
+        "mean": 2.361,
+        "stdev": 0.694,
+        "min": 1.792,
+        "max": 5.1,
+        "p50": 2.135,
+        "p95": 4.004,
+        "p99": 5.1
+      },
+      "foveal_cached_ms": {
+        "n": 30,
+        "mean": 34.265,
+        "stdev": 14.602,
+        "min": 2.892,
+        "max": 57.623,
+        "p50": 38.85,
+        "p95": 48.748,
+        "p99": 57.623
+      },
+      "foveal_cached_frame_age_ms": {
+        "n": 30,
+        "mean": 12.7,
+        "stdev": 16.297,
+        "min": 0.0,
+        "max": 51.0,
+        "p50": 7.0,
+        "p95": 49.0,
+        "p99": 51.0
+      },
+      "foveal_cache_hits": "5/30",
+      "foveal_fresh_encode_ms": {
+        "n": 10,
+        "mean": 38.673,
+        "stdev": 2.459,
+        "min": 34.891,
+        "max": 43.012,
+        "p50": 37.868,
+        "p95": 43.012,
+        "p99": 43.012
+      },
+      "delta_patch_cached_ms": {
+        "n": 30,
+        "mean": 5.976,
+        "stdev": 3.689,
+        "min": 2.156,
+        "max": 19.2,
+        "p50": 5.036,
+        "p95": 17.765,
+        "p99": 19.2
+      },
+      "delta_patch_fresh_encode_ms": {
+        "n": 10,
+        "mean": 4.991,
+        "stdev": 0.421,
+        "min": 4.425,
+        "max": 5.622,
+        "p50": 5.09,
+        "p95": 5.622,
+        "p99": 5.622
+      },
+      "full_jpeg_encode_ms": {
+        "n": 5,
+        "mean": 98.113,
+        "stdev": 4.683,
+        "min": 94.125,
+        "max": 105.367,
+        "p50": 96.15,
+        "p95": 105.367,
+        "p99": 105.367
+      },
+      "foveal_bytes_mean": 105879,
+      "delta_patch_bytes_mean": 8915,
+      "full_jpeg_bytes_mean": 338478
     },
     "ws_live_video": {
-      "duration_s": 2.52,
+      "duration_s": 2.5,
       "binary_video_frames": 77,
-      "telemetry_messages": 117,
-      "streamed_fps": 30.61,
-      "avg_frame_bytes": 62619,
+      "telemetry_messages": 118,
+      "streamed_fps": 30.76,
+      "avg_frame_bytes": 82516,
       "dropped_frames": 24,
       "frame_age_ms": {
-        "mean": 47.692,
+        "n": 118,
+        "mean": 48.119,
+        "stdev": 12.297,
+        "min": 6.0,
+        "max": 72.0,
         "p50": 50.0,
-        "p95": 63.0,
-        "p99": 68.0
+        "p95": 65.0,
+        "p99": 71.0
       },
       "stream_encode_ms": {
-        "mean": 27.091,
-        "p50": 26.788,
-        "p95": 32.554,
-        "p99": 34.025
+        "n": 116,
+        "mean": 27.172,
+        "stdev": 2.427,
+        "min": 23.343,
+        "max": 32.944,
+        "p50": 26.468,
+        "p95": 31.815,
+        "p99": 32.944
       }
     },
-    "e2e_live_workflow": {
-      "total_e2e_ms": 820.98,
-      "reflex_triggered": true,
-      "reflex_wait_ms": 236.22,
-      "reflex_reaction_ms": 95.81,
-      "clip_ok": true,
+    "e2e_live_task_x5": {
+      "trials": 5,
+      "successes": 5,
+      "success_rate_pct": 100.0,
+      "total_e2e_ms": {
+        "n": 5,
+        "mean": 1221.784,
+        "stdev": 841.443,
+        "min": 826.266,
+        "max": 2726.603,
+        "p50": 846.147,
+        "p95": 2726.603,
+        "p99": 2726.603
+      },
+      "reflex_wait_ms": {
+        "n": 5,
+        "mean": 192.611,
+        "stdev": 21.64,
+        "min": 175.796,
+        "max": 230.427,
+        "p50": 185.935,
+        "p95": 230.427,
+        "p99": 230.427
+      },
+      "reflex_reaction_ms": {
+        "n": 5,
+        "mean": 119.863,
+        "stdev": 27.767,
+        "min": 94.944,
+        "max": 165.038,
+        "p50": 110.276,
+        "p95": 165.038,
+        "p99": 165.038
+      },
+      "clip_encode_ms": {
+        "n": 5,
+        "mean": 381.879,
+        "stdev": 12.172,
+        "min": 365.107,
+        "max": 394.994,
+        "p50": 380.01,
+        "p95": 394.994,
+        "p99": 394.994
+      },
       "clip_encoder": "h264_nvenc",
-      "clip_resolution": "960x540",
-      "clip_source_resolution": "1920x1080",
-      "clip_redacted_frames": 0,
-      "clip_bytes": 163775,
-      "clip_encode_ms": 393.3,
-      "ffprobe_verified": true
+      "clip_resolution": "960x540"
     }
   }
 }

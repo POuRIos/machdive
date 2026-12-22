@@ -1,6 +1,77 @@
+//! Experimental non-60-FPS Linux backend.
+//!
+//! Captures directly to RAM via stdout pipes (`grim -t png -` or `import -window root png:-`).
+//! Only when falling back to `scrot` does it create a unique `0600` file inside `~/.machdive/tmp`
+//! which is overwritten with zeros and unlinked immediately upon drop.
+
 use crate::platform::{A11yBackend, CaptureBackend, CaptureOutcome, InputBackend};
 use machdive_core::protocol::{DisplayInfo, UiElement, WindowInfo};
+use machdive_core::security::zeroize_bytes;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
+
+struct SecureTempGuard(PathBuf);
+
+impl Drop for SecureTempGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::metadata(&self.0) {
+            let len = meta.len().min(64 * 1024 * 1024) as usize;
+            if len > 0 {
+                if let Ok(mut f) = OpenOptions::new().write(true).open(&self.0) {
+                    let mut zeros = vec![0u8; len.min(64 * 1024)];
+                    let mut rem = len;
+                    while rem > 0 {
+                        let chunk = rem.min(zeros.len());
+                        if f.write_all(&zeros[..chunk]).is_err() {
+                            break;
+                        }
+                        rem -= chunk;
+                    }
+                    zeroize_bytes(&mut zeros);
+                }
+            }
+        }
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn private_tmp_file() -> Result<SecureTempGuard, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = home.join(".machdive").join("tmp");
+    fs::create_dir_all(&dir).map_err(|e| format!("create private tmp dir: {e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let p = dir.join(format!("cap_{}.png", uuid::Uuid::new_v4().simple()));
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&p)
+        .map_err(|e| format!("create private tmp file: {e}"))?;
+    drop(f);
+    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    Ok(SecureTempGuard(p))
+}
+
+fn decode_png_to_bgra(mut png_bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = image::load_from_memory(&png_bytes)
+        .map_err(|e| format!("decode linux screenshot: {e}"))?
+        .to_rgba8();
+    zeroize_bytes(&mut png_bytes);
+    let w = img.width();
+    let h = img.height();
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in img.pixels() {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(px[3]);
+    }
+    Ok((w, h, bgra))
+}
 
 pub struct LinuxCapturer {
     width: u32,
@@ -18,7 +89,7 @@ impl LinuxCapturer {
 
 impl CaptureBackend for LinuxCapturer {
     fn backend_name(&self) -> &'static str {
-        "linux_display"
+        "linux_experimental_pipe"
     }
 
     fn dimensions(&self) -> (u32, u32) {
@@ -26,31 +97,51 @@ impl CaptureBackend for LinuxCapturer {
     }
 
     fn capture_frame(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, String> {
-        let tmp = std::env::temp_dir().join("machdive_linux_cap.png");
-        let path_str = tmp.to_str().unwrap_or("/tmp/machdive_linux_cap.png");
-        let ok = Command::new("grim").arg(path_str).status().map(|s| s.success()).unwrap_or(false)
-            || Command::new("scrot").args(["-o", path_str]).status().map(|s| s.success()).unwrap_or(false)
-            || Command::new("import").args(["-window", "root", path_str]).status().map(|s| s.success()).unwrap_or(false);
-        if !ok {
-            return Err("No Linux capture tool found (grim, scrot, or imagemagick import)".to_string());
-        }
-        let img = image::open(&tmp)
-            .map_err(|e| format!("decode linux screenshot: {e}"))?
-            .to_rgba8();
-        self.width = img.width();
-        self.height = img.height();
-        let mut bgra = Vec::with_capacity((self.width * self.height * 4) as usize);
-        for px in img.pixels() {
-            bgra.push(px[2]);
-            bgra.push(px[1]);
-            bgra.push(px[0]);
-            bgra.push(px[3]);
-        }
+        // Primary: direct RAM pipe via grim (Wayland) or imagemagick import (X11) — zero disk writes.
+        let piped_bytes = Command::new("grim")
+            .args(["-t", "png", "-"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .map(|o| o.stdout)
+            .or_else(|| {
+                Command::new("import")
+                    .args(["-window", "root", "png:-"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success() && !o.stdout.is_empty())
+                    .map(|o| o.stdout)
+            });
+
+        let raw_png = if let Some(bytes) = piped_bytes {
+            bytes
+        } else {
+            // Fallback: scrot into unique 0600 temp file under ~/.machdive/tmp, wiped on drop.
+            let tmp = private_tmp_file()?;
+            let path_str = tmp
+                .0
+                .to_str()
+                .ok_or_else(|| "invalid temp path encoding".to_string())?;
+            let status = Command::new("scrot")
+                .args(["-o", path_str])
+                .status()
+                .map_err(|_| {
+                    "No Linux capture tool found (grim, imagemagick import, or scrot)".to_string()
+                })?;
+            if !status.success() {
+                return Err("scrot capture failed".to_string());
+            }
+            fs::read(&tmp.0).map_err(|e| format!("read scrot temp capture: {e}"))?
+        };
+
+        let (w, h, bgra) = decode_png_to_bgra(raw_png)?;
+        self.width = w;
+        self.height = h;
         Ok(CaptureOutcome::Frame {
-            width: self.width,
-            height: self.height,
+            width: w,
+            height: h,
             bgra,
-            backend: "linux_display",
+            backend: "linux_experimental_pipe",
         })
     }
 }
@@ -71,7 +162,9 @@ impl InputBackend for LinuxInput {
         false
     }
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {
-        let _ = Command::new("xdotool").args(["mousemove", &x.to_string(), &y.to_string()]).status();
+        let _ = Command::new("xdotool")
+            .args(["mousemove", &x.to_string(), &y.to_string()])
+            .status();
         Ok(())
     }
     fn mouse_button(&self, _x: i32, _y: i32, _button: &str, _down: bool) -> Result<(), String> {
@@ -90,7 +183,9 @@ impl InputBackend for LinuxInput {
         Ok(())
     }
     fn type_text(&self, text: &str) -> Result<(), String> {
-        let _ = Command::new("xdotool").args(["type", "--delay", "5", text]).status();
+        let _ = Command::new("xdotool")
+            .args(["type", "--delay", "5", text])
+            .status();
         Ok(())
     }
     fn press_combo(&self, combo: &str) -> Result<(), String> {
@@ -101,11 +196,13 @@ impl InputBackend for LinuxInput {
         Ok(())
     }
     fn get_clipboard_text(&self) -> Result<String, String> {
-        let out = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output().map_err(|e| e.to_string())?;
+        let out = Command::new("xclip")
+            .args(["-o", "-selection", "clipboard"])
+            .output()
+            .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
     fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
-        use std::io::Write;
         let mut child = Command::new("xclip")
             .args(["-selection", "clipboard"])
             .stdin(std::process::Stdio::piped())
