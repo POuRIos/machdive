@@ -1,4 +1,4 @@
-"""End-to-end live integration tests for MachDive v3.1.0 Sentinel Hardened daemon, SDK, WS, and 11 MCP tools."""
+"""End-to-end live integration tests for MachDive v3.1.1 Sentinel Hardened daemon, SDK, WS, and 11 MCP tools."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class TestMachDiveLive(unittest.TestCase):
     def test_status_and_windows(self) -> None:
         st = self.client.status()
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "3.1.0")
+        self.assertEqual(st["version"], "3.1.1")
         self.assertGreater(st["screen_width"], 0)
         self.assertGreater(st["screen_height"], 0)
         self.assertGreaterEqual(st["ring_len"], 1)
@@ -162,7 +162,7 @@ class TestMachDiveLive(unittest.TestCase):
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "machdive")
-        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "3.1.0")
+        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "3.1.1")
         tools = lines[1]["result"]["tools"]
         self.assertEqual(len(tools), 11)
         self.assertNotIn("allow_destructive", json.dumps(tools))

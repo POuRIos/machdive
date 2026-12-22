@@ -1,4 +1,4 @@
-"""Hardened pure-Python fallback daemon with v3.1.0 security parity."""
+"""Hardened pure-Python fallback daemon with v3.1.1 security parity."""
 
 from __future__ import annotations
 
@@ -113,7 +113,18 @@ def _preview_action_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 sensitive = True
         elif op == "key_up":
             held.discard(_canonical_key(str(st.get("key", ""))))
-        summary = f"{op} {json.dumps(details, ensure_ascii=False)}" if details else op
+        if op in ("type", "paste"):
+            text = str(details.get("text", ""))
+            details["text"] = text
+            details["text_len"] = len(text)
+            details["text_bytes"] = len(text.encode("utf-8"))
+            details["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            details["truncated"] = False
+            excerpt = text if len(text) <= 80 else f"{text[:80]}... ({len(text)} chars)"
+            extra = {k: v for k, v in details.items() if k not in ("text", "text_sha256")}
+            summary = f"{op} text={excerpt!r} {json.dumps(extra, ensure_ascii=False)}"
+        else:
+            summary = f"{op} {json.dumps(details, ensure_ascii=False)}" if details else op
         previews.append({
             "index": idx,
             "op": op,
@@ -387,7 +398,7 @@ def main() -> None:
             if path == "/status":
                 self._send_json(200, {
                     "ok": True,
-                    "version": "3.1.0-py",
+                    "version": "3.1.1-py",
                     "pid": os.getpid(),
                     "port": state.port,
                     "uptime_seconds": time.monotonic() - state.started_at,
@@ -557,6 +568,9 @@ def main() -> None:
                     self._send_json(404, {"ok": False, "error": "Approval request not found or expired"})
                     return
                 if approve:
+                    if any(bool(p.get("details", {}).get("truncated", False)) for p in rec["steps_preview"]):
+                        self._send_json(422, {"ok": False, "error": "Cannot approve an action batch with a truncated preview"})
+                        return
                     rec["state"] = "approved"
                     rec["token"] = secrets.token_hex(32)
                     rec["expires"] = time.monotonic() + 60

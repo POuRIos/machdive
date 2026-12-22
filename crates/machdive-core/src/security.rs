@@ -34,16 +34,21 @@ pub fn zeroize_string(s: &mut String) {
     s.zeroize();
 }
 
-/// Deterministic SHA-256 hex digest binding a human approval token to the exact action batch.
-pub fn steps_fingerprint(steps: &[ActionStep]) -> String {
-    let serialized = serde_json::to_vec(steps).unwrap_or_default();
-    let digest = Sha256::digest(&serialized);
+/// Returns lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Deterministic SHA-256 hex digest binding a human approval token to the exact action batch.
+pub fn steps_fingerprint(steps: &[ActionStep]) -> String {
+    let serialized = serde_json::to_vec(steps).unwrap_or_default();
+    sha256_hex(&serialized)
 }
 
 /// Least-privilege access roles enforced on HTTP, WebSocket, and MCP endpoints.
@@ -549,6 +554,15 @@ impl ApprovalStore {
             return Err(format!("Approval request already in state {:?}", rec.state));
         }
         if approve {
+            let has_truncated = rec.steps_preview.iter().any(|p| {
+                p.details
+                    .get("truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+            if has_truncated {
+                return Err("Cannot approve an action batch with a truncated preview".to_string());
+            }
             rec.state = ApprovalState::Approved;
             rec.expires_at = now + Duration::from_secs(60);
             rec.token = Some(Zeroizing::new(new_token));
@@ -1325,5 +1339,45 @@ mod tests {
             .check_launch(&fake_bin.to_string_lossy(), Role::Operator, false)
             .is_err());
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn approval_store_rejects_truncated_preview() {
+        let store = ApprovalStore::new();
+        let truncated_preview = vec![ApprovalStepPreview {
+            index: 0,
+            op: "paste".to_string(),
+            sensitive: true,
+            summary: "paste truncated".to_string(),
+            details: serde_json::json!({
+                "text": "partial...",
+                "text_len": 5000,
+                "truncated": true
+            }),
+        }];
+        store
+            .request(
+                "req_trunc".to_string(),
+                sha256_hex(b"steps"),
+                "paste truncated".to_string(),
+                "unit test".to_string(),
+                truncated_preview,
+                60,
+            )
+            .unwrap();
+
+        let err = store
+            .decide("req_trunc", true, "tok_should_not_issue".to_string())
+            .unwrap_err();
+        assert!(err.contains("truncated"));
+
+        // Must stay Pending after rejected approval attempt, and Deny must still succeed.
+        let st = store.status("req_trunc").unwrap();
+        assert_eq!(st.state, ApprovalState::Pending);
+        assert!(st.approval_token.is_none());
+
+        let denied = store.decide("req_trunc", false, String::new()).unwrap();
+        assert_eq!(denied.state, ApprovalState::Denied);
+        assert!(denied.approval_token.is_none());
     }
 }

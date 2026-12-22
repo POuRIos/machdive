@@ -139,10 +139,32 @@ class TestFallbackDaemonParity(unittest.TestCase):
         code, ref_res = self._req("POST", "/session/refresh", {}, {"refresh_token": self.ref_tok})
         self.assertEqual(code, 200)
         self.assertNotIn("admin_token", ref_res)
+        self.__class__.obs_tok = ref_res["observer_token"]
+        self.__class__.op_tok = ref_res["operator_token"]
+        self.__class__.ref_tok = ref_res["refresh_token"]
         new_op = ref_res["operator_token"]
         code, st = self._req("GET", "/status", {"Authorization": f"Bearer {new_op}"})
         self.assertEqual(code, 200)
         self.assertTrue(st["ok"])
+
+    def test_07_long_paste_preview_untruncated(self) -> None:
+        import hashlib
+
+        payload = ("PARITY_LONG_TEXT_" * 250)[:4000]
+        self.assertEqual(len(payload), 4000)
+        steps = [{"op": "paste", "text": payload, "enter": False}]
+        code, req_res = self._req(
+            "POST",
+            "/approval/request",
+            {"Authorization": f"Bearer {self.op_tok}"},
+            {"steps": steps, "reason": "long paste parity"},
+        )
+        self.assertEqual(code, 200)
+        p0 = req_res["approval"]["steps_preview"][0]
+        self.assertEqual(p0["details"]["text"], payload)
+        self.assertEqual(p0["details"]["text_len"], 4000)
+        self.assertEqual(p0["details"]["truncated"], False)
+        self.assertEqual(p0["details"]["text_sha256"], hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
 
 if __name__ == "__main__":

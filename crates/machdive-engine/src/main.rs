@@ -96,12 +96,13 @@ COMMANDS:
                     --token-ttl-secs 28800 --max-session-secs 604800
                     --ring-frames 60 --ring-max-mb 512
                     --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
-                    --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path>
+                    --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path> --strict-audit
                     --print-admin-token --clip-retention-secs 3600
                     --allow-arbitrary-clip-paths
   mcp      Run stdio MCP JSON-RPC 2.0 server (11 tools, lazy capture + auto-idle stop)
            Options: --fps 60 --role operator --idle-stop-secs 20 --wgc-border hide|show
                     --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
+                    --audit-log <path> --strict-audit
   doctor   Verify GPU capture backend, hardware hooks, desktop lock state, DPI, FFmpeg
            Options: --wgc-border hide|show
   bench    Run native Rust 60-frame capture + ingress redaction + 16x16 tile diff benchmark
@@ -410,6 +411,10 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let privacy_mode = parse_privacy_mode(args);
     let privacy_allowlist = parse_csv_arg(args, "--privacy-allowlist");
     let audit_log_path = get_arg(args, "--audit-log").map(std::path::PathBuf::from);
+    let strict_audit = has_flag(args, "--strict-audit");
+    if strict_audit && audit_log_path.is_none() {
+        return Err("--strict-audit requires --audit-log <path>".to_string());
+    }
     let print_admin_token = has_flag(args, "--print-admin-token");
     let clip_retention_secs: u64 = get_arg(args, "--clip-retention-secs")
         .and_then(|s| s.parse().ok())
@@ -433,6 +438,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         privacy_mode,
         privacy_allowlist,
         audit_log_path,
+        strict_audit,
         print_admin_token,
         clip_retention_secs,
         allow_arbitrary_clip_paths,
@@ -453,6 +459,8 @@ fn make_embedded_state(
     initial_border_hidden: bool,
     privacy_mode: PrivacyMode,
     privacy_allowlist: Vec<String>,
+    audit_log_path: Option<std::path::PathBuf>,
+    strict_audit: bool,
 ) -> AppState {
     let clips_dir = managed_clips_dir();
     let _ = std::fs::create_dir_all(&clips_dir);
@@ -462,6 +470,9 @@ fn make_embedded_state(
         privacy_mode,
         privacy_allowlist,
     ));
+    let audit = Arc::new(AuditLog::new(512, audit_log_path));
+    let init_sink = audit.sink_status();
+    safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
     safety.set_hardware_hooks_status(
         input.hardware_hooks_active(),
         input.hardware_hooks_degraded(),
@@ -481,7 +492,8 @@ fn make_embedded_state(
             86_400,
         )),
         approvals: Arc::new(ApprovalStore::new()),
-        audit: Arc::new(AuditLog::default()),
+        audit,
+        strict_audit,
         limiter: Arc::new(TokenBucketLimiter::new()),
         launch_policy: Arc::new(LaunchPolicy::new(Vec::new())),
         target_fps: fps,
@@ -540,6 +552,11 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let hide_wgc_border = parse_hide_wgc_border(args);
     let privacy_mode = parse_privacy_mode(args);
     let privacy_allowlist = parse_csv_arg(args, "--privacy-allowlist");
+    let audit_log_path = get_arg(args, "--audit-log").map(std::path::PathBuf::from);
+    let strict_audit = has_flag(args, "--strict-audit");
+    if strict_audit && audit_log_path.is_none() {
+        return Err("--strict-audit requires --audit-log <path>".to_string());
+    }
     let capture_opts = CaptureOptions {
         display_index: 0,
         hide_wgc_border,
@@ -566,6 +583,8 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
         initial_border_hidden,
         privacy_mode,
         privacy_allowlist,
+        audit_log_path,
+        strict_audit,
     ));
 
     let windows_init = {
@@ -684,6 +703,8 @@ fn make_oneshot_state() -> Result<AppState, String> {
         border_hidden,
         PrivacyMode::Blocklist,
         Vec::new(),
+        None,
+        false,
     );
     let windows = st.a11y.list_windows();
     {
@@ -937,7 +958,19 @@ fn cmd_approve_client(args: &[String]) -> Result<(), String> {
                         st["summary"].as_str().unwrap_or("")
                     );
                     if !st["details"].is_null() {
-                        eprintln!("     details: {}", st["details"]);
+                        if let Some(full_text) = st["details"]["text"].as_str() {
+                            let len = st["details"]["text_len"].as_u64().unwrap_or(0);
+                            let sha = st["details"]["text_sha256"].as_str().unwrap_or("");
+                            eprintln!("     text_len={len} text_sha256={sha}");
+                            eprintln!("     text: {full_text}");
+                        } else {
+                            eprintln!("     details: {}", st["details"]);
+                        }
+                    }
+                    if approve && st["details"]["truncated"].as_bool() == Some(true) {
+                        return Err(
+                            "Refusing to approve action batch with a truncated preview".to_string()
+                        );
                     }
                 }
             }

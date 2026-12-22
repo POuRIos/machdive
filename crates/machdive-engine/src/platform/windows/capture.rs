@@ -54,6 +54,7 @@ struct WgcState {
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
     staging: ID3D11Texture2D,
+    hmon: HMONITOR,
     width: u32,
     height: u32,
     origin_x: i32,
@@ -73,6 +74,7 @@ struct DxgiState {
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    hmon: HMONITOR,
     width: u32,
     height: u32,
     origin_x: i32,
@@ -83,6 +85,7 @@ struct GdiState {
     mem_dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u8,
+    hmon: Option<HMONITOR>,
     width: u32,
     height: u32,
     origin_x: i32,
@@ -269,8 +272,23 @@ impl CaptureBackend for WindowsCapturer {
         if self.gdi.is_none() {
             self.gdi = Some(GdiState::new(self.display_index)?);
         }
-        if let Some(gdi) = self.gdi.as_mut() {
-            let bgra = gdi.capture(reuse.take())?;
+        let gdi_res = match self.gdi.as_mut() {
+            Some(gdi) => gdi.capture(reuse.take()),
+            None => return Err("No Windows capture backend available".to_string()),
+        };
+        let bgra = match gdi_res {
+            Ok(b) => b,
+            Err(_) => {
+                // Rebuild GDI DIBSection once on monitor topology/DPI change.
+                self.gdi = Some(GdiState::new(self.display_index)?);
+                let gdi = self
+                    .gdi
+                    .as_mut()
+                    .ok_or_else(|| "No Windows capture backend available".to_string())?;
+                gdi.capture(reuse.take())?
+            }
+        };
+        if let Some(gdi) = self.gdi.as_ref() {
             self.width = gdi.width;
             self.height = gdi.height;
             self.origin_x = gdi.origin_x;
@@ -417,6 +435,7 @@ impl WgcState {
                 session,
                 _item: item,
                 staging,
+                hmon,
                 width,
                 height,
                 origin_x,
@@ -431,6 +450,22 @@ impl WgcState {
         timeout_ms: u32,
         reuse: Option<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>, String> {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `mi` is initialized with `cbSize`; `self.hmon` is checked via return value.
+        if !unsafe { GetMonitorInfoW(self.hmon, &mut mi).as_bool() } {
+            return Err("WGC monitor disconnected or invalidated".to_string());
+        }
+        let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+        let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+        if (mon_w > 0 && mon_w != self.width) || (mon_h > 0 && mon_h != self.height) {
+            return Err("WGC monitor dimensions or DPI changed".to_string());
+        }
+        self.origin_x = mi.rcMonitor.left;
+        self.origin_y = mi.rcMonitor.top;
+
         if let Ok(sz) = self._item.Size() {
             if sz.Width > 0
                 && sz.Height > 0
@@ -578,6 +613,7 @@ impl DxgiState {
                         context,
                         dupl,
                         staging,
+                        hmon: desc.Monitor,
                         width,
                         height,
                         origin_x,
@@ -590,6 +626,22 @@ impl DxgiState {
     }
 
     fn acquire(&mut self, timeout_ms: u32, reuse: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, i32> {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `mi` is initialized with `cbSize`; return value guards stale/disconnected handles.
+        if !unsafe { GetMonitorInfoW(self.hmon, &mut mi).as_bool() } {
+            return Err(DXGI_ERROR_ACCESS_LOST.0);
+        }
+        let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+        let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+        if (mon_w > 0 && mon_w != self.width) || (mon_h > 0 && mon_h != self.height) {
+            return Err(DXGI_ERROR_ACCESS_LOST.0);
+        }
+        self.origin_x = mi.rcMonitor.left;
+        self.origin_y = mi.rcMonitor.top;
+
         // SAFETY: Acquires the next DXGI duplication frame, copies into the owned staging
         // texture, copies rows respecting `RowPitch`, unmaps, and releases the DXGI frame.
         unsafe {
@@ -656,7 +708,7 @@ impl GdiState {
         // SAFETY: Creates a memory DC and top-down 32-bit DIBSection matching the selected
         // display monitor; always releases the screen DC and cleans up handles on error or Drop.
         unsafe {
-            let mut rects: Vec<(i32, i32, u32, u32)> = Vec::new();
+            let mut rects: Vec<(Option<HMONITOR>, i32, i32, u32, u32)> = Vec::new();
             unsafe extern "system" fn mon_rect_cb(
                 hmon: HMONITOR,
                 _hdc: HDC,
@@ -664,7 +716,8 @@ impl GdiState {
                 data: LPARAM,
             ) -> BOOL {
                 // SAFETY: `data` points to stack-local `Vec` alive during EnumDisplayMonitors.
-                let list = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, u32, u32)>) };
+                let list =
+                    unsafe { &mut *(data.0 as *mut Vec<(Option<HMONITOR>, i32, i32, u32, u32)>) };
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -673,6 +726,7 @@ impl GdiState {
                 if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
                     let r = mi.rcMonitor;
                     list.push((
+                        Some(hmon),
                         r.left,
                         r.top,
                         (r.right - r.left).max(1) as u32,
@@ -685,14 +739,15 @@ impl GdiState {
                 None,
                 None,
                 Some(mon_rect_cb),
-                LPARAM(&mut rects as *mut Vec<(i32, i32, u32, u32)> as isize),
+                LPARAM(&mut rects as *mut Vec<(Option<HMONITOR>, i32, i32, u32, u32)> as isize),
             );
-            let (origin_x, origin_y, width, height) = rects
+            let (hmon, origin_x, origin_y, width, height) = rects
                 .get(target_display)
                 .or_else(|| rects.first())
                 .copied()
                 .unwrap_or_else(|| {
                     (
+                        None,
                         0,
                         0,
                         GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
@@ -737,6 +792,7 @@ impl GdiState {
                 mem_dc,
                 bitmap,
                 bits: bits as *mut u8,
+                hmon,
                 width,
                 height,
                 origin_x,
@@ -746,6 +802,23 @@ impl GdiState {
     }
 
     fn capture(&mut self, reuse: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+        if let Some(hm) = self.hmon {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `mi` is initialized with `cbSize`; invalid monitor handles trigger rebuild.
+            if !unsafe { GetMonitorInfoW(hm, &mut mi).as_bool() } {
+                return Err("GDI monitor disconnected or invalidated".to_string());
+            }
+            let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+            let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+            if (mon_w > 0 && mon_w != self.width) || (mon_h > 0 && mon_h != self.height) {
+                return Err("GDI monitor topology changed".to_string());
+            }
+            self.origin_x = mi.rcMonitor.left;
+            self.origin_y = mi.rcMonitor.top;
+        }
         // SAFETY: `self.bits` points to `width * height * 4` valid bytes owned by `self.bitmap`.
         unsafe {
             let screen_dc = GetDC(None);

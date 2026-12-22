@@ -1,4 +1,4 @@
-//! Secure session file handling for MachDive v3.1.0.
+//! Secure session file handling for MachDive v3.1.1.
 //!
 //! Security invariants:
 //! - `admin_token` is NEVER written to `~/.machdive/session.json`.

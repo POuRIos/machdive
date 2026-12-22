@@ -18,6 +18,7 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement, TreeScope_Children,
     UIA_ControlTypePropertyId, UIA_NamePropertyId,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
@@ -71,6 +72,17 @@ impl A11yBackend for WindowsA11y {
                     .position(|&c| c == 0)
                     .unwrap_or(mi.szDevice.len());
                 let name = String::from_utf16_lossy(&mi.szDevice[..end]);
+                let mut dpi_x = 96u32;
+                let mut dpi_y = 96u32;
+                // SAFETY: `hmon` is supplied by EnumDisplayMonitors and pointers reference stack locals.
+                let scale_factor = if unsafe {
+                    GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                } && dpi_x > 0
+                {
+                    (dpi_x as f32 / 96.0).clamp(0.5, 4.0)
+                } else {
+                    1.0
+                };
                 list.push(DisplayInfo {
                     index: list.len(),
                     name,
@@ -78,7 +90,7 @@ impl A11yBackend for WindowsA11y {
                     height: h,
                     origin_x: r.left,
                     origin_y: r.top,
-                    scale_factor: 1.0,
+                    scale_factor,
                     is_primary: (mi.monitorInfo.dwFlags & 1) != 0,
                 });
             }

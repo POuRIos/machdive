@@ -6,7 +6,7 @@ use machdive_core::protocol::{
     WatchEvent, WatchRequest,
 };
 use machdive_core::safety::SafetyGuard;
-use machdive_core::security::{steps_fingerprint, ApprovalStepPreview, Role};
+use machdive_core::security::{sha256_hex, steps_fingerprint, ApprovalStepPreview, Role};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -46,17 +46,21 @@ fn validate_coord(x: i32, y: i32, bounds: Rect) -> Result<(), String> {
     Ok(())
 }
 
-/// Error distinguishing RBAC/approval denial (HTTP 403) from malformed input (HTTP 400).
+/// Error distinguishing RBAC/approval denial (HTTP 403), strict-audit fail-closed (HTTP 503),
+/// and malformed input (HTTP 400).
 #[derive(Debug, Clone)]
 pub enum ActValidationError {
     Forbidden(String),
     BadRequest(String),
+    ServiceUnavailable(String),
 }
 
 impl ActValidationError {
     pub fn into_message(self) -> String {
         match self {
-            ActValidationError::Forbidden(m) | ActValidationError::BadRequest(m) => m,
+            ActValidationError::Forbidden(m)
+            | ActValidationError::BadRequest(m)
+            | ActValidationError::ServiceUnavailable(m) => m,
         }
     }
 }
@@ -110,6 +114,15 @@ pub fn validate_batch_steps(
         .steps
         .iter()
         .any(|s| matches!(s, ActionStep::Launch { .. }));
+
+    if state.strict_audit && (has_destructive || has_launch) {
+        let sink = state.audit.sink_status();
+        if !sink.configured || sink.degraded {
+            return Err(ActValidationError::ServiceUnavailable(
+                "Blocked by --strict-audit: persistent audit sink is degraded".to_string(),
+            ));
+        }
+    }
 
     // Determine whether destructive / non-allowlisted actions are authorized out-of-band.
     let destructive_authorized = if role == Role::Admin && req.allow_destructive {
@@ -708,12 +721,13 @@ async fn execute_single_step(
     }
 }
 
-fn truncate_preview_text(raw: &str, max_chars: usize) -> (String, usize, bool) {
+fn summary_excerpt(raw: &str, max_chars: usize) -> String {
     let total = raw.chars().count();
     if total <= max_chars {
-        (raw.to_string(), total, false)
+        raw.to_string()
     } else {
-        (raw.chars().take(max_chars).collect(), total, true)
+        let head: String = raw.chars().take(max_chars).collect();
+        format!("{head}... ({total} chars)")
     }
 }
 
@@ -815,14 +829,19 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                 serde_json::json!({ "x": x, "y": y, "delta": delta }),
             ),
             ActionStep::Type { text, enter } => {
-                let (shown, text_len, truncated) = truncate_preview_text(text, 2048);
+                let text_len = text.chars().count();
+                let text_bytes = text.len();
+                let text_sha256 = sha256_hex(text.as_bytes());
+                let excerpt = summary_excerpt(text, 80);
                 (
                     true,
-                    format!("type text={shown:?} enter={enter}"),
+                    format!("type text={excerpt:?} enter={enter}"),
                     serde_json::json!({
-                        "text": shown,
+                        "text": text,
                         "text_len": text_len,
-                        "truncated": truncated,
+                        "text_bytes": text_bytes,
+                        "text_sha256": text_sha256,
+                        "truncated": false,
                         "enter": enter
                     }),
                 )
@@ -832,14 +851,19 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                 enter,
                 restore_clipboard,
             } => {
-                let (shown, text_len, truncated) = truncate_preview_text(text, 2048);
+                let text_len = text.chars().count();
+                let text_bytes = text.len();
+                let text_sha256 = sha256_hex(text.as_bytes());
+                let excerpt = summary_excerpt(text, 80);
                 (
                     true,
-                    format!("paste text={shown:?} enter={enter}"),
+                    format!("paste text={excerpt:?} enter={enter}"),
                     serde_json::json!({
-                        "text": shown,
+                        "text": text,
                         "text_len": text_len,
-                        "truncated": truncated,
+                        "text_bytes": text_bytes,
+                        "text_sha256": text_sha256,
+                        "truncated": false,
                         "enter": enter,
                         "restore_clipboard": restore_clipboard
                     }),
@@ -982,4 +1006,53 @@ fn is_mutating_step(step: &ActionStep) -> bool {
             | ActionStep::HudAnnotate { .. }
             | ActionStep::HudClear
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_preserves_full_untruncated_type_and_paste_payloads() {
+        let long_paste: String = (0..5000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let long_type: String = (0..3000)
+            .map(|i| char::from(b'A' + (i % 26) as u8))
+            .collect();
+        let steps = vec![
+            ActionStep::Paste {
+                text: long_paste.clone(),
+                enter: false,
+                restore_clipboard: true,
+            },
+            ActionStep::Type {
+                text: long_type.clone(),
+                enter: true,
+            },
+        ];
+
+        let previews = preview_action_steps(&steps);
+        assert_eq!(previews.len(), 2);
+
+        let p0 = &previews[0];
+        assert!(p0.sensitive);
+        assert_eq!(p0.details["text"].as_str(), Some(long_paste.as_str()));
+        assert_eq!(p0.details["text_len"].as_u64(), Some(5000));
+        assert_eq!(p0.details["text_bytes"].as_u64(), Some(5000));
+        assert_eq!(p0.details["truncated"].as_bool(), Some(false));
+        let h0 = p0.details["text_sha256"].as_str().unwrap();
+        assert_eq!(h0.len(), 64);
+        assert_eq!(h0, sha256_hex(long_paste.as_bytes()));
+
+        let p1 = &previews[1];
+        assert!(p1.sensitive);
+        assert_eq!(p1.details["text"].as_str(), Some(long_type.as_str()));
+        assert_eq!(p1.details["text_len"].as_u64(), Some(3000));
+        assert_eq!(p1.details["text_bytes"].as_u64(), Some(3000));
+        assert_eq!(p1.details["truncated"].as_bool(), Some(false));
+        let h1 = p1.details["text_sha256"].as_str().unwrap();
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, sha256_hex(long_type.as_bytes()));
+    }
 }

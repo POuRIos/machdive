@@ -1,4 +1,4 @@
-"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.0.0 (Sentinel)."""
+"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.1.1 (Sentinel Hardened)."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def draw_gradient_bg(w: int, h: int) -> Image.Image:
 def draw_pill(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, border: tuple[int, int, int], font: ImageFont.ImageFont) -> int:
     bbox = draw.textbbox((0, 0), text, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    pad_x, pad_y = 18, 9
+    pad_x, pad_y = 15, 9
     w, h = tw + pad_x * 2, th + pad_y * 2
     draw.rounded_rectangle([x, y, x + w, y + h], radius=18, fill=(14, 22, 36), outline=border, width=2)
     draw.text((x + pad_x, y + pad_y - 2), text, fill=(226, 232, 240), font=font)
@@ -55,21 +55,22 @@ def make_hero(v3: dict) -> None:
     f_title = load_font(76, bold=True)
     f_sub = load_font(28)
     f_mono = load_font(20, bold=True, mono=True)
-    f_pill = load_font(20, bold=True)
+    f_pill = load_font(18, bold=True)
     f_val = load_font(38, bold=True, mono=True)
     f_lbl = load_font(16)
 
-    draw.text((88, 70), "MACHDIVE v3.0 SENTINEL  •  HARDENED LIVE-VIDEO DESKTOP VISION & CONTROL", fill=(0, 229, 255), font=f_mono)
-    draw.text((84, 114), "MachDive 3.0", fill=(248, 250, 252), font=f_title)
-    draw.text((88, 212), "Lazy on-demand 60 FPS WGC capture, out-of-band Admin isolation, hardware LL hooks,", fill=(148, 163, 184), font=f_sub)
-    draw.text((88, 252), "human approval tokens, 11 universal MCP tools, and multi-run verified benchmarks.", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 70), "MACHDIVE v3.1.1 SENTINEL HARDENED  •  LIVE-VIDEO DESKTOP VISION & CONTROL", fill=(0, 229, 255), font=f_mono)
+    draw.text((84, 114), "MachDive 3.1.1", fill=(248, 250, 252), font=f_title)
+    draw.text((88, 212), "Lazy 60 FPS WGC capture, multi-monitor DPI privacy redaction, hardware LL hooks,", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 252), "untruncated SHA-256 approvals, --strict-audit, 11 MCP tools & SLSA immutable releases.", fill=(148, 163, 184), font=f_sub)
 
     px = 88
     for label, col in [
         ("Lazy WGC 60 FPS", (0, 229, 255)),
-        ("0 MB Idle RAM", (16, 185, 129)),
-        ("Hardware LL Hooks", (56, 189, 248)),
-        ("OOB Approvals", (245, 158, 11)),
+        ("Multi-Monitor DPI", (16, 185, 129)),
+        ("Untruncated Approvals", (245, 158, 11)),
+        ("--strict-audit", (244, 63, 94)),
+        ("SLSA Immutable", (56, 189, 248)),
         ("11 MCP Tools", (168, 85, 247)),
     ]:
         px = draw_pill(draw, px, 326, label, col, f_pill)
@@ -81,7 +82,7 @@ def make_hero(v3: dict) -> None:
 
     cards = [
         (f"{nat['avg_capture_ms']['mean']:.2f} ms", "WGC Capture (5x60f mean)", (0, 229, 255)),
-        (f"{obs['delta_patch_cached_ms']['mean']:.2f} ms", "DeltaPatch RAM Cache Read", (16, 185, 129)),
+        (f"{obs['delta_patch_cached_ms']['mean']:.2f} ms", "DeltaPatch Default (q=78)", (16, 185, 129)),
         (f"{idle['idle_ring_memory_mb']['mean']:.1f} MB", "Idle Ring Memory (zeroized)", (56, 189, 248)),
         (f"{e2e['successes']}/{e2e['trials']}", "E2E Live GUI Task Success", (245, 158, 11)),
     ]
@@ -106,14 +107,14 @@ def make_architecture() -> None:
     f_b = load_font(17)
     f_mono = load_font(16, bold=True, mono=True)
 
-    draw.text((72, 42), "MachDive v3.0.0 Sentinel Architecture", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 90), "Lazy on-demand WGC -> Ingress privacy mask -> Zeroized RAM ring -> Hardened ReflexBus & 11 MCP tools", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 42), "MachDive v3.1.1 Sentinel Hardened Architecture", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 90), "Lazy WGC + live monitor DPI -> Multi-monitor ingress privacy -> Zeroized RAM ring -> Hardened ReflexBus & 11 MCP tools", fill=(148, 163, 184), font=f_sub)
 
     top = [
-        (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nWakes on demand via Lease\nAuto-stop & border hide\nDXGI / GDI fallbacks", (0, 229, 255)),
-        (452, 160, 330, 210, "2. Ingress Privacy", "27-keyword blocklist\nOpt-in allowlist mode\n16px drag-safe padding\nZeroized BufferPool", (56, 189, 248)),
-        (832, 160, 330, 210, "3. RAM Cache & Events", "Pre-encoded DeltaPatch\nFoveal & Filmstrip modes\n256-event optical timeline\n512-entry AuditLog", (16, 185, 129)),
-        (1212, 160, 316, 210, "4. Live Transports", "Binary WS (single ticket)\n11 MCP tools (stdio+HTTP)\nKeep-Alive TCP_NODELAY\nMinimal /health probe", (168, 85, 247)),
+        (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nLive GetMonitorInfoW origin\nGetDpiForMonitor scaling\nAuto-stop & DXGI/GDI fallback", (0, 229, 255)),
+        (452, 160, 330, 210, "2. Ingress Privacy", "Multi-monitor origin aligned\n27-keyword blocklist/allowlist\n16px drag-pad + 250ms trail\nZeroized BufferPool in RAM", (56, 189, 248)),
+        (832, 160, 330, 210, "3. RAM Cache & Audit", "Pre-encoded DeltaPatch/Foveal\n256-event optical timeline\n512-entry AuditLog + JSONL\nOptional --strict-audit (503)", (16, 185, 129)),
+        (1212, 160, 316, 210, "4. Live Transports", "Binary WS (single ticket)\n11 MCP tools (stdio + HTTP)\nKeep-Alive TCP_NODELAY SDK\nMinimal /health {\"ok\":true}", (168, 85, 247)),
     ]
     for nx, ny, nw, nh, title, body, col in top:
         draw.rounded_rectangle([nx, ny, nx + nw, ny + nh], radius=14, fill=(13, 20, 33), outline=col, width=2)
@@ -124,16 +125,16 @@ def make_architecture() -> None:
         draw.polygon([(ax + 42, 265), (ax + 30, 257), (ax + 30, 273)], fill=(0, 229, 255))
 
     bottom = [
-        (72, 440, 460, 220, "Sentinel Auth & Approvals", "Admin token NEVER on disk\nSliding TTL + /session/refresh\nNo agent allow_destructive\nSHA-256 single-use approval", (245, 158, 11)),
-        (572, 440, 460, 220, "Hardware LL Hooks & Safety", "WH_KEYBOARD_LL / WH_MOUSE_LL\nMACHDIVE_INPUT_MAGIC tag\nChecked SendInput (UIPI)\nOpenInputDesktop lock gate", (244, 63, 94)),
-        (1072, 440, 456, 220, "Hardened Reflex & HUD", "Single-shot visual reflexes\nprocess_name trigger filter\nWDA_EXCLUDEFROMCAPTURE HUD\nCanonical Launch & Clip paths", (0, 229, 255)),
+        (72, 440, 460, 220, "Sentinel Auth & Approvals", "Admin token NEVER on disk\nFail-closed ACL + atomic replace\n100% untruncated previews (422)\nSHA-256 single-use approval", (245, 158, 11)),
+        (572, 440, 460, 220, "Hardware LL Hooks & Lock", "WH_KEYBOARD_LL / WH_MOUSE_LL\nDegraded posture & 3x retry\nChecked SendInput (UIPI)\nFail-closed OpenInputDesktop", (244, 63, 94)),
+        (1072, 440, 456, 220, "Reflex, Clips & Provenance", "Single-shot process_name reflex\nBroken-symlink-safe clip staging\nWDA_EXCLUDEFROMCAPTURE HUD\nSLSA Provenance + Immutable Tag", (0, 229, 255)),
     ]
     for nx, ny, nw, nh, title, body, col in bottom:
         draw.rounded_rectangle([nx, ny, nx + nw, ny + nh], radius=14, fill=(13, 20, 33), outline=col, width=2)
         draw.text((nx + 22, ny + 20), title, fill=col, font=f_t)
         draw.multiline_text((nx + 22, ny + 64), body, fill=(203, 213, 225), font=f_b, spacing=8)
 
-    draw.text((72, 688), "PORT: 127.0.0.1:17420  |  WINDOWS PRODUCTION 60 FPS  |  LINUX/MACOS EXPERIMENTAL", fill=(100, 116, 139), font=f_mono)
+    draw.text((72, 688), "PORT: 127.0.0.1:17420  |  WINDOWS PRODUCTION 60 FPS  |  LINUX/MACOS EXPERIMENTAL  |  SLSA IMMUTABLE", fill=(100, 116, 139), font=f_mono)
     img.save(ASSETS / "architecture-diagram.png", format="PNG")
 
 
@@ -147,8 +148,8 @@ def make_benchmarks(v3: dict) -> None:
     f_lbl = load_font(18)
     f_val = load_font(17, bold=True, mono=True)
 
-    draw.text((72, 38), "MachDive v3.0.0 Honest Multi-Run Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 84), "Clearly separates RAM-cached reads, fresh CPU JPEG encodes, native WGC capture, and cold wake", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 38), "MachDive v3.1.1 Honest Self-Measured Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 84), "Separates warm IPC, default RAM cache, fresh CPU JPEG encode, native WGC capture & 2.5s WS sample", fill=(148, 163, 184), font=f_sub)
 
     draw.rounded_rectangle([72, 140, 860, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
     draw.text((100, 166), "Mean Latency by Operation (ms)", fill=(0, 229, 255), font=f_sec)
@@ -159,8 +160,8 @@ def make_benchmarks(v3: dict) -> None:
 
     bars = [
         ("Telemetry Only (warm IPC)", obs["telemetry_only_ms"]["mean"], (16, 185, 129)),
-        ("DeltaPatch (RAM cache hit)", obs["delta_patch_cached_ms"]["mean"], (0, 229, 255)),
-        ("Foveal (RAM cache hit)", obs["foveal_cached_ms"]["mean"], (56, 189, 248)),
+        ("DeltaPatch (default q=78)", obs["delta_patch_cached_ms"]["mean"], (0, 229, 255)),
+        ("Foveal (default q=78, 5/30 hits)", obs["foveal_cached_ms"]["mean"], (56, 189, 248)),
         ("DeltaPatch (fresh CPU encode)", obs["delta_patch_fresh_encode_ms"]["mean"], (168, 85, 247)),
         ("Native WGC Capture (60f avg)", nat["avg_capture_ms"]["mean"], (245, 158, 11)),
         ("Foveal (fresh CPU encode)", obs["foveal_fresh_encode_ms"]["mean"], (244, 63, 94)),
@@ -170,9 +171,9 @@ def make_benchmarks(v3: dict) -> None:
     by = 216
     for name, val, col in bars:
         draw.text((100, by), name, fill=(226, 232, 240), font=f_lbl)
-        bw = int((val / max_ms) * 520)
-        draw.rounded_rectangle([100, by + 26, 100 + max(8, bw), by + 48], radius=5, fill=col)
-        draw.text((112 + max(8, bw), by + 26), f"{val:.2f} ms", fill=(248, 250, 252), font=f_val)
+        bw = max(14, int((val / max_ms) * 510))
+        draw.rounded_rectangle([100, by + 26, 100 + bw, by + 48], radius=4, fill=col)
+        draw.text((112 + bw, by + 26), f"{val:.2f} ms", fill=(248, 250, 252), font=f_val)
         by += 62
 
     draw.rounded_rectangle([892, 140, 1528, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
@@ -184,7 +185,7 @@ def make_benchmarks(v3: dict) -> None:
         ("Idle Ring Memory", f"{idle['idle_ring_memory_mb']['mean']:.1f} MB"),
         ("Active Ring Memory", f"{idle['active_ring_memory_mb']['mean']:.1f} MB"),
         ("Cold Wake (backend init)", f"{idle['wake_backend_init_ms']['mean']:.1f} ms"),
-        ("WS Streamed FPS", f"{ws['streamed_fps']:.2f} FPS"),
+        ("WS Streamed FPS (2.5s)", f"{ws['streamed_fps']:.2f} FPS"),
         ("WS Frame Age (mean)", f"{ws['frame_age_ms']['mean']:.1f} ms"),
         ("E2E Task Success Rate", f"{e2e['successes']}/{e2e['trials']} ({e2e['success_rate_pct']:.0f}%)"),
         ("E2E Total (mean)", f"{e2e['total_e2e_ms']['mean']:.1f} ms"),
@@ -206,7 +207,7 @@ def main() -> None:
     make_hero(v3)
     make_architecture()
     make_benchmarks(v3)
-    print("Regenerated v3.0.0 Sentinel PNG assets.")
+    print("Regenerated v3.1.1 Sentinel Hardened PNG assets.")
 
 
 if __name__ == "__main__":

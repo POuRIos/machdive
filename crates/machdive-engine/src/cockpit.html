@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.1.0 — Sentinel Hardened Cockpit</title>
+  <title>MachDive v3.1.1 — Sentinel Hardened Cockpit</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,7 +58,7 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v3.1.0 Session Sign-In</h2>
+      <h2>MachDive v3.1.1 Session Sign-In</h2>
       <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v3.1.0 SENTINEL</span>
+      <span>MACHDIVE v3.1.1 SENTINEL</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -115,6 +115,8 @@
     let authRole = "";
     let paused = false, hudEnabled = false, wsFrames = 0, lastBbox = null, sw = 1920, sh = 1080;
     let ws = null, reconnectDelayMs = 1000, reconnectTimer = null, statusTimer = null;
+    const inspectedPayloads = new Set();
+    let renderedApprovalSig = "";
 
     function authHeaders() {
       return authToken
@@ -187,7 +189,27 @@
         const data = await res.json();
         const box = document.getElementById("approvalList");
         const items = data.pending || [];
-        if (!items.length) { box.textContent = "No pending approvals."; return; }
+        if (!items.length) {
+          renderedApprovalSig = "";
+          inspectedPayloads.clear();
+          box.textContent = "No pending approvals.";
+          return;
+        }
+        const sig = items.map(i => `${i.request_id}:${i.steps_hash}`).join("|");
+        if (sig === renderedApprovalSig) {
+          items.forEach(item => {
+            const ttlEl = box.querySelector(`[data-ttl-id="${item.request_id}"]`);
+            if (ttlEl) {
+              ttlEl.textContent = `${item.summary} (${item.step_count ?? (item.steps_preview || []).length} step(s), ${item.expires_in_secs}s left)`;
+            }
+          });
+          return;
+        }
+        renderedApprovalSig = sig;
+        const activeIds = new Set(items.map(i => i.request_id));
+        for (const k of Array.from(inspectedPayloads)) {
+          if (!activeIds.has(k.split(":")[0])) inspectedPayloads.delete(k);
+        }
         box.textContent = "";
         items.forEach(item => {
           const row = document.createElement("div");
@@ -198,6 +220,7 @@
           row.style.background = "#080c14";
 
           const header = document.createElement("div");
+          header.dataset.ttlId = item.request_id;
           header.style.fontWeight = "700";
           header.style.color = "#e2e8f0";
           header.style.marginBottom = "4px";
@@ -221,6 +244,33 @@
           metaEl.textContent = `ID: ${item.request_id}\nSHA-256: ${item.steps_hash}`;
           row.appendChild(metaEl);
 
+          const requiredKeys = [];
+          let hasTruncated = false;
+
+          const okBtn = document.createElement("button");
+          okBtn.className = "primary";
+          okBtn.style.marginRight = "6px";
+          okBtn.onclick = () => decideApproval(item.request_id, true);
+
+          function updateApproveBtn() {
+            if (hasTruncated) {
+              okBtn.disabled = true;
+              okBtn.style.opacity = "0.45";
+              okBtn.textContent = "Blocked: Truncated Preview";
+              return;
+            }
+            const missing = requiredKeys.some(k => !inspectedPayloads.has(k));
+            if (missing) {
+              okBtn.disabled = true;
+              okBtn.style.opacity = "0.5";
+              okBtn.textContent = "Expand Full Payload(s) to Approve";
+            } else {
+              okBtn.disabled = false;
+              okBtn.style.opacity = "1";
+              okBtn.textContent = "Approve Exact Hash";
+            }
+          }
+
           const previewList = document.createElement("div");
           previewList.style.marginBottom = "8px";
           (item.steps_preview || []).forEach(st => {
@@ -238,22 +288,66 @@
             stepBox.appendChild(titleLine);
 
             if (st.details !== undefined && st.details !== null) {
-              const detLine = document.createElement("div");
-              detLine.style.fontSize = "10px";
-              detLine.style.color = "#94a3b8";
-              detLine.style.wordBreak = "break-all";
-              detLine.textContent = JSON.stringify(st.details);
-              stepBox.appendChild(detLine);
+              if (st.details.truncated === true) hasTruncated = true;
+              if (typeof st.details.text === "string" && st.details.text.length > 240) {
+                const key = `${item.request_id}:${st.index}`;
+                requiredKeys.push(key);
+                const metaCopy = Object.assign({}, st.details);
+                delete metaCopy.text;
+                const detMeta = document.createElement("div");
+                detMeta.style.fontSize = "10px";
+                detMeta.style.color = "#94a3b8";
+                detMeta.style.wordBreak = "break-all";
+                detMeta.textContent = JSON.stringify(metaCopy);
+                stepBox.appendChild(detMeta);
+
+                const detailsEl = document.createElement("details");
+                detailsEl.style.marginTop = "4px";
+                detailsEl.open = inspectedPayloads.has(key);
+                const sumEl = document.createElement("summary");
+                sumEl.style.cursor = "pointer";
+                sumEl.style.color = "#00e5ff";
+                sumEl.style.fontSize = "10px";
+                const shaShort = (st.details.text_sha256 || "").slice(0, 12);
+                const textLen = st.details.text_len ?? st.details.text.length;
+                sumEl.textContent = `Expand full text (${textLen} chars, SHA-256: ${shaShort}...)`;
+                detailsEl.appendChild(sumEl);
+
+                const preEl = document.createElement("pre");
+                preEl.style.whiteSpace = "pre-wrap";
+                preEl.style.wordBreak = "break-all";
+                preEl.style.maxHeight = "220px";
+                preEl.style.overflowY = "auto";
+                preEl.style.marginTop = "4px";
+                preEl.style.padding = "6px";
+                preEl.style.background = "#05080f";
+                preEl.style.border = "1px solid #1d2a40";
+                preEl.style.borderRadius = "4px";
+                preEl.style.color = "#e2e8f0";
+                preEl.style.fontSize = "10px";
+                preEl.textContent = st.details.text;
+                detailsEl.appendChild(preEl);
+
+                detailsEl.addEventListener("toggle", () => {
+                  if (detailsEl.open) inspectedPayloads.add(key);
+                  else inspectedPayloads.delete(key);
+                  updateApproveBtn();
+                });
+                stepBox.appendChild(detailsEl);
+              } else {
+                const detLine = document.createElement("div");
+                detLine.style.fontSize = "10px";
+                detLine.style.color = "#94a3b8";
+                detLine.style.wordBreak = "break-all";
+                detLine.textContent = JSON.stringify(st.details);
+                stepBox.appendChild(detLine);
+              }
             }
             previewList.appendChild(stepBox);
           });
           row.appendChild(previewList);
 
-          const okBtn = document.createElement("button");
-          okBtn.textContent = "Approve Exact Hash";
-          okBtn.className = "primary";
-          okBtn.style.marginRight = "6px";
-          okBtn.onclick = () => decideApproval(item.request_id, true);
+          updateApproveBtn();
           const noBtn = document.createElement("button");
           noBtn.textContent = "Deny";
           noBtn.className = "danger";

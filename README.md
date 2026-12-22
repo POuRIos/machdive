@@ -1,17 +1,18 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.1.0 Sentinel Hardened — Live-Video Desktop Vision & Control" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.1.1 Sentinel Hardened — Live-Video Desktop Vision & Control" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-Sentinel%20v3.1-f59e0b?style=for-the-badge" alt="Sentinel v3.1" />
+  <img src="https://img.shields.io/badge/security-Sentinel%20v3.1.1-f59e0b?style=for-the-badge" alt="Sentinel v3.1.1" />
+  <img src="https://img.shields.io/badge/releases-SLSA%20Immutable-10b981?style=for-the-badge" alt="SLSA Immutable Releases" />
 </p>
 
-**MachDive v3.1.0 ("Sentinel Hardened")** is an open-source, **security-hardened live-video desktop vision and closed-loop reflex engine** packaged as a native Rust binary, an **11-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK, a pure-Python fallback daemon with security parity, live binary WebSocket streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.1.1 ("Sentinel Hardened")** is an open-source, **security-hardened live-video desktop vision and closed-loop reflex engine** packaged as a native Rust binary, an **11-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK, a pure-Python fallback daemon with security parity, live binary WebSocket streaming, and a **universal AI Agent Skill** (`SKILL.md`).
 
-> **Note:** `v3.0.0` has been marked as a **Pre-Release** following a code security audit. `v3.1.0` resolves all P1/P2 findings (multi-monitor privacy alignment, full approval previews, fail-closed ACLs/desktop-lock/hooks, audit sink health, broken symlink rejection, and real Windows native CI gates).
+> **Note:** `v3.0.0` has been marked as a **Pre-Release** following a code security audit. `v3.1.0` resolved the primary P1/P2 findings, and `v3.1.1` completes the remaining audit hardening: **100% untruncated approval previews** (with fail-closed rejection of truncated previews), **strict release immutability** (no `--clobber` + GitHub Immutable Releases), **real per-monitor DPI & live monitor origin refresh**, and optional **`--strict-audit`** fail-closed gating.
 
 ---
 
@@ -30,7 +31,7 @@
 Measured by `python benchmarks/bench_suite.py` (self-measured, not an independent audit; full stats with `stdev`, `min`, `max`, `p50`, `p95`, `p99` in [`benchmarks/results/V3_BENCHMARK_REPORT.md`](benchmarks/results/V3_BENCHMARK_REPORT.md) and [`benchmarks/results/windows-live-benchmark.json`](benchmarks/results/windows-live-benchmark.json)). WebSocket FPS below is a single `2.5 s` sample, distinct from the `N = 5` multi-run trials.
 
 <p align="center">
-  <img src="assets/benchmark-comparison.png" alt="MachDive v3.0.0 Multi-Run Latency Breakdown" width="96%" />
+  <img src="assets/benchmark-comparison.png" alt="MachDive v3.1.1 Multi-Run Latency Breakdown" width="96%" />
 </p>
 
 | Metric | n | Mean | p50 | p95 | Notes |
@@ -52,8 +53,14 @@ Measured by `python benchmarks/bench_suite.py` (self-measured, not an independen
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture-diagram.png" alt="MachDive v3.0.0 Sentinel Architecture" width="96%" />
+  <img src="assets/architecture-diagram.png" alt="MachDive v3.1.1 Sentinel Hardened Architecture" width="96%" />
 </p>
+
+## What Changed in v3.1.1 ("Sentinel Hardened")
+- **Full Untruncated Approval Previews (P1):** `type` and `paste` payloads preserve 100% of text with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`. `ApprovalStore::decide` and `fallback_daemon.py` reject truncated previews (`422`), and Sentinel Cockpit disables **"Approve Exact Hash"** until every long payload `<details>` is expanded.
+- **Strict Release Immutability (P2):** Removed `--clobber` from `.github/workflows/release.yml` and enabled **GitHub Immutable Releases** on `POuRIos/machdive` alongside `SHA256SUMS.txt`, `PROVENANCE.json`, and SLSA `actions/attest-build-provenance@v2`.
+- **Per-Monitor DPI & Live Topology Refresh (P2):** Queries `GetDpiForMonitor` in `list_displays()` and refreshes monitor origins via `GetMonitorInfoW` on every capture acquire across `WgcState`, `DxgiState`, and `GdiState`, backed by mixed-DPI, dynamic-shift, and drag-trail pixel tests.
+- **`--strict-audit` Fail-Closed Policy (P2):** Optional `--strict-audit` (requires `--audit-log <path>`) blocks sensitive approvals, rotations, `resume`, `set_blocklist`, and destructive/`launch` batches with HTTP `503` whenever the persistent JSONL sink is degraded, while keeping defensive `pause`, `deny`, `revoke`, and `stop` available.
 
 ## What Changed in v3.1.0 ("Sentinel Hardened")
 - **Multi-Monitor Privacy Alignment (P1):** Captured frames carry their monitor origin `(origin_x, origin_y)` so window masks, cursor overlays, and UIA elements align across left, right, top, bottom, and border-straddling displays before entering the ring buffer. *(Note: `blocklist` matches titles/process names, not pixels/OCR; use `--privacy-mode allowlist` for high-sensitivity workflows.)*
@@ -73,26 +80,43 @@ Measured by `python benchmarks/bench_suite.py` (self-measured, not an independen
 
 ---
 
+## Security Posture & Release Integrity Summary
+
+| Layer | Status in `v3.1.1` |
+| :--- | :--- |
+| **Out-of-Band Admin Isolation** | `admin_token` is never stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` or `--print-admin-token`); owner-only ACLs verified before write and after atomic replace. |
+| **Untruncated Human Approvals** | `type`/`paste` previews preserve 100% of `text` with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`. Truncated previews are rejected (`422`); Cockpit disables approve until long payloads are expanded. |
+| **Multi-Monitor DPI Privacy** | Live `GetMonitorInfoW` origins + `GetDpiForMonitor` scaling align masks, drag trails, cursor overlays, and UIA elements before ring-buffer insertion. Use `--privacy-mode allowlist` for sensitive workflows. |
+| **Hardware Hooks & Lock Gate** | `WH_KEYBOARD_LL`/`WH_MOUSE_LL` with `MACHDIVE_INPUT_MAGIC`, 3x retry + degraded posture reporting, checked `SendInput`, and fail-closed `OpenInputDesktop` / `GetUserObjectInformationW`. |
+| **3-Tier Audit Policy** | Tier 1: In-memory 512-entry ring. Tier 2: Persistent JSONL (`--audit-log`) with optional fail-closed `--strict-audit` (`503` on sensitive mutations; `pause`/`deny`/`revoke`/`stop` stay available). Tier 3: Tamper-evident remote audit not implemented. |
+| **Release Integrity & Signing** | `SHA256SUMS.txt`, `PROVENANCE.json`, SLSA `actions/attest-build-provenance@v2`, no-`--clobber` release workflow, and **GitHub Immutable Releases** enabled. *(GPG commit/tag signing and Windows Authenticode EV signing not yet implemented.)* |
+
+---
+
 ## Quick Start
 
 ```bash
 # 1. Verify WGC GPU capture, hardware hooks, desktop lock state, DPI & FFmpeg
 machdive doctor
 
-# 2. Start hardened daemon (print out-of-band admin token once to stderr)
-machdive daemon --fps 60 --print-admin-token
+# 2. Start hardened daemon with persistent fail-closed audit log (prints admin token once to stderr)
+machdive daemon --fps 60 --audit-log "$HOME/.machdive/audit.jsonl" --strict-audit --print-admin-token
 
-# 3. Read live optical events or security audit log
+# 3. Inspect out-of-band human approvals (requires MACHDIVE_ADMIN_TOKEN)
+machdive approve --list
+machdive approve <request_id>
+
+# 4. Read live optical events or security audit log
 machdive events --since-id 0
 machdive audit --since-id 0
 
-# 4. Grab a compact 1:1 DeltaPatch
+# 5. Grab a compact 1:1 DeltaPatch
 machdive observe --mode delta_patch --out patch.jpg
 
-# 5. Arm a single-shot safe visual reflex (exact process_name match)
-machdive reflex --json '{"trigger":{"kind":"window_appear","process_name":"notepad.exe"},"then_steps":[{"op":"focus","app":"Notepad"},{"op":"paste","text":"Hello from MachDive v3.0!","enter":true}]}'
+# 6. Arm a single-shot safe visual reflex (exact process_name match)
+machdive reflex --json '{"trigger":{"kind":"window_appear","process_name":"notepad.exe"},"then_steps":[{"op":"focus","app":"Notepad"},{"op":"paste","text":"Hello from MachDive v3.1.1!","enter":true}]}'
 
-# 6. Export a fast H.264 MP4 micro-clip from RAM
+# 7. Export a fast H.264 MP4 micro-clip from RAM
 machdive clip --seconds 1.5 --out recent.mp4
 ```
 
@@ -105,7 +129,7 @@ machdive clip --seconds 1.5 --out recent.mp4
 ---
 
 ## Documentation
-- [v3.0.0 Multi-Run Benchmark Report](benchmarks/results/V3_BENCHMARK_REPORT.md)
+- [v3.x Multi-Run Benchmark Report (baseline)](benchmarks/results/V3_BENCHMARK_REPORT.md)
 - [Security, Threat Model & Idle Checklist](docs/SECURITY_MODEL.md)
 - [Architecture Deep Dive](docs/ARCHITECTURE.md)
 - [Benchmark Methodology](docs/BENCHMARKS.md)

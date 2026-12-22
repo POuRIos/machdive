@@ -255,12 +255,40 @@ pub async fn handle_session_refresh(
     .into_response()
 }
 
+fn check_strict_audit(state: &AppState) -> Result<(), Response> {
+    if !state.strict_audit {
+        return Ok(());
+    }
+    let sink = state.audit.sink_status();
+    if !sink.configured || sink.degraded {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "Blocked by --strict-audit: persistent audit sink is degraded",
+                "audit_sink": sink
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 pub async fn handle_session_rotate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     _body: axum::body::Bytes,
-) -> Result<Json<Value>, StatusCode> {
-    check_auth(&state, &headers, Role::Admin)?;
+) -> Response {
+    if let Err(s) = check_auth(&state, &headers, Role::Admin) {
+        return (
+            s,
+            Json(json!({ "ok": false, "error": "Admin role required" })),
+        )
+            .into_response();
+    }
+    if let Err(resp) = check_strict_audit(&state) {
+        return resp;
+    }
     let ttl = state.tokens.ttl_secs();
     let obs = new_random_token();
     let op = new_random_token();
@@ -291,20 +319,27 @@ pub async fn handle_session_rotate(
         privacy_mode: state.safety.privacy_mode().as_str().to_string(),
         backend: state.backend_name.clone(),
     };
-    write_session_file_secure(&session).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if write_session_file_secure(&session).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "Failed to update session.json" })),
+        )
+            .into_response();
+    }
     state.audit.record(
         AuditCategory::Session,
         "admin",
         "rotated",
         "All tokens rotated (admin token kept off disk)",
     );
-    Ok(Json(json!({
+    Json(json!({
         "ok": true,
         "rotated": true,
         "admin_token": adm,
         "expires_at": session.expires_at,
         "ttl_seconds": ttl
-    })))
+    }))
+    .into_response()
 }
 
 pub async fn handle_session_revoke(
@@ -396,6 +431,7 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
         audit_events_count: state.audit.len(),
         audit_degraded: sink.degraded,
         audit_write_errors: sink.write_errors,
+        strict_audit: state.strict_audit,
         capture_origin: origin,
         hud_enabled: state.hud.is_enabled(),
         safety: state
@@ -521,6 +557,11 @@ pub async fn handle_approval_decide(
         )
             .into_response();
     }
+    if req.approve {
+        if let Err(resp) = check_strict_audit(&state) {
+            return resp;
+        }
+    }
     let tok = if req.approve {
         new_random_token()
     } else {
@@ -536,11 +577,16 @@ pub async fn handle_approval_decide(
             );
             Json(json!({ "ok": true, "decision": view })).into_response()
         }
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            let status = if e.contains("truncated") {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else if e.contains("already in state") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            (status, Json(json!({ "ok": false, "error": e }))).into_response()
+        }
     }
 }
 
@@ -948,6 +994,11 @@ pub async fn handle_act(
             Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
+        Err(ActValidationError::ServiceUnavailable(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
         Err(ActValidationError::BadRequest(e)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
@@ -1168,6 +1219,20 @@ pub async fn handle_safety(
             );
         }
         "resume" => {
+            if !role.satisfies(Role::Admin) {
+                let msg = "Admin role required to resume from emergency stop".to_string();
+                state
+                    .audit
+                    .record(AuditCategory::Safety, role.as_str(), "resume_denied", &msg);
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": msg })),
+                )
+                    .into_response();
+            }
+            if let Err(resp) = check_strict_audit(&state) {
+                return resp;
+            }
             if let Err(msg) = state.safety.resume_with_role(role) {
                 state.audit.record(
                     AuditCategory::Safety,
@@ -1202,6 +1267,18 @@ pub async fn handle_safety(
             }
         }
         "set_blocklist" => {
+            if !role.satisfies(Role::Admin) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(
+                        json!({ "ok": false, "error": "Admin role required to replace blocklist" }),
+                    ),
+                )
+                    .into_response();
+            }
+            if let Err(resp) = check_strict_audit(&state) {
+                return resp;
+            }
             let list = req.blocklist.unwrap_or_default();
             if let Err(msg) = state.safety.set_blocklist_with_role(list, role) {
                 return (

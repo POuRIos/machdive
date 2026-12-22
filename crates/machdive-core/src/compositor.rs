@@ -481,12 +481,16 @@ fn select_delta_patch_rect(latest: &FrameSlot, cursor: (i32, i32)) -> Rect {
         return Rect::new(cx - w as i32 / 2, cy - h as i32 / 2, w, h)
             .clamp_to(latest.width, latest.height);
     }
-    let cx = if cursor.0 > 0 || cursor.1 > 0 {
+    let inside = cursor.0 >= 0
+        && cursor.0 < latest.width as i32
+        && cursor.1 >= 0
+        && cursor.1 < latest.height as i32;
+    let cx = if inside {
         cursor.0
     } else {
         latest.width as i32 / 2
     };
-    let cy = if cursor.0 > 0 || cursor.1 > 0 {
+    let cy = if inside {
         cursor.1
     } else {
         latest.height as i32 / 2
@@ -509,13 +513,17 @@ fn select_foveal_rect(latest: &FrameSlot, cursor: (i32, i32)) -> Rect {
             .clamp_to(latest.width, latest.height);
     }
 
-    // No dirty bbox (idle): focus 560x400 around cursor or screen center
-    let cx = if cursor.0 > 0 || cursor.1 > 0 {
+    // No dirty bbox (idle): focus 560x400 around cursor (if inside this monitor) or screen center
+    let inside = cursor.0 >= 0
+        && cursor.0 < latest.width as i32
+        && cursor.1 >= 0
+        && cursor.1 < latest.height as i32;
+    let cx = if inside {
         cursor.0
     } else {
         latest.width as i32 / 2
     };
-    let cy = if cursor.0 > 0 || cursor.1 > 0 {
+    let cy = if inside {
         cursor.1
     } else {
         latest.height as i32 / 2
@@ -976,5 +984,216 @@ mod tests {
         .unwrap();
         assert!(!patch.bytes.is_empty());
         assert!(patch.width <= 320 && patch.height <= 240);
+    }
+
+    #[test]
+    fn mixed_dpi_multimonitor_physical_coords_and_uia_localization() {
+        use crate::protocol::{UiElement, WindowInfo};
+        use crate::safety::SafetyGuard;
+
+        // 3-monitor physical-pixel layout:
+        // Primary:   1920x1080 @ 100% origin (0, 0)
+        // Secondary: 2560x1440 @ 125% origin (1920, 0)
+        // Tertiary:  3840x2160 @ 150% origin (-3840, 0)
+        let monitors = [
+            (0i32, 0i32, 320u32, 180u32),
+            (1920i32, 0i32, 320u32, 180u32),
+            (-3840i32, 0i32, 320u32, 180u32),
+        ];
+
+        for (ox, oy, w, h) in monitors {
+            let win_global = Rect::new(ox + 60, oy + 40, 100, 60);
+            let mut bgra = vec![240u8; (w * h * 4) as usize];
+            apply_privacy_masks_in_frame(&mut bgra, w, h, ox, oy, &[win_global]);
+
+            let inside = (70 * w as usize + 100) * 4;
+            let outside = (10 * w as usize + 10) * 4;
+            assert_eq!(
+                (bgra[inside], bgra[inside + 1], bgra[inside + 2]),
+                (12, 14, 18)
+            );
+            assert_eq!(
+                (bgra[outside], bgra[outside + 1], bgra[outside + 2]),
+                (240, 240, 240)
+            );
+
+            // Allowlist mode on same mixed-DPI monitor origin
+            let mut allow_bgra = vec![240u8; (w * h * 4) as usize];
+            apply_allowlist_mask_in_frame(&mut allow_bgra, w, h, ox, oy, &[win_global]);
+            assert_eq!(
+                (
+                    allow_bgra[inside],
+                    allow_bgra[inside + 1],
+                    allow_bgra[inside + 2]
+                ),
+                (240, 240, 240)
+            );
+            assert_eq!(
+                (
+                    allow_bgra[outside],
+                    allow_bgra[outside + 1],
+                    allow_bgra[outside + 2]
+                ),
+                (12, 14, 18)
+            );
+
+            // Verify cursor & UIA element localization in render_observation
+            let slot = FrameSlot {
+                seq: 1,
+                timestamp_us: 1_000_000,
+                width: w,
+                height: h,
+                origin_x: ox,
+                origin_y: oy,
+                bgra: Arc::new(bgra.clone()),
+                tile_grid: TileGrid::from_bgra(&bgra, w, h),
+                diff: TileDiff {
+                    dirty_mask: [false; TOTAL_TILES],
+                    dirty_tiles: 0,
+                    changed_ratio: 0.0,
+                    dirty_bbox: None,
+                    motion_state: MotionState::Idle,
+                },
+                capture_ms: 1.0,
+                diff_ms: 0.1,
+                processing_ms: 0.1,
+                redacted_windows: 1,
+                backend: "test".to_string(),
+            };
+            let el = UiElement {
+                id: 1,
+                name: "Submit".to_string(),
+                role: "Button".to_string(),
+                bounds: Rect::new(ox + 20, oy + 20, 40, 20),
+                center: (ox + 40, oy + 30),
+                is_focused: false,
+                is_enabled: true,
+            };
+            let obs = render_observation(
+                &slot,
+                &[],
+                ObserveMode::Annotated,
+                1.0,
+                80,
+                ImageFormat::Png,
+                (ox + 40, oy + 30),
+                &[el],
+                false,
+                &[],
+            )
+            .unwrap();
+            assert!(!obs.bytes.is_empty());
+
+            // Also confirm SafetyGuard recognizes sensitive window on secondary monitor
+            let guard = SafetyGuard::new();
+            let win = WindowInfo {
+                id: 99,
+                title: "1Password Vault".to_string(),
+                process_name: "1password.exe".to_string(),
+                pid: 4242,
+                bounds: win_global,
+                is_foreground: true,
+                is_minimized: false,
+            };
+            assert!(!guard.privacy_masks_for_windows(&[win]).is_empty());
+        }
+    }
+
+    #[test]
+    fn dynamic_monitor_layout_shift_realigns_masks_between_frames() {
+        let w = 200u32;
+        let h = 120u32;
+        // Frame 1: monitor at (+1920, 0), sensitive window at global (1950, 20, 60, 40) -> local (30, 20)
+        let win_f1 = Rect::new(1950, 20, 60, 40);
+        let mut bgra1 = vec![200u8; (w * h * 4) as usize];
+        apply_privacy_masks_in_frame(&mut bgra1, w, h, 1920, 0, &[win_f1]);
+        let px_local_30_30 = (30 * w as usize + 40) * 4;
+        assert_eq!(
+            (
+                bgra1[px_local_30_30],
+                bgra1[px_local_30_30 + 1],
+                bgra1[px_local_30_30 + 2]
+            ),
+            (12, 14, 18)
+        );
+
+        // Frame 2: monitor dynamically moved to (-1920, 0), window moved to global (-1820, 40, 60, 40) -> local (100, 40)
+        let win_f2 = Rect::new(-1820, 40, 60, 40);
+        let mut bgra2 = vec![200u8; (w * h * 4) as usize];
+        apply_privacy_masks_in_frame(&mut bgra2, w, h, -1920, 0, &[win_f2]);
+        let px_new = (55 * w as usize + 120) * 4;
+        assert_eq!(
+            (bgra2[px_new], bgra2[px_new + 1], bgra2[px_new + 2]),
+            (12, 14, 18)
+        );
+        // Old local spot must remain unmasked (no stale coordinate carryover)
+        assert_eq!(
+            (
+                bgra2[px_local_30_30],
+                bgra2[px_local_30_30 + 1],
+                bgra2[px_local_30_30 + 2]
+            ),
+            (200, 200, 200)
+        );
+    }
+
+    #[test]
+    fn moving_sensitive_window_drag_trail_redacts_on_secondary_monitor() {
+        use crate::protocol::WindowInfo;
+        use crate::safety::SafetyGuard;
+
+        let guard = SafetyGuard::new();
+        let ox = 1920i32;
+        let oy = 0i32;
+        let w = 400u32;
+        let h = 240u32;
+
+        // Initial position on secondary monitor: local (40, 40, 80, 60)
+        let w1 = WindowInfo {
+            id: 7,
+            title: "Bitwarden".to_string(),
+            process_name: "bitwarden.exe".to_string(),
+            pid: 700,
+            bounds: Rect::new(ox + 40, oy + 40, 80, 60),
+            is_foreground: true,
+            is_minimized: false,
+        };
+        let _ = guard.privacy_masks_for_windows(&[w1]);
+
+        // Dragged to local (220, 100, 80, 60) within 250ms drag trail window
+        let w2 = WindowInfo {
+            id: 7,
+            title: "Bitwarden".to_string(),
+            process_name: "bitwarden.exe".to_string(),
+            pid: 700,
+            bounds: Rect::new(ox + 220, oy + 100, 80, 60),
+            is_foreground: true,
+            is_minimized: false,
+        };
+        let masks = guard.privacy_masks_for_windows(&[w2]);
+        let mut bgra = vec![255u8; (w * h * 4) as usize];
+        apply_privacy_masks_in_frame(&mut bgra, w, h, ox, oy, &masks);
+
+        let old_pos = (70 * w as usize + 80) * 4;
+        let new_pos = (130 * w as usize + 260) * 4;
+        let pad_pos = (92 * w as usize + 212) * 4; // 8px into the 16px drag-padding margin
+        let safe_pos = (10 * w as usize + 380) * 4;
+
+        assert_eq!(
+            (bgra[old_pos], bgra[old_pos + 1], bgra[old_pos + 2]),
+            (12, 14, 18)
+        );
+        assert_eq!(
+            (bgra[new_pos], bgra[new_pos + 1], bgra[new_pos + 2]),
+            (12, 14, 18)
+        );
+        assert_eq!(
+            (bgra[pad_pos], bgra[pad_pos + 1], bgra[pad_pos + 2]),
+            (12, 14, 18)
+        );
+        assert_eq!(
+            (bgra[safe_pos], bgra[safe_pos + 1], bgra[safe_pos + 2]),
+            (255, 255, 255)
+        );
     }
 }

@@ -1,4 +1,4 @@
-# MachDive v3.1.0 Benchmarks
+# MachDive v3.1.1 Benchmarks
 
 Self-measured, device-agnostic multi-run benchmark suite (`N = 5` trials with mean, stdev, min, max, p50, p95, p99).
 All measurements are **not** independent third-party audits and separate:

@@ -608,6 +608,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub audit_write_errors: u64,
     #[serde(default)]
+    pub strict_audit: bool,
+    #[serde(default)]
     pub capture_origin: (i32, i32),
     pub hud_enabled: bool,
     pub safety: SafetyState,

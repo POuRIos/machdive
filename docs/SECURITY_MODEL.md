@@ -1,4 +1,4 @@
-# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.1.0 "Sentinel Hardened")
+# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.1.1 "Sentinel Hardened")
 
 ## 1. Explicit Threat Model
 - **Protected Assets:** Out-of-band `admin` control, human physical input authority, sensitive desktop window pixels/metadata, clip output paths, and executable launch integrity.
@@ -21,7 +21,7 @@
 ## 3. Out-of-Band Human Approval & Destructive Action Gates
 - **`allow_destructive` Removed from MCP:** Agents using MCP (`machdive_act`, `machdive_reflex`) cannot see or pass `allow_destructive`.
 - **No Operator Self-Approval:** `Operator` requests with `allow_destructive: true` on `close_window`, non-allowlisted `launch`, or canonical destructive key combos (including held-key sequences) are rejected with `403 Forbidden`.
-- **Single-Use SHA-256 Approval Tokens with Full Preview:** Operators call `POST /approval/request` with exact steps; `GET /approval/pending`, `machdive approve --list` / `<id>`, and the Sentinel Cockpit UI display the full structured `steps_preview` (exact commands, args, target windows, combos, text/paste contents up to 2048 chars with truncation flag, coordinates), `reason`, and full 64-char SHA-256 hash using XSS-safe `textContent` rendering. The returned token is single-use, expires in 60s, and is cryptographically bound to the SHA-256 hash of those exact steps.
+- **Single-Use SHA-256 Approval Tokens with Untruncated Preview:** Operators call `POST /approval/request` with exact steps; `GET /approval/pending`, `machdive approve --list` / `<id>`, and the Sentinel Cockpit UI display the **100% untruncated** `steps_preview` (exact commands, args, target windows, combos, complete `text`/`paste` payloads with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`, coordinates), `reason`, and full 64-char SHA-256 hash using XSS-safe `textContent` rendering. In the Cockpit UI, payloads over 240 chars render in an expandable `<details>` element, and **"Approve Exact Hash"** remains disabled until every long payload is expanded. `ApprovalStore::decide` and `fallback_daemon.py` both reject `approve=true` fail-closed (`422 Unprocessable Entity`) if any step carries `truncated: true`. The returned token is single-use, expires in 60s, and is cryptographically bound to the SHA-256 hash of those exact steps.
 
 ## 4. Physical vs Synthetic Input Separation (Low-Level Hardware Hooks)
 - On Windows, every MachDive `SendInput` event is tagged with `dwExtraInfo = MACHDIVE_INPUT_MAGIC` (`0x4D445633`) and verified against `SendInput`'s returned event count (reporting explicit UIPI/elevated-target errors on short writes).
@@ -32,7 +32,7 @@
   - **Degraded Hook Posture:** Failed hook thread spawns or `SetWindowsHookExW` errors are recorded, retried up to 3 times with cooldown, surfaced as `security_posture: "degraded"` / `hardware_hooks_degraded: true`, disable visual reflexes, and block non-Admin synthetic `ESC` injection.
 
 ## 5. Ingress Privacy Redaction, Allowlist Mode & OS Limits
-- **Multi-Monitor Coordinate Alignment:** Every captured frame carries its virtual-desktop monitor origin `(origin_x, origin_y)`. Window rectangles, cursor overlays, and UIA elements are translated into frame-local coordinates before in-RAM ingress redaction (`apply_privacy_masks_in_frame` / `apply_allowlist_mask_in_frame`) across primary and secondary monitors (left, right, top, bottom, and border-straddling windows).
+- **Multi-Monitor & Mixed-DPI Coordinate Alignment:** Every captured frame carries its virtual-desktop monitor origin `(origin_x, origin_y)`, refreshed live via `GetMonitorInfoW` on every acquire (with automatic backend rebuild if a monitor disconnects, resizes, or changes DPI). `list_displays` reports real per-monitor DPI scaling via `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`. Window rectangles, cursor overlays, and UIA elements are translated into frame-local coordinates before in-RAM ingress redaction (`apply_privacy_masks_in_frame` / `apply_allowlist_mask_in_frame`) across primary, secondary, mixed-DPI, dynamic-shift, and border-straddling windows.
 - **Blocklist Limitation (Honest Scope):** Blocklist redaction matches window titles and process names only — NOT pixel or OCR content. Unrecognized sensitive windows may not match the blocklist; for high-sensitivity environments, use **`--privacy-mode allowlist`**, which masks the entire desktop outside explicitly allowed windows.
 - **Expanded Default Blocklist:** Password managers, 2FA authenticators, crypto wallets, banking keywords, private browsing, credential managers, and common secret/key titles.
 - **Opt-In Allowlist Mode:** `--privacy-mode allowlist --privacy-allowlist "app1,app2"` masks the entire desktop outside explicitly allowed windows.
@@ -44,9 +44,16 @@
 - **`LaunchPolicy`:** Resolves executables to canonical full paths on disk, rejects embedded arguments/whitespace, expands shell/LOLBin blocklist (`cmd`, `powershell`, `pwsh`, `python`, `node`, `wsl`, `certutil`, `msiexec`, `curl`, `bash`, etc.), and matches `--launch-allowlist` strictly by **canonical full path** (never basename-only).
 - **`validate_clip_path`:** Rejects UNC (`\\`), extended (`\\?\`), ADS (`:`), NUL, `..`, non-`.mp4`, symlinks (including **broken/dangling symlinks** via `symlink_metadata`), and Windows reparse points, verifying canonicalized ancestors before and after directory creation. FFmpeg encodes into a unique staging file created with `create_new(true)` before atomically finalizing the target path.
 - **Visual Reflex Hardening:** Single-shot (`max_fires = 1`), rejects `allow_destructive`, `launch`, `close_window`, and destructive combos unconditionally, disabled whenever hardware hooks are degraded, supports exact `process_name` matching for `window_appear`, and audits every arm/fire/reject/timeout.
-- **Structured Audit Log (`GET /audit` / `machdive_audit`):** Bounded 512-entry ring with optional `--audit-log <path>` JSONL sink (never logs tokens or typed/clipboard text). Sink failures increment `audit_write_errors`, set `audit_degraded: true`, and mark `security_posture: "degraded"`.
+- **Structured Audit Log & Explicit 3-Tier Audit Model (`GET /audit` / `machdive_audit`):**
+  1. **Tier 1 — In-Memory Ring Audit (default):** Bounded 512-entry volatile ring (never logs tokens or typed/clipboard text).
+  2. **Tier 2 — Persistent JSONL Audit (`--audit-log <path>`):** Best-effort append by default; sink failures increment `audit_write_errors`, set `audit_degraded: true`, and mark `security_posture: "degraded"`. Passing **`--strict-audit`** enables fail-closed gating returning HTTP `503 Service Unavailable` on approvals (`approve=true`), session rotations, emergency `resume`, `set_blocklist`, and destructive/`launch` action batches whenever the persistent sink is degraded — while keeping defensive `pause`, `deny`, `revoke`, and `stop` available.
+  3. **Tier 3 — Tamper-Evident / Remote Append-Only Audit:** *Not implemented* (out of scope for same-user local files; a compromised local OS user could modify local JSONL logs).
 
-## 7. Lazy / Idle Mode Behavior Checklist
+## 7. Release Integrity & Signing Posture
+- **Provided:** `SHA256SUMS.txt`, `PROVENANCE.json`, GitHub SLSA Build Provenance attestations (`actions/attest-build-provenance@v2`), strict no-`--clobber` release workflow failing if a tag release already exists, and **GitHub Immutable Releases** enabled on the repository.
+- **Not Yet Implemented:** Developer GPG Git commit/tag signing and Windows Authenticode EV code signing.
+
+## 8. Lazy / Idle Mode Behavior Checklist
 1. **Definition:** Tool-inactivity idle (no visual tool call, `CaptureLease`, or stream subscriber for `--idle-stop-secs`), NOT "user away from PC".
 2. **Reflex/Watch Leases:** Active `machdive_reflex` and `machdive_watch` hold an RAII `CaptureLease` so capture never stops while waiting.
 3. **Privacy Cache on Wake:** `window_cache` refreshes **synchronously before frame #1** on every wake (never stale) and within `33 ms` while active.

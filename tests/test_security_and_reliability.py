@@ -1,4 +1,4 @@
-"""Live security, privacy, RBAC, approval, hardware-hook, and reliability tests for MachDive v3.1.0."""
+"""Live security, privacy, RBAC, approval, hardware-hook, and reliability tests for MachDive v3.1.1."""
 
 from __future__ import annotations
 
@@ -479,6 +479,140 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                     adm_client.stop()
                 except Exception:
                     pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+    def test_17_long_paste_approval_preview_is_untruncated(self) -> None:
+        import hashlib as _hashlib
+
+        payload = ("LONG_APPROVAL_PAYLOAD_0123456789_" * 155)[:5000]
+        self.assertEqual(len(payload), 5000)
+        steps = [
+            {"op": "paste", "text": payload, "enter": False, "restore_clipboard": True},
+            {"op": "close_window", "app": "NonExistentMachDiveWindow"},
+        ]
+        req_res = self.op.request_approval(steps, reason="untruncated preview test")
+        req_id = req_res["approval"]["request_id"]
+        pending_list = self.admin.pending_approvals()["pending"]
+        item = next((p for p in pending_list if p["request_id"] == req_id), None)
+        self.assertIsNotNone(item, "Long-paste approval request missing from /approval/pending")
+        assert item is not None
+        p0 = item["steps_preview"][0]
+        self.assertEqual(p0["details"]["text"], payload)
+        self.assertEqual(p0["details"]["text_len"], 5000)
+        self.assertEqual(p0["details"]["truncated"], False)
+        expected_sha = _hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        self.assertEqual(p0["details"]["text_sha256"], expected_sha)
+        # Deny cleanly after verifying full preview
+        dec = self.admin.decide_approval(req_id, approve=False)
+        self.assertEqual(dec["decision"]["state"], "denied")
+
+    def test_18_strict_audit_fail_closed_on_degraded_sink(self) -> None:
+        import secrets as _secrets
+        import tempfile as _tempfile
+
+        native = find_native_binary()
+        if not native:
+            self.skipTest("Native binary required for strict-audit test")
+
+        with _tempfile.TemporaryDirectory() as td:
+            blocker = Path(td) / "not_a_dir"
+            blocker.write_text("blocker", encoding="utf-8")
+            bad_sink = blocker / "audit.jsonl"
+
+            adm_tok = _secrets.token_hex(32)
+            env = os.environ.copy()
+            env["MACHDIVE_ADMIN_TOKEN"] = adm_tok
+            proc = subprocess.Popen(
+                [
+                    str(native),
+                    "daemon",
+                    "--port",
+                    "17437",
+                    "--fps",
+                    "15",
+                    "--idle-stop-secs",
+                    "5",
+                    "--audit-log",
+                    str(bad_sink),
+                    "--strict-audit",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+            sp = session_file_path()
+            deadline = time.monotonic() + 8.0
+            sess = None
+            while time.monotonic() < deadline:
+                if sp.is_file():
+                    try:
+                        data = json.loads(sp.read_text(encoding="utf-8"))
+                        if data.get("port") == 17437 and data.get("pid") == proc.pid:
+                            sess = data
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            self.assertIsNotNone(sess, "Strict-audit test daemon on 17437 did not start")
+            assert sess is not None
+
+            op_tok = sess["tokens"]["operator"]
+            obs_client = MachDiveClient(
+                port=17437, fps=15, role="observer", token=sess["tokens"]["observer"], auto_start=False
+            )
+            op_client = MachDiveClient(
+                port=17437, fps=15, role="operator", token=op_tok, auto_start=False
+            )
+
+            def req_port(method: str, path: str, tok: str, body: dict | None = None) -> tuple[int, dict]:
+                conn = http.client.HTTPConnection("127.0.0.1", 17437, timeout=5)
+                raw = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"Authorization": f"Bearer {tok}"}
+                if raw is not None:
+                    hdrs["Content-Type"] = "application/json"
+                conn.request(method, path, body=raw, headers=hdrs)
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                return resp.status, data
+
+            try:
+                st = obs_client.status()
+                self.assertTrue(st["strict_audit"])
+                self.assertTrue(st["audit_degraded"])
+
+                # Sensitive state-granting / policy-weakening operations MUST fail closed (503)
+                code, _ = req_port("POST", "/session/rotate", adm_tok, {})
+                self.assertEqual(code, 503)
+
+                code, _ = req_port("POST", "/safety", adm_tok, {"action": "set_blocklist", "blocklist": []})
+                self.assertEqual(code, 503)
+
+                req_res = op_client.request_approval(
+                    [{"op": "close_window", "app": "NonExistent"}], reason="strict audit test"
+                )
+                req_id = req_res["approval"]["request_id"]
+                code, _ = req_port("POST", "/approval/decide", adm_tok, {"request_id": req_id, "approve": True})
+                self.assertEqual(code, 503)
+
+                # Defensive actions (deny, pause, stop) MUST remain available!
+                code, _ = req_port("POST", "/approval/decide", adm_tok, {"request_id": req_id, "approve": False})
+                self.assertEqual(code, 200)
+
+                code, _ = req_port("POST", "/safety", op_tok, {"action": "pause"})
+                self.assertEqual(code, 200)
+
+                code, _ = req_port("POST", "/safety", adm_tok, {"action": "resume"})
+                self.assertEqual(code, 503)
+
+                code, _ = req_port("POST", "/stop", adm_tok, {})
+                self.assertEqual(code, 200)
+            finally:
                 if proc.poll() is None:
                     proc.terminate()
                     try:
