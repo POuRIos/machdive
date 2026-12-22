@@ -46,7 +46,7 @@ class TestFallbackDaemonParity(unittest.TestCase):
             if sp.is_file():
                 try:
                     data = json.loads(sp.read_text(encoding="utf-8"))
-                    if data.get("port") == cls.port:
+                    if data.get("port") == cls.port and data.get("pid") == cls.proc.pid:
                         cls.obs_tok = data["tokens"]["observer"]
                         cls.op_tok = data["tokens"]["operator"]
                         cls.ref_tok = data["refresh_token"]

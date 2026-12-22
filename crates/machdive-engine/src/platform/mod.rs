@@ -15,6 +15,7 @@ pub enum CaptureOutcome {
         bgra: Vec<u8>,
         backend: &'static str,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Unchanged,
 }
 

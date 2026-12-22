@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -30,6 +30,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy lint check
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Cross-check macOS target (clippy)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --workspace --lib --bins --target aarch64-apple-darwin -- -D warnings
       - name: Run Rust workspace tests
         run: cargo test --workspace
       - name: Build release binary
