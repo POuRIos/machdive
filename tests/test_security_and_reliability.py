@@ -554,8 +554,20 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             if os.name == "nt":
                 who = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True)
                 sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
-                subprocess.run(["icacls", str(wal_dir), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)(F)"], capture_output=True, check=True)
-                subprocess.run(["icacls", str(wal_path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"], capture_output=True, check=True)
+                remove_args: list[str] = []
+                for rsid in ("S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-544", "S-1-5-18"):
+                    if sid.lower() != rsid.lower():
+                        remove_args.extend(["/remove:g", f"*{rsid}"])
+                subprocess.run(
+                    ["icacls", str(wal_dir), "/inheritance:r", *remove_args, "/grant:r", f"*{sid}:(OI)(CI)(F)"],
+                    capture_output=True,
+                    check=True,
+                )
+                subprocess.run(
+                    ["icacls", str(wal_path), "/inheritance:r", *remove_args, "/grant:r", f"*{sid}:(F)"],
+                    capture_output=True,
+                    check=True,
+                )
             else:
                 os.chmod(wal_dir, 0o700)
                 os.chmod(wal_path, 0o600)
