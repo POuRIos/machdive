@@ -1,4 +1,4 @@
-"""Universal MCP stdio server for MachDive v3.1.1 (11 tools, RBAC & no agent allow_destructive)."""
+"""Universal MCP stdio server for MachDive v3.2.0 (12 tools, RBAC & no agent allow_destructive)."""
 
 from __future__ import annotations
 
@@ -151,6 +151,21 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "machdive_interact",
+        "description": "Unified typed or voice conversational turn operating on the exact same MachDive session, task context, RBAC permissions, approval store, and safety controls. Destructive intents automatically route to out-of-band human approval.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": {"type": "string"},
+                "mode": {"type": "string", "enum": ["typed", "voice"], "default": "typed"},
+                "execute": {"type": "boolean", "default": True},
+                "observe_context": {"type": "boolean", "default": True},
+                "approval_token": {"type": "string"},
+            },
+        },
+    },
 ]
 
 _ALLOWED_KEYS: Dict[str, Set[str]] = {
@@ -210,6 +225,8 @@ def _handle_tool(client: MachDiveClient, name: str, raw_args: Any) -> Dict[str, 
         return {"content": [{"type": "text", "text": json.dumps(client.hud(**args))}]}
     if name == "machdive_safety":
         return {"content": [{"type": "text", "text": json.dumps(client.safety(**args))}]}
+    if name == "machdive_interact":
+        return {"content": [{"type": "text", "text": json.dumps(client.interact(**args))}]}
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -270,7 +287,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "3.1.1"},
+                "serverInfo": {"name": "machdive", "version": "3.2.0"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

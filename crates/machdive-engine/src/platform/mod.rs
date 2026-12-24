@@ -124,6 +124,10 @@ pub trait A11yBackend: Send + Sync {
     }
     fn list_displays(&self) -> Vec<DisplayInfo>;
     fn list_windows(&self) -> Vec<WindowInfo>;
+    /// Checked window enumeration for fail-closed ingress privacy masking.
+    fn try_list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+        Ok(self.list_windows())
+    }
     fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement>;
     fn focus_window(&self, app: &str) -> Result<(), String>;
     fn minimize_window(&self, app: &str) -> Result<(), String>;

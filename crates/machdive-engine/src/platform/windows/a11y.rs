@@ -109,6 +109,10 @@ impl A11yBackend for WindowsA11y {
     }
 
     fn list_windows(&self) -> Vec<WindowInfo> {
+        self.try_list_windows().unwrap_or_default()
+    }
+
+    fn try_list_windows(&self) -> Result<Vec<WindowInfo>, String> {
         struct EnumCtx {
             fg_hwnd: isize,
             out: Vec<WindowInfo>,
@@ -179,9 +183,10 @@ impl A11yBackend for WindowsA11y {
         };
         // SAFETY: `ctx` outlives the synchronous EnumWindows call.
         unsafe {
-            let _ = EnumWindows(Some(win_cb), LPARAM(&mut ctx as *mut EnumCtx as isize));
+            EnumWindows(Some(win_cb), LPARAM(&mut ctx as *mut EnumCtx as isize))
+                .map_err(|e| format!("EnumWindows failed: {e}"))?;
         }
-        ctx.out
+        Ok(ctx.out)
     }
 
     fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement> {

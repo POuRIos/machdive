@@ -1,4 +1,4 @@
-"""CLI entry point for MachDive v3.1.1 Sentinel Hardened Python SDK."""
+"""CLI entry point for MachDive v3.2.0 Sentinel Live Python SDK."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .client import MachDiveClient
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v3.1.1 Sentinel Hardened CLI")
+    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v3.2.0 Sentinel Live CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status")
@@ -53,6 +53,17 @@ def main() -> None:
     p_clip.add_argument("--seconds", type=float, default=2.0)
     p_clip.add_argument("--out")
 
+    p_int = sub.add_parser("interact")
+    p_int.add_argument("text")
+    p_int.add_argument("--mode", default="typed", choices=["typed", "voice"])
+    p_int.add_argument("--no-execute", action="store_true")
+
+    p_voice = sub.add_parser("voice")
+    p_voice.add_argument("--tts", default="auto", choices=["auto", "sapi", "off"])
+    p_voice.add_argument("--stt", default="auto", choices=["auto", "whisper", "off"])
+    p_voice.add_argument("--device", default="default")
+    p_voice.add_argument("--seconds", type=float, default=4.0)
+
     args = parser.parse_args()
     client = MachDiveClient()
 
@@ -89,6 +100,13 @@ def main() -> None:
         print(json.dumps(resp, indent=2))
     elif args.cmd == "clip":
         print(json.dumps(client.clip(seconds=args.seconds, out_path=args.out), indent=2))
+    elif args.cmd == "interact":
+        print(json.dumps(client.interact(text=args.text, mode=args.mode, execute=not args.no_execute), indent=2))
+    elif args.cmd == "voice":
+        from .voice import LiveVoiceSession
+
+        sess = LiveVoiceSession(client, tts_mode=args.tts, stt_mode=args.stt)
+        sess.run_interactive_loop(audio_device=args.device, record_seconds=args.seconds)
 
 
 if __name__ == "__main__":

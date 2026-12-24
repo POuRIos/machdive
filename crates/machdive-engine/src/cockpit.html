@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.1.1 — Sentinel Hardened Cockpit</title>
+  <title>MachDive v3.2.0 — Sentinel Live Cockpit (Voice + Typed)</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,7 +58,7 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v3.1.1 Session Sign-In</h2>
+      <h2>MachDive v3.2.0 Session Sign-In</h2>
       <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v3.1.1 SENTINEL</span>
+      <span>MACHDIVE v3.2.0 SENTINEL LIVE</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -96,6 +96,24 @@
         <div id="safetyText" style="font-size:13px;line-height:1.6;">Sign in to inspect daemon state.</div>
       </div>
       <div class="card">
+        <h3>Live Voice &amp; Typed Console</h3>
+        <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
+          <button id="micBtn" class="primary" onclick="toggleMic()" style="flex:1;padding:6px 10px;font-size:12px;">Mic: OFF</button>
+          <button id="ttsBtn" onclick="toggleTts()" style="padding:6px 10px;font-size:12px;">TTS: ON</button>
+          <button onclick="sendInterrupt()" class="danger" style="padding:6px 10px;font-size:12px;">Stop Audio</button>
+        </div>
+        <div style="height:5px;background:#080c14;border:1px solid #1d2a40;border-radius:4px;overflow:hidden;margin-bottom:6px;">
+          <div id="micMeter" style="height:100%;width:0%;background:#10b981;transition:width 60ms linear;"></div>
+        </div>
+        <div id="voiceStateLine" style="font-size:11px;color:#64748b;margin-bottom:6px;font-family:ui-monospace,monospace;">voice: idle | ws: disconnected</div>
+        <div id="interimLine" style="font-size:11px;color:#00e5ff;min-height:14px;margin-bottom:6px;"></div>
+        <div style="display:flex;gap:6px;margin-bottom:8px;">
+          <input id="typedInput" type="text" placeholder="Type command (e.g. status, focus Notepad)..." style="flex:1;padding:6px 8px;background:#080c14;border:1px solid #1d2a40;border-radius:6px;color:#e2e8f0;font-size:12px;" onkeydown="if(event.key==='Enter')sendTyped();" />
+          <button class="primary" onclick="sendTyped()" style="padding:6px 10px;font-size:12px;">Send</button>
+        </div>
+        <div id="convFeed" class="log" style="max-height:150px;"></div>
+      </div>
+      <div class="card">
         <h3>Pending Human Approvals</h3>
         <div id="approvalList" style="font-size:12px;line-height:1.5;color:#94a3b8;">No pending approvals.</div>
       </div>
@@ -114,7 +132,8 @@
     let authToken = "";
     let authRole = "";
     let paused = false, hudEnabled = false, wsFrames = 0, lastBbox = null, sw = 1920, sh = 1080;
-    let ws = null, reconnectDelayMs = 1000, reconnectTimer = null, statusTimer = null;
+    let ws = null, voiceWs = null, reconnectDelayMs = 1000, reconnectTimer = null, statusTimer = null;
+    let ttsEnabled = true, micActive = false, recognition = null, micStream = null, audioCtx = null, meterRaf = null;
     const inspectedPayloads = new Set();
     let renderedApprovalSig = "";
 
@@ -153,6 +172,7 @@
         if (statusTimer) clearInterval(statusTimer);
         statusTimer = setInterval(refreshStatus, 800);
         connectWs();
+        connectVoiceWs();
       } catch (e) {
         authToken = "";
         errEl.textContent = "Connection failed.";
@@ -172,9 +192,9 @@
         `Posture: ${(d.safety.security_posture || "unknown").toUpperCase()} | ` +
         `Capture: ${(d.capture_state || "active").toUpperCase()} | Ring: ${d.ring_len}/${d.ring_capacity} (${(d.ring_memory_mb || 0).toFixed(1)} MB) | ` +
         `Hooks: ${d.safety.hardware_hooks_active ? "ACTIVE" : (d.safety.hardware_hooks_degraded ? "DEGRADED" : "FALLBACK")} | ` +
-        `Privacy: ${d.safety.privacy_mode || "blocklist"} | ` +
+        `Privacy: ${d.safety.privacy_mode || "blocklist"} (${d.privacy_healthy === false ? "FAIL-CLOSED" : "OK"}, sup=${d.privacy_suppressed_frames || 0}) | ` +
         `Lock: ${(d.safety.workstation_lock_state || (d.safety.workstation_locked ? "locked" : "unlocked")).toUpperCase()} | ` +
-        `Audit: ${d.audit_degraded ? `DEGRADED (${d.audit_write_errors || 0})` : "OK"} | ` +
+        `Audit: ${d.audit_degraded ? `DEGRADED (${d.audit_write_errors || 0})` : (d.audit_wal_active ? "WAL-STRICT" : "OK")} (unres=${(d.unresolved_audit_transactions || []).length}) | ` +
         `TTL: ${d.token_expires_in_secs || 0}s`;
       if ((d.auth_role || authRole) === "admin") {
         refreshApprovals();
@@ -471,6 +491,172 @@
       } catch {
         scheduleReconnect();
       }
+    }
+
+    function appendConvTurn(turn) {
+      const feed = document.getElementById("convFeed");
+      if (!feed || !turn) return;
+      const line = document.createElement("div");
+      line.style.marginBottom = "4px";
+      const tag = (turn.mode || "typed").toUpperCase();
+      line.style.color = turn.speaker === "assistant" ? "#00e5ff" : "#e2e8f0";
+      line.textContent = `[${tag}/${turn.speaker}] ${turn.text}`;
+      feed.prepend(line);
+      while (feed.children.length > 60) feed.removeChild(feed.lastChild);
+    }
+
+    function speakText(text) {
+      if (!ttsEnabled || !window.speechSynthesis || !text) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.0;
+      window.speechSynthesis.speak(u);
+    }
+
+    function toggleTts() {
+      ttsEnabled = !ttsEnabled;
+      document.getElementById("ttsBtn").textContent = "TTS: " + (ttsEnabled ? "ON" : "OFF");
+      if (!ttsEnabled && window.speechSynthesis) window.speechSynthesis.cancel();
+    }
+
+    function sendInterrupt() {
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+      if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+        voiceWs.send(JSON.stringify({ type: "interrupt" }));
+      }
+      document.getElementById("voiceStateLine").textContent = "voice: interrupted | listening";
+    }
+
+    async function sendUtterance(mode, text) {
+      const clean = (text || "").trim();
+      if (!clean) return;
+      if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+        voiceWs.send(JSON.stringify({ type: "utterance", mode, text: clean, execute: true }));
+        return;
+      }
+      try {
+        const res = await fetch("/interact", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ text: clean, mode, execute: true })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          appendConvTurn({ speaker: "user", mode, text: clean });
+          appendConvTurn({ speaker: "assistant", mode, text: data.reply_text });
+          if (data.speak) speakText(data.reply_text);
+          if (data.requires_approval) refreshApprovals();
+        }
+      } catch {}
+    }
+
+    function sendTyped() {
+      const inp = document.getElementById("typedInput");
+      const text = inp.value;
+      inp.value = "";
+      sendUtterance("typed", text);
+    }
+
+    async function toggleMic() {
+      const btn = document.getElementById("micBtn");
+      if (micActive) {
+        micActive = false;
+        if (recognition) { try { recognition.stop(); } catch {} recognition = null; }
+        if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
+        if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+        if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
+        document.getElementById("micMeter").style.width = "0%";
+        document.getElementById("interimLine").textContent = "";
+        btn.textContent = "Mic: OFF";
+        return;
+      }
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        document.getElementById("interimLine").textContent = "Browser SpeechRecognition unavailable; use typed mode or machdive-py voice.";
+        return;
+      }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = audioCtx.createMediaStreamSource(micStream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const bins = new Uint8Array(analyser.frequencyBinCount);
+        const updateMeter = () => {
+          if (!micActive) return;
+          analyser.getByteFrequencyData(bins);
+          let sum = 0;
+          for (let i = 0; i < bins.length; i++) sum += bins[i];
+          const pct = Math.min(100, Math.round((sum / bins.length) * 1.4));
+          document.getElementById("micMeter").style.width = pct + "%";
+          meterRaf = requestAnimationFrame(updateMeter);
+        };
+        micActive = true;
+        btn.textContent = "Mic: LIVE";
+        updateMeter();
+
+        recognition = new SR();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = "en-US";
+        recognition.onresult = (ev) => {
+          let interim = "";
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const tr = ev.results[i][0].transcript;
+            if (ev.results[i].isFinal) {
+              if (window.speechSynthesis && window.speechSynthesis.speaking) sendInterrupt();
+              sendUtterance("voice", tr);
+              document.getElementById("interimLine").textContent = "";
+            } else {
+              interim += tr;
+            }
+          }
+          if (interim) document.getElementById("interimLine").textContent = "hearing: " + interim;
+        };
+        recognition.onend = () => {
+          if (micActive && recognition) { try { recognition.start(); } catch {} }
+        };
+        recognition.start();
+      } catch (e) {
+        micActive = false;
+        btn.textContent = "Mic: OFF";
+        document.getElementById("interimLine").textContent = "Mic permission denied or unavailable.";
+      }
+    }
+
+    async function connectVoiceWs() {
+      if (!authToken) return;
+      try {
+        const tRes = await fetch("/auth/ws-ticket", { method: "POST", headers: authHeaders() });
+        if (!tRes.ok) return;
+        const tData = await tRes.json();
+        const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+        voiceWs = new WebSocket(`${wsProto}//${location.host}/ws/voice?ticket=${encodeURIComponent(tData.ticket)}`);
+        voiceWs.onopen = () => {
+          document.getElementById("voiceStateLine").textContent = "voice: ready | ws: connected";
+        };
+        voiceWs.onclose = () => {
+          document.getElementById("voiceStateLine").textContent = "voice: idle | ws: disconnected";
+        };
+        voiceWs.onmessage = (ev) => {
+          try {
+            const m = JSON.parse(ev.data);
+            if (m.type === "voice_hello") {
+              (m.recent_turns || []).forEach(appendConvTurn);
+            } else if (m.type === "voice_state") {
+              if (m.user_turn) appendConvTurn(m.user_turn);
+              document.getElementById("voiceStateLine").textContent = `voice: ${m.state} | ws: connected`;
+            } else if (m.type === "assistant_reply") {
+              if (m.assistant_turn) appendConvTurn(m.assistant_turn);
+              if (m.response && m.response.speak) speakText(m.response.reply_text);
+              if (m.response && m.response.requires_approval) refreshApprovals();
+            } else if (m.type === "barge_in" || m.type === "safety_alert") {
+              if (window.speechSynthesis) window.speechSynthesis.cancel();
+            }
+          } catch {}
+        };
+      } catch {}
     }
 
     function scheduleReconnect() {

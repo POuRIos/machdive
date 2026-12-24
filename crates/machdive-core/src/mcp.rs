@@ -242,12 +242,27 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "machdive_audit",
-                "description": "Read the structured security and control audit log (auth events, destructive denials, human approvals, reflex arm/fire/reject, safety takeovers, idle transitions).",
+                "description": "Read the structured security and control audit log (auth events, destructive denials, human approvals, reflex arm/fire/reject, safety takeovers, idle transitions, WAL transactions).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "since_id": { "type": "integer", "default": 0 },
                         "limit": { "type": "integer", "default": 40 }
+                    }
+                }
+            },
+            {
+                "name": "machdive_interact",
+                "description": "Unified typed or voice conversational turn operating on the exact same MachDive session, task context, RBAC permissions, approval store, and safety controls. Destructive intents automatically route to out-of-band human approval.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["typed", "voice"], "default": "typed" },
+                        "execute": { "type": "boolean", "default": true },
+                        "observe_context": { "type": "boolean", "default": true },
+                        "approval_token": { "type": "string" }
                     }
                 }
             }
@@ -273,10 +288,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_tools_list_contains_eleven_tools_without_allow_destructive() {
+    fn mcp_tools_list_contains_twelve_tools_without_allow_destructive() {
         let v = mcp_tools_list();
         let tools = v["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"machdive_observe"));
         assert!(names.contains(&"machdive_act"));
@@ -284,6 +299,7 @@ mod tests {
         assert!(names.contains(&"machdive_reflex"));
         assert!(names.contains(&"machdive_events"));
         assert!(names.contains(&"machdive_audit"));
+        assert!(names.contains(&"machdive_interact"));
 
         let serialized = serde_json::to_string(&v).unwrap();
         assert!(!serialized.contains("allow_destructive"));

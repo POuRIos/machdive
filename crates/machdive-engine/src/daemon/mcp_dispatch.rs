@@ -2,6 +2,7 @@ use crate::daemon::actions::{act_internal, act_requires_capture, ActValidationEr
 use crate::daemon::handlers::{build_status, observe_internal, watch_internal};
 use crate::daemon::pipeline::get_cached_windows;
 use crate::daemon::reflex::reflex_internal;
+use crate::daemon::voice::interact_internal;
 use crate::daemon::{ensure_capture_active, AppState};
 use crate::video_clip::encode_ring_clip;
 use machdive_core::audit::AuditCategory;
@@ -287,14 +288,37 @@ async fn execute_mcp_tool(
                     );
                 }
                 "resume" => {
-                    state.safety.resume_with_role(role)?;
+                    if !role.satisfies(Role::Admin) {
+                        return Err("Forbidden: admin role required to resume".to_string());
+                    }
+                    let _tx_guard = state.strict_tx_mutex.lock().await;
+                    let receipt = if state.strict_audit {
+                        Some(state.audit.begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "mcp_safety_resume",
+                            "Resume via MCP admin",
+                        )?)
+                    } else {
+                        None
+                    };
+                    let res = state.safety.resume_with_role(role);
+                    if let Some(rc) = receipt {
+                        state.audit.finalize_transaction(
+                            rc,
+                            res.is_ok(),
+                            if res.is_ok() { "resumed" } else { "denied" },
+                        )?;
+                    } else if res.is_ok() {
+                        state.audit.record(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "resumed",
+                            "Resumed via MCP admin",
+                        );
+                    }
+                    res?;
                     state.input.drain_escape_latch();
-                    state.audit.record(
-                        AuditCategory::Safety,
-                        role.as_str(),
-                        "resumed",
-                        "Resumed via MCP admin",
-                    );
                 }
                 "add_blocklist" => {
                     if !role.satisfies(Role::Operator) {
@@ -306,17 +330,63 @@ async fn execute_mcp_tool(
                         serde_json::from_value::<Vec<String>>(args["blocklist"].clone())
                     {
                         state.safety.add_blocklist(list);
+                        state.audit.record(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "add_blocklist",
+                            "Blocklist entries added via MCP",
+                        );
                     }
                 }
                 "set_blocklist" => {
+                    if !role.satisfies(Role::Admin) {
+                        return Err("Forbidden: admin role required for set_blocklist".to_string());
+                    }
                     let list = serde_json::from_value::<Vec<String>>(args["blocklist"].clone())
                         .unwrap_or_default();
-                    state.safety.set_blocklist_with_role(list, role)?;
+                    let _tx_guard = state.strict_tx_mutex.lock().await;
+                    let receipt = if state.strict_audit {
+                        Some(state.audit.begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "mcp_set_blocklist",
+                            &format!("entries={}", list.len()),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let count = list.len();
+                    let res = state.safety.set_blocklist_with_role(list, role);
+                    if let Some(rc) = receipt {
+                        state.audit.finalize_transaction(
+                            rc,
+                            res.is_ok(),
+                            &format!("entries={count}"),
+                        )?;
+                    } else if res.is_ok() {
+                        state.audit.record(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "set_blocklist",
+                            format!("entries={count}"),
+                        );
+                    }
+                    res?;
                 }
                 other => return Err(format!("Unknown safety action: {other}")),
             }
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&state.safety.state_with_approvals(state.approvals.pending_count())).unwrap_or_default() }]
+            }))
+        }
+        "machdive_interact" => {
+            let req: machdive_core::voice::InteractRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid interact args: {e}"))?;
+            let resp = interact_internal(state, req, role)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&resp).unwrap_or_default() }]
             }))
         }
         other => Err(format!("Unknown MCP tool: {other}")),

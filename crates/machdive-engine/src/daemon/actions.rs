@@ -115,30 +115,15 @@ pub fn validate_batch_steps(
         .iter()
         .any(|s| matches!(s, ActionStep::Launch { .. }));
 
-    if state.strict_audit && (has_destructive || has_launch) {
-        let sink = state.audit.sink_status();
-        if !sink.configured || sink.degraded {
-            return Err(ActValidationError::ServiceUnavailable(
-                "Blocked by --strict-audit: persistent audit sink is degraded".to_string(),
-            ));
-        }
-    }
-
     // Determine whether destructive / non-allowlisted actions are authorized out-of-band.
+    // Perform READ-ONLY verification here so a failed pre-mutation strict-audit INTENT never
+    // consumes a single-use approval_token!
     let destructive_authorized = if role == Role::Admin && req.allow_destructive {
         true
     } else if let Some(ref tok) = req.approval_token {
         let fp = steps_fingerprint(&req.steps);
-        match state.approvals.consume(tok, &fp) {
-            Ok(()) => {
-                state.audit.record(
-                    AuditCategory::Approval,
-                    role.as_str(),
-                    "consumed",
-                    format!("steps_hash={}", &fp[..12]),
-                );
-                true
-            }
+        match state.approvals.verify_unconsumed(tok, &fp) {
+            Ok(()) => true,
             Err(e) => {
                 state
                     .audit
@@ -309,9 +294,56 @@ pub async fn act_internal(
     }
 
     let resolved_launches = validate_batch_steps(state, &req, role)?;
+    let has_sensitive = batch_has_destructive_step(&req.steps)
+        || req
+            .steps
+            .iter()
+            .any(|s| matches!(s, ActionStep::Launch { .. }))
+        || req.approval_token.is_some();
 
-    // Serialize all ReflexBus batches so concurrent callers never interleave SendInput or cursor state.
+    // Serialize all ReflexBus batches (and strict-audit WAL transactions for sensitive batches).
     let _serial = state.act_mutex.lock().await;
+    let _tx_guard = if state.strict_audit && has_sensitive {
+        Some(state.strict_tx_mutex.lock().await)
+    } else {
+        None
+    };
+
+    let wal_receipt = if state.strict_audit && has_sensitive {
+        let fp = steps_fingerprint(&req.steps);
+        let detail = format!("steps={} hash={}", req.steps.len(), &fp[..12]);
+        Some(
+            state
+                .audit
+                .begin_transaction(
+                    AuditCategory::Destructive,
+                    role.as_str(),
+                    "act_batch",
+                    &detail,
+                )
+                .map_err(ActValidationError::ServiceUnavailable)?,
+        )
+    } else {
+        None
+    };
+
+    // Consume single-use approval_token ONLY AFTER durable write-ahead INTENT has succeeded.
+    if let Some(ref tok) = req.approval_token {
+        let fp = steps_fingerprint(&req.steps);
+        if let Err(e) = state.approvals.consume(tok, &fp) {
+            if let Some(rc) = wal_receipt {
+                let _ = state.audit.finalize_transaction(rc, false, &e);
+            }
+            return Err(ActValidationError::Forbidden(e));
+        }
+        state.audit.record(
+            AuditCategory::Approval,
+            role.as_str(),
+            "consumed",
+            format!("steps_hash={}", &fp[..12]),
+        );
+    }
+
     state.safety.set_batch_active(true);
     let _active_guard = BatchActiveGuard(&state.safety);
 
@@ -323,6 +355,9 @@ pub async fn act_internal(
         let esc_down = state.input.is_escape_pressed();
         if let Some(reason) = state.safety.check_takeover(actual_cursor, esc_down) {
             state.input.release_all_held();
+            if let Some(rc) = wal_receipt {
+                let _ = state.audit.finalize_transaction(rc, false, &reason);
+            }
             return Ok(ActBatchResponse {
                 ok: false,
                 executed_steps: idx,
@@ -348,6 +383,9 @@ pub async fn act_internal(
                 .state()
                 .last_takeover_reason
                 .unwrap_or_else(|| "Emergency stop activated".to_string());
+            if let Some(rc) = wal_receipt {
+                let _ = state.audit.finalize_transaction(rc, false, &reason);
+            }
             results.push(StepResult {
                 index: idx,
                 op: op_name,
@@ -395,6 +433,9 @@ pub async fn act_internal(
             }
             Err(err) => {
                 state.input.release_all_held();
+                if let Some(rc) = wal_receipt {
+                    let _ = state.audit.finalize_transaction(rc, false, &err);
+                }
                 results.push(StepResult {
                     index: idx,
                     op: op_name,
@@ -437,6 +478,17 @@ pub async fn act_internal(
 
     state.safety.clear_synthetic_cursor();
 
+    let mut audit_final_err: Option<String> = None;
+    if let Some(rc) = wal_receipt {
+        if let Err(e) =
+            state
+                .audit
+                .finalize_transaction(rc, true, &format!("executed_steps={}", results.len()))
+        {
+            audit_final_err = Some(e);
+        }
+    }
+
     let obs = if req.return_observation {
         observe_internal(
             state,
@@ -449,6 +501,12 @@ pub async fn act_internal(
     } else {
         None
     };
+
+    if let Some(err) = audit_final_err {
+        return Err(ActValidationError::ServiceUnavailable(format!(
+            "Action executed but strict-audit finalization failed; subsystem degraded: {err}"
+        )));
+    }
 
     Ok(ActBatchResponse {
         ok: true,

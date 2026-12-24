@@ -62,9 +62,11 @@ pub fn get_cached_windows(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo
     refresh_window_cache(state)
 }
 
-pub fn refresh_window_cache(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
+pub fn refresh_window_cache_checked(
+    state: &AppState,
+) -> Result<(Vec<DisplayInfo>, Vec<WindowInfo>), String> {
     let displays = state.a11y.list_displays();
-    let windows = state.a11y.list_windows();
+    let windows = state.a11y.try_list_windows()?;
     let fg_hwnd = state.a11y.foreground_hwnd_id();
     {
         let mut cache = state.window_cache.write();
@@ -73,7 +75,25 @@ pub fn refresh_window_cache(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowIn
         cache.fg_hwnd = fg_hwnd;
         cache.updated_at = Some(Instant::now());
     }
-    (displays, windows)
+    state
+        .privacy_mask_updated_ms
+        .store(now_epoch_ms(), Ordering::Release);
+    state.privacy_healthy.store(true, Ordering::Release);
+    *state.privacy_last_error.write() = None;
+    Ok((displays, windows))
+}
+
+pub fn refresh_window_cache(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
+    match refresh_window_cache_checked(state) {
+        Ok(res) => res,
+        Err(err) => {
+            state.privacy_healthy.store(false, Ordering::Release);
+            state.privacy_errors.fetch_add(1, Ordering::Relaxed);
+            *state.privacy_last_error.write() = Some(err);
+            let cache = state.window_cache.read();
+            (cache.displays.clone(), cache.windows.clone())
+        }
+    }
 }
 
 pub fn cleanup_expired_clips(dir: &std::path::Path, retention_secs: u64) {
@@ -100,8 +120,19 @@ pub fn cleanup_expired_clips(dir: &std::path::Path, retention_secs: u64) {
 }
 
 pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend>) {
-    // Synchronous window/privacy refresh before frame #1 so ingress redaction is never stale on wake.
-    let windows = refresh_window_cache(state).1;
+    // Synchronous window/privacy refresh before frame #1; fail closed if enumeration fails.
+    let windows = match refresh_window_cache_checked(state) {
+        Ok((_, w)) => w,
+        Err(err) => {
+            state.privacy_healthy.store(false, Ordering::Release);
+            state.privacy_errors.fetch_add(1, Ordering::Relaxed);
+            state
+                .privacy_suppressed_frames
+                .fetch_add(1, Ordering::Relaxed);
+            *state.privacy_last_error.write() = Some(err);
+            return;
+        }
+    };
     for _ in 0..8 {
         let t0 = Instant::now();
         if let Ok(CaptureOutcome::Frame {
@@ -320,8 +351,38 @@ pub fn spawn_background_threads(
                                     .unwrap_or(true)
                         };
                         let windows = if cache_stale {
-                            refresh_window_cache(&st_cap).1
+                            match refresh_window_cache_checked(&st_cap) {
+                                Ok((_, w)) => w,
+                                Err(err) => {
+                                    // Fail closed: zeroize raw frame and suppress instead of publishing unredacted pixels.
+                                    machdive_core::security::zeroize_bytes(&mut bgra);
+                                    st_cap.privacy_healthy.store(false, Ordering::Release);
+                                    st_cap.privacy_errors.fetch_add(1, Ordering::Relaxed);
+                                    st_cap
+                                        .privacy_suppressed_frames
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    *st_cap.privacy_last_error.write() = Some(err);
+                                    st_cap.capture_healthy.store(false, Ordering::Release);
+                                    continue;
+                                }
+                            }
                         } else {
+                            let mask_age_ms = now_epoch_ms().saturating_sub(
+                                st_cap.privacy_mask_updated_ms.load(Ordering::Acquire),
+                            );
+                            if mask_age_ms > crate::daemon::MAX_PRIVACY_MASK_AGE_MS {
+                                machdive_core::security::zeroize_bytes(&mut bgra);
+                                st_cap.privacy_healthy.store(false, Ordering::Release);
+                                st_cap
+                                    .privacy_suppressed_frames
+                                    .fetch_add(1, Ordering::Relaxed);
+                                *st_cap.privacy_last_error.write() = Some(format!(
+                                    "Privacy mask cache stale ({mask_age_ms} ms > {} ms)",
+                                    crate::daemon::MAX_PRIVACY_MASK_AGE_MS
+                                ));
+                                st_cap.capture_healthy.store(false, Ordering::Release);
+                                continue;
+                            }
                             st_cap.window_cache.read().windows.clone()
                         };
 

@@ -3,7 +3,7 @@ members = ["crates/machdive-core", "crates/machdive-engine"]
 resolver = "2"
 
 [workspace.package]
-version = "3.1.1"
+version = "3.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["Pouria Omidi <POuRIos@users.noreply.github.com>"]

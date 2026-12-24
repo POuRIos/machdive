@@ -1,4 +1,4 @@
-"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.1.1 (Sentinel Hardened)."""
+"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.0 (Sentinel Live)."""
 
 from __future__ import annotations
 
@@ -59,19 +59,19 @@ def make_hero(v3: dict) -> None:
     f_val = load_font(38, bold=True, mono=True)
     f_lbl = load_font(16)
 
-    draw.text((88, 70), "MACHDIVE v3.1.1 SENTINEL HARDENED  •  LIVE-VIDEO DESKTOP VISION & CONTROL", fill=(0, 229, 255), font=f_mono)
-    draw.text((84, 114), "MachDive 3.1.1", fill=(248, 250, 252), font=f_title)
-    draw.text((88, 212), "Lazy 60 FPS WGC capture, multi-monitor DPI privacy redaction, hardware LL hooks,", fill=(148, 163, 184), font=f_sub)
-    draw.text((88, 252), "untruncated SHA-256 approvals, --strict-audit, 11 MCP tools & SLSA immutable releases.", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 70), "MACHDIVE v3.2.0 SENTINEL LIVE  •  WAL AUDIT, PRIVACY & EXPERIMENTAL VOICE LAYER", fill=(0, 229, 255), font=f_mono)
+    draw.text((84, 114), "MachDive 3.2", fill=(248, 250, 252), font=f_title)
+    draw.text((88, 212), "Durable write-ahead strict audit, fail-closed privacy masking, restricted fallback,", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 252), "and our first experimental real-time voice layer, provider-agnostic by design.", fill=(148, 163, 184), font=f_sub)
 
     px = 88
     for label, col in [
+        ("WAL Strict Audit", (244, 63, 94)),
+        ("Fail-Closed Privacy", (16, 185, 129)),
+        ("Experimental Voice", (168, 85, 247)),
         ("Lazy WGC 60 FPS", (0, 229, 255)),
-        ("Multi-Monitor DPI", (16, 185, 129)),
-        ("Untruncated Approvals", (245, 158, 11)),
-        ("--strict-audit", (244, 63, 94)),
         ("SLSA Immutable", (56, 189, 248)),
-        ("11 MCP Tools", (168, 85, 247)),
+        ("12 MCP Tools", (245, 158, 11)),
     ]:
         px = draw_pill(draw, px, 326, label, col, f_pill)
 
@@ -107,14 +107,14 @@ def make_architecture() -> None:
     f_b = load_font(17)
     f_mono = load_font(16, bold=True, mono=True)
 
-    draw.text((72, 42), "MachDive v3.1.1 Sentinel Hardened Architecture", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 90), "Lazy WGC + live monitor DPI -> Multi-monitor ingress privacy -> Zeroized RAM ring -> Hardened ReflexBus & 11 MCP tools", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 42), "MachDive v3.2.0 Sentinel Live Architecture", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 90), "Lazy WGC + DPI -> Fail-closed privacy -> Zeroized RAM ring -> WAL Strict Audit, Experimental Voice & 12 MCP tools", fill=(148, 163, 184), font=f_sub)
 
     top = [
         (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nLive GetMonitorInfoW origin\nGetDpiForMonitor scaling\nAuto-stop & DXGI/GDI fallback", (0, 229, 255)),
-        (452, 160, 330, 210, "2. Ingress Privacy", "Multi-monitor origin aligned\n27-keyword blocklist/allowlist\n16px drag-pad + 250ms trail\nZeroized BufferPool in RAM", (56, 189, 248)),
-        (832, 160, 330, 210, "3. RAM Cache & Audit", "Pre-encoded DeltaPatch/Foveal\n256-event optical timeline\n512-entry AuditLog + JSONL\nOptional --strict-audit (503)", (16, 185, 129)),
-        (1212, 160, 316, 210, "4. Live Transports", "Binary WS (single ticket)\n11 MCP tools (stdio + HTTP)\nKeep-Alive TCP_NODELAY SDK\nMinimal /health {\"ok\":true}", (168, 85, 247)),
+        (452, 160, 330, 210, "2. Fail-Closed Privacy", "Checked EnumWindows()\nZeroize & suppress on error\n250ms max mask age guard\nHTTP 503 on unsafe frames", (56, 189, 248)),
+        (832, 160, 330, 210, "3. WAL Strict Audit", "INTENT -> mutate -> COMMIT\nflush() + sync_data() barrier\nACL re-verify on every write\nStartup crash recovery", (244, 63, 94)),
+        (1212, 160, 316, 210, "4. Voice (Exp.) + MCP", "Provider-agnostic voice layer\n12 MCP tools (stdio + HTTP)\nWeb Speech mic + barge-in TTS\nBinary WS + TCP_NODELAY SDK", (168, 85, 247)),
     ]
     for nx, ny, nw, nh, title, body, col in top:
         draw.rounded_rectangle([nx, ny, nx + nw, ny + nh], radius=14, fill=(13, 20, 33), outline=col, width=2)
@@ -148,7 +148,7 @@ def make_benchmarks(v3: dict) -> None:
     f_lbl = load_font(18)
     f_val = load_font(17, bold=True, mono=True)
 
-    draw.text((72, 38), "MachDive v3.1.1 Honest Self-Measured Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 38), "MachDive v3.2.0 Honest Self-Measured Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
     draw.text((72, 84), "Separates warm IPC, default RAM cache, fresh CPU JPEG encode, native WGC capture & 2.5s WS sample", fill=(148, 163, 184), font=f_sub)
 
     draw.rounded_rectangle([72, 140, 860, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
@@ -207,7 +207,7 @@ def main() -> None:
     make_hero(v3)
     make_architecture()
     make_benchmarks(v3)
-    print("Regenerated v3.1.1 Sentinel Hardened PNG assets.")
+    print("Regenerated v3.2.0 Sentinel Live PNG assets.")
 
 
 if __name__ == "__main__":

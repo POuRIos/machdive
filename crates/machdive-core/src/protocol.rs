@@ -610,6 +610,20 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub strict_audit: bool,
     #[serde(default)]
+    pub audit_wal_active: bool,
+    #[serde(default)]
+    pub unresolved_audit_transactions: Vec<crate::audit::UnresolvedAuditTx>,
+    #[serde(default)]
+    pub privacy_healthy: bool,
+    #[serde(default)]
+    pub privacy_errors: u64,
+    #[serde(default)]
+    pub privacy_suppressed_frames: u64,
+    #[serde(default)]
+    pub privacy_mask_age_ms: u64,
+    #[serde(default)]
+    pub privacy_last_error: Option<String>,
+    #[serde(default)]
     pub capture_origin: (i32, i32),
     pub hud_enabled: bool,
     pub safety: SafetyState,

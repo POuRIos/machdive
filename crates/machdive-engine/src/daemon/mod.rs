@@ -4,6 +4,7 @@ pub mod mcp_dispatch;
 pub mod pipeline;
 pub mod reflex;
 pub mod session;
+pub mod voice;
 
 pub use actions::act_internal;
 pub use handlers::{build_status, observe_internal, watch_internal};
@@ -26,16 +27,18 @@ use machdive_core::protocol::{DisplayInfo, Rect, WindowInfo};
 use machdive_core::ring_buffer::VideoRingBuffer;
 use machdive_core::safety::{PrivacyMode, SafetyGuard};
 use machdive_core::security::{ApprovalStore, LaunchPolicy, SessionTokenStore, TokenBucketLimiter};
+use machdive_core::voice::ConversationStore;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify, Semaphore};
 
 pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 pub const STALE_FRAME_MS: u64 = 250;
+pub const MAX_PRIVACY_MASK_AGE_MS: u64 = 250;
 
 #[derive(Deserialize, Default)]
 pub struct StreamQuery {
@@ -132,6 +135,10 @@ pub struct AppState {
     pub approvals: Arc<ApprovalStore>,
     pub audit: Arc<AuditLog>,
     pub strict_audit: bool,
+    pub strict_tx_mutex: Arc<AsyncMutex<()>>,
+    pub conversation: Arc<ConversationStore>,
+    pub voice_tx: broadcast::Sender<serde_json::Value>,
+    pub ws_voice_subscribers: Arc<AtomicUsize>,
     pub limiter: Arc<TokenBucketLimiter>,
     pub launch_policy: Arc<LaunchPolicy>,
     pub target_fps: u32,
@@ -152,6 +159,11 @@ pub struct AppState {
     pub last_observe_ms: Arc<AtomicU64>,
     pub capture_healthy: Arc<AtomicBool>,
     pub capture_errors: Arc<AtomicU64>,
+    pub privacy_healthy: Arc<AtomicBool>,
+    pub privacy_errors: Arc<AtomicU64>,
+    pub privacy_suppressed_frames: Arc<AtomicU64>,
+    pub privacy_last_error: Arc<RwLock<Option<String>>>,
+    pub privacy_mask_updated_ms: Arc<AtomicU64>,
     pub capture_active: Arc<AtomicBool>,
     pub capture_wanted: Arc<AtomicBool>,
     pub capture_state: Arc<RwLock<String>>,
@@ -270,11 +282,20 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
-    let audit = Arc::new(AuditLog::new(512, cfg.audit_log_path.clone()));
+    let audit = if cfg.strict_audit {
+        let path = cfg
+            .audit_log_path
+            .clone()
+            .ok_or_else(|| "--strict-audit requires --audit-log <path>".to_string())?;
+        Arc::new(AuditLog::new_strict(512, path)?)
+    } else {
+        Arc::new(AuditLog::new(512, cfg.audit_log_path.clone()))
+    };
     let init_sink = audit.sink_status();
     safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
     let approvals = Arc::new(ApprovalStore::new());
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
+    let (voice_tx, _) = broadcast::channel(64);
 
     // Prime window cache synchronously before frame #1.
     let windows_init = {
@@ -353,6 +374,10 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         approvals,
         audit,
         strict_audit: cfg.strict_audit,
+        strict_tx_mutex: Arc::new(AsyncMutex::new(())),
+        conversation: Arc::new(ConversationStore::new()),
+        voice_tx,
+        ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),
         limiter: Arc::new(TokenBucketLimiter::new()),
         launch_policy,
         target_fps: fps,
@@ -373,6 +398,11 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         last_observe_ms: Arc::new(AtomicU64::new(session::now_epoch_ms())),
         capture_healthy: Arc::new(AtomicBool::new(true)),
         capture_errors: Arc::new(AtomicU64::new(0)),
+        privacy_healthy: Arc::new(AtomicBool::new(true)),
+        privacy_errors: Arc::new(AtomicU64::new(0)),
+        privacy_suppressed_frames: Arc::new(AtomicU64::new(0)),
+        privacy_last_error: Arc::new(RwLock::new(None)),
+        privacy_mask_updated_ms: Arc::new(AtomicU64::new(session::now_epoch_ms())),
         capture_active: Arc::new(AtomicBool::new(has_initial_cap)),
         capture_wanted: Arc::new(AtomicBool::new(has_initial_cap)),
         capture_state: Arc::new(RwLock::new(
@@ -465,6 +495,11 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .route("/stop", post(handlers::handle_stop))
         .route("/stream/mjpeg", get(handlers::handle_mjpeg))
         .route("/ws/live", get(handlers::handle_ws_live))
+        .route("/ws/voice", get(handlers::handle_ws_voice))
+        .route("/interact", post(handlers::handle_interact))
+        .route("/conversation", get(handlers::handle_conversation))
+        .route("/voice/status", get(handlers::handle_voice_status))
+        .route("/voice/config", post(handlers::handle_voice_config))
         .route("/mcp", post(handlers::handle_http_mcp))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(

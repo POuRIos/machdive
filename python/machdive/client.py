@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v3.1.1."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v3.2.0."""
 
 from __future__ import annotations
 
@@ -50,10 +50,12 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive client for MachDive v3.1.1 (Sentinel Hardened).
+    """Persistent HTTP/1.1 keep-alive client for MachDive v3.2.0 (Sentinel Live).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
+    By default, `allow_fallback=False` so missing native binaries NEVER silently downgrade
+    to the restricted experimental Python fallback.
     """
 
     def __init__(
@@ -65,6 +67,9 @@ class MachDiveClient:
         role: str = "operator",
         token: Optional[str] = None,
         extra_args: Optional[List[str]] = None,
+        allow_fallback: bool = False,
+        require_native_hooks: bool = False,
+        require_strict_audit: bool = False,
     ) -> None:
         self.default_port = port
         self.fps = fps
@@ -72,6 +77,9 @@ class MachDiveClient:
         self.startup_timeout = startup_timeout
         self.role = role.strip().lower()
         self._extra_args = list(extra_args or [])
+        self.allow_fallback = allow_fallback
+        self.require_native_hooks = require_native_hooks
+        self.require_strict_audit = require_strict_audit or ("--strict-audit" in self._extra_args)
         if token is None and self.role == "admin":
             env_adm = os.environ.get("MACHDIVE_ADMIN_TOKEN", "").strip()
             token = env_adm if env_adm else None
@@ -149,10 +157,25 @@ class MachDiveClient:
         except Exception:
             return False
 
+    def _verify_capabilities(self) -> None:
+        if not (self.require_native_hooks or self.require_strict_audit):
+            return
+        st = self.status()
+        if self.require_native_hooks and not st.get("safety", {}).get("hardware_hooks_active", False):
+            raise MachDiveError(
+                "Connected daemon does not provide active native hardware safety hooks "
+                f"(backend={st.get('capture_backend')})"
+            )
+        if self.require_strict_audit and not (st.get("strict_audit", False) and st.get("audit_wal_active", False)):
+            raise MachDiveError(
+                "Connected daemon does not provide durable write-ahead --strict-audit guarantees"
+            )
+
     def ensure_running(self) -> None:
         if self._port and self._token and self._conn is not None:
             return
         if self._load_session() and self._health_ok():
+            self._verify_capabilities()
             return
         if not self.auto_start:
             raise MachDiveError("MachDive daemon is not running and auto_start=False")
@@ -168,6 +191,16 @@ class MachDiveClient:
         if native:
             cmd = [str(native), "daemon", "--port", str(self.default_port), "--fps", str(self.fps)]
         else:
+            if not self.allow_fallback:
+                raise MachDiveError(
+                    "Native Rust `machdive` binary not found. Refusing silent downgrade to restricted Python fallback "
+                    "(pass allow_fallback=True only when reduced experimental capabilities are acceptable)."
+                )
+            if self.require_native_hooks or self.require_strict_audit:
+                raise MachDiveError(
+                    "Native Rust `machdive` binary is required for native hardware hooks or --strict-audit WAL; "
+                    "Python fallback cannot satisfy these requirements."
+                )
             cmd = [
                 sys.executable,
                 "-m",
@@ -196,6 +229,7 @@ class MachDiveClient:
         deadline = time.monotonic() + self.startup_timeout
         while time.monotonic() < deadline:
             if self._load_session() and self._health_ok():
+                self._verify_capabilities()
                 return
             time.sleep(0.05)
         raise MachDiveError("Timed out waiting for MachDive daemon to become healthy")
@@ -462,6 +496,49 @@ class MachDiveClient:
         if blocklist is not None:
             payload["blocklist"] = blocklist
         return self._request("POST", "/safety", payload)
+
+    def interact(
+        self,
+        text: str,
+        mode: str = "typed",
+        execute: bool = True,
+        observe_context: bool = True,
+        approval_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Unified typed or voice conversational turn sharing the same session and safety engine."""
+        payload: Dict[str, Any] = {
+            "text": text,
+            "mode": mode,
+            "execute": execute,
+            "observe_context": observe_context,
+        }
+        if approval_token is not None:
+            payload["approval_token"] = approval_token
+        return self._request("POST", "/interact", payload)
+
+    def conversation(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
+        return self._request("GET", f"/conversation?since_id={int(since_id)}&limit={int(limit)}")
+
+    def voice_status(self) -> Dict[str, Any]:
+        return self._request("GET", "/voice/status")
+
+    def voice_config(
+        self,
+        tts_enabled: Optional[bool] = None,
+        barge_in_enabled: Optional[bool] = None,
+        language: Optional[str] = None,
+        speech_rate: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if tts_enabled is not None:
+            payload["tts_enabled"] = tts_enabled
+        if barge_in_enabled is not None:
+            payload["barge_in_enabled"] = barge_in_enabled
+        if language is not None:
+            payload["language"] = language
+        if speech_rate is not None:
+            payload["speech_rate"] = speech_rate
+        return self._request("POST", "/voice/config", payload)
 
     def stop(self) -> Dict[str, Any]:
         if not (self._load_session() and self._health_ok()):

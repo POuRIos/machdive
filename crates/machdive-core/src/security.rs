@@ -259,6 +259,22 @@ impl SessionTokenStore {
         }
     }
 
+    /// Read-only verification of `refresh_token` without mutating session state.
+    pub fn verify_refresh_token(&self, presented_refresh: &str) -> Result<(), AuthError> {
+        if presented_refresh.is_empty() {
+            return Err(AuthError::Unauthorized);
+        }
+        let st = self.inner.read();
+        let now = Instant::now();
+        if st.revoked || now >= st.max_session_expires_at {
+            return Err(AuthError::Unauthorized);
+        }
+        if !ct_eq(presented_refresh.as_bytes(), st.refresh_token.as_bytes()) {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(())
+    }
+
     /// Renews `observer`, `operator`, and `refresh` tokens using the current `refresh_token`.
     /// Works even AFTER `expires_at` elapsed during a long idle period (as long as the session
     /// has not been revoked and `max_session_expires_at` has not passed).
@@ -597,6 +613,62 @@ impl ApprovalStore {
         })
     }
 
+    /// Read-only check that an approval token is valid, approved, unexpired, and matches `expected_steps_hash`.
+    /// Call before durable write-ahead audit `INTENT` so a failed audit write never consumes the token.
+    pub fn verify_unconsumed(
+        &self,
+        approval_token: &str,
+        expected_steps_hash: &str,
+    ) -> Result<(), String> {
+        if approval_token.is_empty() {
+            return Err("Empty approval_token".to_string());
+        }
+        let map = self.inner.read();
+        let now = Instant::now();
+        let mut matched_hash: Option<String> = None;
+        for rec in map.values() {
+            if rec.state == ApprovalState::Approved && rec.expires_at > now {
+                if let Some(ref tok) = rec.token {
+                    if ct_eq(approval_token.as_bytes(), tok.as_bytes()) {
+                        matched_hash = Some(rec.steps_hash.clone());
+                    }
+                }
+            }
+        }
+        let Some(steps_hash) = matched_hash else {
+            return Err("Invalid, expired, or already-used approval_token".to_string());
+        };
+        if !ct_eq(expected_steps_hash.as_bytes(), steps_hash.as_bytes()) {
+            return Err("approval_token does not match the submitted action steps".to_string());
+        }
+        Ok(())
+    }
+
+    /// Read-only preflight check that a pending approval exists and is eligible to be approved.
+    pub fn can_decide(&self, request_id: &str, approve: bool) -> Result<(), String> {
+        let map = self.inner.read();
+        let now = Instant::now();
+        let rec = map
+            .get(request_id)
+            .filter(|r| r.expires_at > now && r.state != ApprovalState::Consumed)
+            .ok_or_else(|| "Approval request not found or expired".to_string())?;
+        if rec.state != ApprovalState::Pending {
+            return Err(format!("Approval request already in state {:?}", rec.state));
+        }
+        if approve {
+            let has_truncated = rec.steps_preview.iter().any(|p| {
+                p.details
+                    .get("truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+            if has_truncated {
+                return Err("Cannot approve an action batch with a truncated preview".to_string());
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically consumes a single-use approval token if it matches `expected_steps_hash`.
     pub fn consume(&self, approval_token: &str, expected_steps_hash: &str) -> Result<(), String> {
         if approval_token.is_empty() {
@@ -712,6 +784,205 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> bool {
         format!("http://[::1]:{port}"),
     ];
     allowed.iter().any(|a| a == &o)
+}
+
+#[cfg(windows)]
+fn current_windows_identity() -> Result<(String, String), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let who = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("whoami failed: {e}"))?;
+    if !who.status.success() {
+        return Err("whoami returned non-zero status".to_string());
+    }
+    let line = String::from_utf8_lossy(&who.stdout);
+    let mut parts = line.trim().splitn(2, ',');
+    let account = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Could not parse current user account name".to_string())?;
+    let sid = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| s.starts_with("S-1-"))
+        .ok_or_else(|| "Could not parse current user SID".to_string())?;
+    Ok((account, sid))
+}
+
+/// Restricts directory/file ACLs strictly to the current user (owner-only).
+pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
+    if is_reparse_or_symlink(path) {
+        return Err(format!(
+            "Refusing to modify ACL on symlink/reparse point: {}",
+            path.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let (_account, sid) = current_windows_identity()?;
+        let grant = if is_dir {
+            format!("*{sid}:(OI)(CI)(F)")
+        } else {
+            format!("*{sid}:(F)")
+        };
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", &grant])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("icacls failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "icacls failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod failed: {e}"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, is_dir);
+        Ok(())
+    }
+}
+
+/// Verifies that `path` is not a symlink and has owner-only permissions with no inherited or non-owner ACEs.
+pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat failed for {}: {e}", path.display()))?;
+    if is_reparse_or_symlink(path) {
+        return Err(format!(
+            "Refusing symlink/reparse point for sensitive path: {}",
+            path.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let (account, sid) = current_windows_identity()?;
+        let account_lc = account.to_ascii_lowercase();
+        let short_name_lc = account
+            .rsplit('\\')
+            .next()
+            .unwrap_or(&account)
+            .to_ascii_lowercase();
+        let sid_lc = sid.to_ascii_lowercase();
+
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("icacls verify failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "icacls verify failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let path_prefix = path.to_string_lossy().to_ascii_lowercase();
+        let mut saw_owner_ace = false;
+
+        for raw_line in stdout.lines() {
+            let mut trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lc = trimmed.to_ascii_lowercase();
+            if lc.starts_with("successfully processed") {
+                continue;
+            }
+            if lc.starts_with(&path_prefix) {
+                trimmed = trimmed[path_prefix.len()..].trim();
+            }
+            if trimmed.is_empty() || !trimmed.contains(':') {
+                continue;
+            }
+            if trimmed.contains("(I)") {
+                return Err(format!(
+                    "Unexpected inherited ACE on {}: {trimmed}",
+                    path.display()
+                ));
+            }
+            let principal = trimmed
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('*')
+                .to_ascii_lowercase();
+
+            if matches!(
+                principal.as_str(),
+                "everyone"
+                    | "builtin\\users"
+                    | "users"
+                    | "nt authority\\authenticated users"
+                    | "authenticated users"
+                    | "s-1-1-0"
+                    | "s-1-5-32-545"
+                    | "s-1-5-11"
+            ) {
+                return Err(format!(
+                    "Forbidden broad ACL principal '{principal}' on {}",
+                    path.display()
+                ));
+            }
+
+            if principal == account_lc
+                || principal == sid_lc
+                || principal.ends_with(&format!("\\{short_name_lc}"))
+            {
+                saw_owner_ace = true;
+            } else {
+                return Err(format!(
+                    "Unexpected non-owner ACL principal '{principal}' on {}",
+                    path.display()
+                ));
+            }
+        }
+
+        if !saw_owner_ace {
+            return Err(format!("No owner ACE verified on {}", path.display()));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "Sensitive file {} has overly permissive mode {mode:o}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (meta, path);
+        Ok(())
+    }
 }
 
 pub fn is_reparse_or_symlink(path: &Path) -> bool {

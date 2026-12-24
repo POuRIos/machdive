@@ -1,4 +1,13 @@
-"""Hardened pure-Python fallback daemon with v3.1.1 security parity."""
+"""Restricted, experimental pure-Python fallback daemon (MachDive v3.2.0).
+
+IMPORTANT:
+- This fallback does NOT provide native WGC 60 FPS capture, WH_KEYBOARD_LL/WH_MOUSE_LL
+  hardware hooks, or durable write-ahead `--strict-audit` guarantees.
+- It is explicitly classified as `experimental_restricted_fallback`.
+- Requesting `--strict-audit` fails startup immediately with a non-zero exit code.
+- Unsupported `/act` operations are rejected preflight with HTTP 501 (never false success).
+- Privacy enumeration failures fail closed (suppressing unredacted frames with HTTP 503).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +22,7 @@ import json
 import os
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +38,13 @@ except ImportError:  # pragma: no cover
     ImageGrab = None
 
 ROLE_RANK = {"observer": 1, "operator": 2, "admin": 3}
+MAX_PRIVACY_MASK_AGE_SECS = 0.25
+
+SUPPORTED_OPS = (
+    {"sleep", "move", "click", "rclick", "dblclick"}
+    if os.name == "nt"
+    else {"sleep"}
+)
 
 DEFAULT_PRIVACY_BLOCKLIST = [
     "1password", "bitwarden", "keepass", "lastpass", "dashlane", "keychain",
@@ -74,8 +91,7 @@ def _has_destructive_step(steps: List[Dict[str, Any]]) -> bool:
             return True
         if op == "press":
             keys = {_canonical_key(p) for p in str(st.get("combo", "")).split("+") if p.strip()}
-            combined = keys | held
-            if any(d.issubset(combined) for d in DESTRUCTIVE_SETS):
+            if any(d.issubset(keys | held) for d in DESTRUCTIVE_SETS):
                 return True
         elif op == "key_down":
             ck = _canonical_key(str(st.get("key", "")))
@@ -187,36 +203,120 @@ def _write_session_secure(data: Dict[str, Any]) -> Path:
 
 
 def _win_privacy_rects(blocklist: List[str]) -> List[Tuple[int, int, int, int]]:
-    if os.name != "nt" or not blocklist:
+    """Enumerates visible sensitive windows on Windows.
+
+    FAIL-CLOSED: Raises RuntimeError if EnumWindows fails rather than returning `[]`.
+    """
+    if os.name != "nt":
+        return []
+    if not blocklist:
         return []
     rects: List[Tuple[int, int, int, int]] = []
+    enum_errors: List[str] = []
     user32 = ctypes.windll.user32
 
     class RECT(ctypes.Structure):
-        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     def enum_cb(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value.lower()
-        if any(kw in title for kw in blocklist):
-            r = RECT()
-            if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.lower()
+            if any(kw in title for kw in blocklist):
+                r = RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                    enum_errors.append("GetWindowRect failed for sensitive window")
+                    return False
                 if r.right > r.left and r.bottom > r.top:
                     rects.append((r.left - 16, r.top - 16, r.right + 16, r.bottom + 16))
+        except Exception as exc:
+            enum_errors.append(str(exc))
+            return False
         return True
 
-    try:
-        user32.EnumWindows(enum_cb, 0)
-    except Exception:
-        pass
+    ok = user32.EnumWindows(enum_cb, 0)
+    if enum_errors:
+        raise RuntimeError(f"Privacy window enumeration failed: {enum_errors[0]}")
+    if not ok:
+        raise RuntimeError("Win32 EnumWindows returned false")
     return rects
+
+
+def _validate_coord(x: Any, y: Any) -> Tuple[int, int]:
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        raise ValueError("Coordinates x and y must be numeric")
+    ix, iy = int(x), int(y)
+    if ix < -16384 or ix > 32768 or iy < -16384 or iy > 32768:
+        raise ValueError(f"Coordinate ({ix}, {iy}) is out of allowed desktop bounds")
+    return ix, iy
+
+
+def _validate_batch_preflight(steps: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Validates schema, limits, and coordinates for the entire batch before side effects.
+
+    Returns `(validated_steps, unsupported_ops)`. Raises `ValueError` for malformed requests.
+    """
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty list")
+    if len(steps) > 64:
+        raise ValueError("Maximum 64 steps per batch")
+    unsupported: List[str] = []
+    out: List[Dict[str, Any]] = []
+    for idx, st in enumerate(steps):
+        if not isinstance(st, dict):
+            raise ValueError(f"steps[{idx}] must be an object")
+        op = st.get("op")
+        if not isinstance(op, str) or not op.strip():
+            raise ValueError(f"steps[{idx}].op must be a non-empty string")
+        op_n = op.strip().lower()
+        if op_n in ("move", "click", "rclick", "dblclick"):
+            _validate_coord(st.get("x"), st.get("y"))
+        elif op_n == "sleep":
+            ms = st.get("ms")
+            if not isinstance(ms, (int, float)) or ms < 0 or ms > 15_000:
+                raise ValueError(f"steps[{idx}].ms must be in [0, 15000]")
+        elif op_n == "type":
+            txt = st.get("text", "")
+            if not isinstance(txt, str) or len(txt.encode("utf-8")) > 4096:
+                raise ValueError(f"steps[{idx}].text exceeds 4096 byte limit")
+        elif op_n == "paste":
+            txt = st.get("text", "")
+            if not isinstance(txt, str) or len(txt.encode("utf-8")) > 65536:
+                raise ValueError(f"steps[{idx}].text exceeds 65536 byte limit")
+        if op_n not in SUPPORTED_OPS and op_n not in unsupported:
+            unsupported.append(op_n)
+        out.append(st)
+    return out, unsupported
+
+
+def _exec_win_move(x: int, y: int) -> None:
+    if os.name != "nt":
+        raise RuntimeError("Mouse move unsupported on non-Windows fallback")
+    if not ctypes.windll.user32.SetCursorPos(int(x), int(y)):
+        raise RuntimeError(f"Win32 SetCursorPos({x}, {y}) failed (UIPI or invalid desktop)")
+
+
+def _exec_win_click(x: int, y: int, button: str = "left", count: int = 1) -> None:
+    if os.name != "nt":
+        raise RuntimeError("Mouse click unsupported on non-Windows fallback")
+    user32 = ctypes.windll.user32
+    _exec_win_move(x, y)
+    down_flag, up_flag = (0x0008, 0x0010) if button == "right" else (0x0002, 0x0004)
+    for _ in range(max(1, count)):
+        user32.mouse_event(down_flag, 0, 0, 0, 0)
+        user32.mouse_event(up_flag, 0, 0, 0, 0)
 
 
 class FallbackState:
@@ -241,6 +341,14 @@ class FallbackState:
         self.blocklist = list(DEFAULT_PRIVACY_BLOCKLIST)
         self.seq = 0
         self.redacted_windows = 0
+        self.capture_healthy = True
+        self.capture_errors = 0
+        self.last_capture_error: Optional[str] = None
+        self.privacy_healthy = True
+        self.privacy_errors = 0
+        self.privacy_suppressed_frames = 0
+        self.privacy_last_error: Optional[str] = None
+        self.privacy_updated_mono = now
         self.lock = threading.Lock()
         self.last_jpeg: bytes = b""
         self.width = 1920
@@ -249,6 +357,8 @@ class FallbackState:
         self.approvals: Dict[str, Dict[str, Any]] = {}
         self.audit: List[Dict[str, Any]] = []
         self.audit_id = 0
+        self.turns: List[Dict[str, Any]] = []
+        self.turn_id = 0
 
     def record_audit(self, category: str, role: str, outcome: str, detail: str) -> None:
         with self.lock:
@@ -260,6 +370,7 @@ class FallbackState:
                 "role": role,
                 "outcome": outcome,
                 "detail": detail[:240],
+                "persisted": False,
             })
             if len(self.audit) > 512:
                 self.audit = self.audit[-512:]
@@ -284,6 +395,7 @@ class FallbackState:
             "ttl_seconds": self.ttl_secs,
             "privacy_mode": "blocklist",
             "backend": "python_fallback_experimental",
+            "execution_mode": "experimental_restricted_fallback",
         }
 
     def authenticate(self, auth_header: Optional[str], required_role: str) -> Tuple[Optional[str], int]:
@@ -312,34 +424,51 @@ class FallbackState:
         interval = 1.0 / self.fps
         while not self.stop_event.is_set():
             t0 = time.monotonic()
-            if ImageGrab is not None:
+            if ImageGrab is None:
+                with self.lock:
+                    self.capture_healthy = False
+                    self.last_capture_error = "Pillow ImageGrab unavailable"
+            else:
                 try:
-                    img = ImageGrab.grab().convert("RGB")
-                    self.width, self.height = img.size
                     rects = _win_privacy_rects(self.blocklist)
-                    if rects and ImageDraw is not None:
-                        draw = ImageDraw.Draw(img)
-                        for rect in rects:
-                            draw.rectangle(rect, fill=(12, 14, 18))
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=78)
+                except Exception as exc:
                     with self.lock:
-                        self.seq += 1
-                        self.redacted_windows = len(rects)
-                        self.last_jpeg = buf.getvalue()
-                except Exception:
-                    pass
+                        self.privacy_healthy = False
+                        self.privacy_errors += 1
+                        self.privacy_suppressed_frames += 1
+                        self.privacy_last_error = str(exc)
+                        self.capture_healthy = False
+                        self.last_jpeg = b""
+                else:
+                    try:
+                        img = ImageGrab.grab().convert("RGB")
+                        self.width, self.height = img.size
+                        if rects and ImageDraw is not None:
+                            draw = ImageDraw.Draw(img)
+                            for rect in rects:
+                                draw.rectangle(rect, fill=(12, 14, 18))
+                        elif rects and ImageDraw is None:
+                            raise RuntimeError("Pillow ImageDraw unavailable for privacy masking")
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=78)
+                        with self.lock:
+                            self.seq += 1
+                            self.redacted_windows = len(rects)
+                            self.last_jpeg = buf.getvalue()
+                            self.capture_healthy = True
+                            self.last_capture_error = None
+                            self.privacy_healthy = True
+                            self.privacy_last_error = None
+                            self.privacy_updated_mono = time.monotonic()
+                    except Exception as exc:
+                        with self.lock:
+                            self.capture_healthy = False
+                            self.capture_errors += 1
+                            self.last_capture_error = str(exc)
+                            self.last_jpeg = b""
             dt = time.monotonic() - t0
             if dt < interval:
                 time.sleep(interval - dt)
-
-
-def _send_win_click(x: int, y: int) -> None:
-    if os.name == "nt":
-        user32 = ctypes.windll.user32
-        user32.SetCursorPos(int(x), int(y))
-        user32.mouse_event(0x0002, 0, 0, 0, 0)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)
 
 
 def main() -> None:
@@ -348,7 +477,16 @@ def main() -> None:
     parser.add_argument("--fps", type=int, default=15)
     parser.add_argument("--token-ttl-secs", type=int, default=28_800)
     parser.add_argument("--max-session-secs", type=int, default=7 * 86_400)
+    parser.add_argument("--strict-audit", action="store_true")
+    parser.add_argument("--audit-log", type=str, default=None)
     args = parser.parse_args()
+
+    if args.strict_audit:
+        sys.stderr.write(
+            "Error: Python fallback daemon cannot provide durable write-ahead --strict-audit guarantees. "
+            "Use the native Rust machdive binary.\n"
+        )
+        sys.exit(2)
 
     state = FallbackState(args.port, args.fps, args.token_ttl_secs, args.max_session_secs)
     cap_thread = threading.Thread(target=state.capture_loop, daemon=True)
@@ -396,43 +534,60 @@ def main() -> None:
                 self._send_json(status, {"ok": False, "error": "Unauthorized or forbidden"})
                 return
             if path == "/status":
-                self._send_json(200, {
-                    "ok": True,
-                    "version": "3.1.1-py",
-                    "pid": os.getpid(),
-                    "port": state.port,
-                    "uptime_seconds": time.monotonic() - state.started_at,
-                    "capture_backend": "python_fallback_experimental",
-                    "screen_width": state.width,
-                    "screen_height": state.height,
-                    "ring_capacity": 1,
-                    "ring_len": 1 if state.last_jpeg else 0,
-                    "ring_memory_mb": round(len(state.last_jpeg) / (1024 * 1024), 3),
-                    "target_fps": state.fps,
-                    "actual_fps": float(state.fps),
-                    "capture_active": True,
-                    "capture_state": "active",
-                    "capture_healthy": True,
-                    "capture_errors": 0,
-                    "token_expires_in_secs": max(0, int(state.expires_mono - time.monotonic())),
-                    "auth_role": role,
-                    "audit_events_count": len(state.audit),
-                    "hud_enabled": state.hud_enabled,
-                    "safety": {
-                        "paused_by_human": False,
-                        "manual_pause": state.paused,
-                        "human_deadzone_px": 28,
-                        "privacy_blocklist": state.blocklist,
-                        "privacy_mode": "blocklist",
-                        "privacy_allowlist": [],
-                        "last_takeover_reason": None,
-                        "emergency_stop_active": state.paused,
-                        "launch_allowlist": [],
-                        "hardware_hooks_active": False,
-                        "workstation_locked": False,
-                        "pending_approvals": sum(1 for v in state.approvals.values() if v["state"] == "pending"),
-                    },
-                })
+                with state.lock:
+                    mask_age_ms = int((time.monotonic() - state.privacy_updated_mono) * 1000)
+                    posture = "degraded" if (not state.privacy_healthy or not state.capture_healthy) else "restricted_experimental"
+                    self._send_json(200, {
+                        "ok": True,
+                        "version": "3.2.0-py",
+                        "execution_mode": "experimental_restricted_fallback",
+                        "pid": os.getpid(),
+                        "port": state.port,
+                        "uptime_seconds": time.monotonic() - state.started_at,
+                        "capture_backend": "python_fallback_experimental",
+                        "supported_ops": sorted(SUPPORTED_OPS),
+                        "screen_width": state.width,
+                        "screen_height": state.height,
+                        "ring_capacity": 1,
+                        "ring_len": 1 if state.last_jpeg else 0,
+                        "ring_memory_mb": round(len(state.last_jpeg) / (1024 * 1024), 3),
+                        "target_fps": state.fps,
+                        "actual_fps": float(state.fps) if state.capture_healthy else 0.0,
+                        "capture_active": state.capture_healthy,
+                        "capture_state": "active" if state.capture_healthy else "error",
+                        "capture_healthy": state.capture_healthy,
+                        "capture_errors": state.capture_errors,
+                        "last_capture_error": state.last_capture_error,
+                        "privacy_healthy": state.privacy_healthy,
+                        "privacy_errors": state.privacy_errors,
+                        "privacy_suppressed_frames": state.privacy_suppressed_frames,
+                        "privacy_mask_age_ms": mask_age_ms,
+                        "privacy_last_error": state.privacy_last_error,
+                        "strict_audit": False,
+                        "audit_wal_active": False,
+                        "audit_degraded": False,
+                        "unresolved_audit_transactions": [],
+                        "token_expires_in_secs": max(0, int(state.expires_mono - time.monotonic())),
+                        "auth_role": role,
+                        "audit_events_count": len(state.audit),
+                        "hud_enabled": state.hud_enabled,
+                        "safety": {
+                            "paused_by_human": False,
+                            "manual_pause": state.paused,
+                            "human_deadzone_px": 28,
+                            "privacy_blocklist": state.blocklist,
+                            "privacy_mode": "blocklist",
+                            "privacy_allowlist": [],
+                            "last_takeover_reason": None,
+                            "emergency_stop_active": state.paused,
+                            "launch_allowlist": [],
+                            "hardware_hooks_active": False,
+                            "hardware_hooks_degraded": True,
+                            "workstation_locked": False,
+                            "security_posture": posture,
+                            "pending_approvals": sum(1 for v in state.approvals.values() if v["state"] == "pending"),
+                        },
+                    })
                 return
             if path == "/windows":
                 self._send_json(200, {"ok": True, "displays": [{"index": 0, "width": state.width, "height": state.height}], "windows": []})
@@ -444,6 +599,22 @@ def main() -> None:
                     entries = [e for e in state.audit if e["id"] > since_id][-limit:]
                     latest = state.audit_id
                 self._send_json(200, {"ok": True, "latest_id": latest, "entries": entries})
+                return
+            if path == "/conversation":
+                since_id = int(qs.get("since_id", ["0"])[0])
+                with state.lock:
+                    turns = [t for t in state.turns if t["id"] > since_id]
+                self._send_json(200, {"ok": True, "turns": turns})
+                return
+            if path == "/voice/status":
+                self._send_json(200, {
+                    "ok": True,
+                    "state": "idle",
+                    "active_mode": "typed",
+                    "turn_count": len(state.turns),
+                    "barge_in_count": 0,
+                    "active_subscribers": 0,
+                })
                 return
             if path == "/approval/pending":
                 now = time.monotonic()
@@ -488,10 +659,13 @@ def main() -> None:
             if length > 256 * 1024:
                 self._send_json(413, {"ok": False, "error": "Payload too large"})
                 return
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
             path = urlparse(self.path).path
 
-            # Non-admin refresh authenticates with refresh_token (works after TTL expiry).
             if path == "/session/refresh":
                 presented = str(body.get("refresh_token", ""))
                 now = time.monotonic()
@@ -517,7 +691,7 @@ def main() -> None:
             required = (
                 "admin"
                 if path in ("/stop", "/session/rotate", "/session/revoke", "/approval/decide")
-                else ("observer" if path == "/observe" else "operator")
+                else ("observer" if path in ("/observe", "/interact") else "operator")
             )
             role, status = state.authenticate(self.headers.get("Authorization"), required)
             if status != 200 or role is None:
@@ -526,7 +700,7 @@ def main() -> None:
 
             if path == "/approval/request":
                 steps = body.get("steps") or []
-                if not steps or len(steps) > 64:
+                if not isinstance(steps, list) or not steps or len(steps) > 64:
                     self._send_json(400, {"ok": False, "error": "steps must contain 1..=64 items"})
                     return
                 req_id = secrets.token_hex(16)
@@ -583,6 +757,25 @@ def main() -> None:
 
             if path == "/observe":
                 with state.lock:
+                    if not state.privacy_healthy:
+                        self._send_json(503, {
+                            "ok": False,
+                            "error": f"Frame suppressed: privacy check failed closed ({state.privacy_last_error})",
+                        })
+                        return
+                    if not state.capture_healthy or not state.last_jpeg:
+                        self._send_json(503, {
+                            "ok": False,
+                            "error": state.last_capture_error or "No redacted frame available",
+                        })
+                        return
+                    age_s = time.monotonic() - state.privacy_updated_mono
+                    if age_s > MAX_PRIVACY_MASK_AGE_SECS and os.name == "nt":
+                        self._send_json(503, {
+                            "ok": False,
+                            "error": f"Frame suppressed: privacy mask cache stale ({int(age_s * 1000)} ms)",
+                        })
+                        return
                     jpg = state.last_jpeg
                     seq = state.seq
                     redacted = state.redacted_windows
@@ -594,7 +787,7 @@ def main() -> None:
                     "image_width": state.width,
                     "image_height": state.height,
                     "mime_type": "image/jpeg",
-                    "image_base64": base64.b64encode(jpg).decode("ascii") if jpg else None,
+                    "image_base64": base64.b64encode(jpg).decode("ascii"),
                     "payload_bytes": len(jpg),
                     "foveal_crop_rect": None,
                     "cursor": [0, 0],
@@ -624,61 +817,163 @@ def main() -> None:
                 return
 
             if path == "/act":
-                steps = body.get("steps") or []
+                try:
+                    steps, unsupported = _validate_batch_preflight(body.get("steps"))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc), "executed_steps": 0, "results": []})
+                    return
+
                 allow_destr = bool(body.get("allow_destructive", False))
                 app_tok = body.get("approval_token")
                 has_destr = _has_destructive_step(steps)
                 authorized = (role == "admin" and allow_destr)
+                matched_approval_id: Optional[str] = None
                 if not authorized and app_tok:
                     fp = _steps_fingerprint(steps)
                     now = time.monotonic()
-                    matched_id = None
                     for k, v in state.approvals.items():
                         if v["state"] == "approved" and v["expires"] > now and v["token"] and hmac.compare_digest(str(app_tok), v["token"]):
                             if hmac.compare_digest(fp, v["steps_hash"]):
-                                matched_id = k
+                                matched_approval_id = k
                                 break
-                    if not matched_id:
+                    if not matched_approval_id:
                         state.record_audit("approval", role, "denied", "Invalid or mismatched approval_token")
-                        self._send_json(403, {"ok": False, "error": "Invalid, expired, or mismatched approval_token"})
+                        self._send_json(403, {"ok": False, "error": "Invalid, expired, or mismatched approval_token", "executed_steps": 0, "results": []})
                         return
-                    state.approvals[matched_id]["state"] = "consumed"
-                    state.approvals[matched_id]["token"] = None
                     authorized = True
 
                 if has_destr and not authorized:
                     state.record_audit("destructive", role, "blocked", "Operator self-approval rejected")
-                    self._send_json(403, {"ok": False, "error": "Blocked destructive action: requires admin or single-use human approval_token"})
+                    self._send_json(403, {"ok": False, "error": "Blocked destructive action: requires admin or single-use human approval_token", "executed_steps": 0, "results": []})
                     return
+
+                # Reject unsupported ops BEFORE consuming approval_token or executing any step.
+                if unsupported:
+                    state.record_audit("destructive", role, "unsupported", f"ops={unsupported}")
+                    self._send_json(501, {
+                        "ok": False,
+                        "error": f"Unsupported operation(s) in restricted Python fallback: {', '.join(unsupported)}",
+                        "unsupported_ops": unsupported,
+                        "executed_steps": 0,
+                        "paused_by_human": False,
+                        "results": [],
+                    })
+                    return
+
+                if matched_approval_id is not None:
+                    state.approvals[matched_approval_id]["state"] = "consumed"
+                    state.approvals[matched_approval_id]["token"] = None
+                    state.record_audit("approval", role, "consumed", f"id={matched_approval_id}")
 
                 if state.paused:
                     self._send_json(200, {"ok": False, "executed_steps": 0, "total_duration_ms": 0.0, "paused_by_human": True, "blocked_reason": "Paused", "results": []})
                     return
-                for st in steps:
-                    if st.get("op") == "click":
-                        _send_win_click(st.get("x", 0), st.get("y", 0))
-                self._send_json(200, {"ok": True, "executed_steps": len(steps), "total_duration_ms": 5.0, "paused_by_human": False, "results": []})
+
+                results: List[Dict[str, Any]] = []
+                t_batch = time.monotonic()
+                for idx, st in enumerate(steps):
+                    t_step = time.monotonic()
+                    op = str(st.get("op", "")).strip().lower()
+                    try:
+                        if op == "sleep":
+                            time.sleep(float(st["ms"]) / 1000.0)
+                        elif op == "move":
+                            _exec_win_move(int(st["x"]), int(st["y"]))
+                        elif op == "click":
+                            _exec_win_click(int(st["x"]), int(st["y"]), button="left", count=1)
+                        elif op == "rclick":
+                            _exec_win_click(int(st["x"]), int(st["y"]), button="right", count=1)
+                        elif op == "dblclick":
+                            _exec_win_click(int(st["x"]), int(st["y"]), button="left", count=2)
+                        results.append({
+                            "index": idx,
+                            "op": op,
+                            "ok": True,
+                            "duration_ms": (time.monotonic() - t_step) * 1000.0,
+                            "detail": None,
+                        })
+                    except Exception as exc:
+                        results.append({
+                            "index": idx,
+                            "op": op,
+                            "ok": False,
+                            "duration_ms": (time.monotonic() - t_step) * 1000.0,
+                            "detail": str(exc),
+                        })
+                        self._send_json(200, {
+                            "ok": False,
+                            "executed_steps": idx + 1,
+                            "total_duration_ms": (time.monotonic() - t_batch) * 1000.0,
+                            "paused_by_human": False,
+                            "blocked_reason": str(exc),
+                            "results": results,
+                        })
+                        return
+
+                self._send_json(200, {
+                    "ok": True,
+                    "executed_steps": len(results),
+                    "total_duration_ms": (time.monotonic() - t_batch) * 1000.0,
+                    "paused_by_human": False,
+                    "results": results,
+                })
+                return
+
+            if path == "/interact":
+                text = str(body.get("text", "")).strip()
+                mode = "voice" if body.get("mode") == "voice" else "typed"
+                if not text:
+                    self._send_json(400, {"ok": False, "error": "Interaction text cannot be empty"})
+                    return
+                with state.lock:
+                    state.turn_id += 1
+                    uid = state.turn_id
+                    state.turns.append({"id": uid, "speaker": "user", "mode": mode, "text": text})
+                    reply = "Fallback daemon supports status and pause only; use the native MachDive binary for full live voice and desktop control."
+                    if text.lower() in ("stop", "pause", "freeze"):
+                        state.paused = True
+                        reply = "Emergency pause engaged."
+                    elif text.lower() == "status":
+                        reply = f"Restricted fallback online. Paused={state.paused}, privacy_healthy={state.privacy_healthy}."
+                    state.turn_id += 1
+                    aid = state.turn_id
+                    state.turns.append({"id": aid, "speaker": "assistant", "mode": mode, "text": reply})
+                self._send_json(200, {
+                    "ok": True,
+                    "mode": mode,
+                    "intent": "fallback_restricted",
+                    "reply_text": reply,
+                    "speak": False,
+                    "voice_state": "paused" if state.paused else "idle",
+                    "requires_approval": False,
+                    "user_turn_id": uid,
+                    "assistant_turn_id": aid,
+                })
                 return
 
             if path == "/safety":
                 action = body.get("action", "status")
                 if action == "pause":
                     state.paused = True
+                    state.record_audit("safety", role, "manual_pause", "Paused via fallback")
                 elif action == "resume":
                     if role != "admin":
                         self._send_json(403, {"ok": False, "error": "Admin role required to resume"})
                         return
                     state.paused = False
+                    state.record_audit("safety", role, "resumed", "Resumed via fallback admin")
                 elif action == "add_blocklist":
                     for kw in body.get("blocklist", []):
                         n = str(kw).strip().lower()
                         if n and n not in state.blocklist:
                             state.blocklist.append(n)
+                    state.record_audit("safety", role, "add_blocklist", "Added blocklist keywords")
                 elif action == "set_blocklist":
                     if role != "admin":
                         self._send_json(403, {"ok": False, "error": "Admin role required to replace blocklist"})
                         return
                     state.blocklist = [str(kw).strip().lower() for kw in body.get("blocklist", []) if str(kw).strip()]
+                    state.record_audit("safety", role, "set_blocklist", f"entries={len(state.blocklist)}")
                 self._send_json(200, {"ok": True, "safety": {"paused_by_human": False, "manual_pause": state.paused, "privacy_blocklist": state.blocklist}})
                 return
 
@@ -691,27 +986,37 @@ def main() -> None:
                 state.expires_mono = now + state.ttl_secs
                 state.max_expires_mono = now + state.max_session_secs
                 _write_session_secure(state.session_payload())
+                state.record_audit("session", "admin", "rotated", "All tokens rotated")
                 self._send_json(200, {"ok": True, "rotated": True, "admin_token": state.admin_token, "ttl_seconds": state.ttl_secs})
                 return
 
+            if path == "/session/revoke":
+                state.revoked = True
+                try:
+                    _session_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
+                state.record_audit("session", "admin", "revoked", "All tokens revoked")
+                self._send_json(200, {"ok": True, "revoked": True})
+                return
+
             if path == "/stop":
+                state.record_audit("session", "admin", "stop", "Fallback shutdown requested")
                 self._send_json(200, {"ok": True, "stopping": True})
                 state.revoked = True
                 state.stop_event.set()
                 threading.Thread(target=server.shutdown, daemon=True).start()
                 return
 
-            self._send_json(200, {"ok": True})
+            self._send_json(404, {"ok": False, "error": "Not found"})
 
+    _write_session_secure(state.session_payload())
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    state.port = server.server_port
-    sp = _write_session_secure(state.session_payload())
     try:
         server.serve_forever()
     finally:
         state.stop_event.set()
-        if sp.exists():
-            sp.unlink(missing_ok=True)
+        server.server_close()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ use crate::daemon::session::{
     format_utc_rfc3339, new_random_token, now_epoch_ms, now_epoch_secs, write_session_file_secure,
     SessionInfo, SessionTokens,
 };
+use crate::daemon::voice::interact_internal;
 use crate::daemon::{ensure_capture_active, AppState, StreamQuery, STALE_FRAME_MS};
 use crate::video_clip::encode_ring_clip;
 use axum::body::Body;
@@ -173,8 +174,59 @@ pub struct RefreshReq {
     refresh_token: String,
 }
 
+fn begin_strict_tx_http(
+    state: &AppState,
+    category: AuditCategory,
+    role: &str,
+    operation: &str,
+    detail: &str,
+) -> Result<Option<machdive_core::audit::AuditTxReceipt>, Response> {
+    if !state.strict_audit {
+        return Ok(None);
+    }
+    match state
+        .audit
+        .begin_transaction(category, role, operation, detail)
+    {
+        Ok(rc) => Ok(Some(rc)),
+        Err(err) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": format!("Blocked by --strict-audit write-ahead gate: {err}"),
+                "audit_sink": state.audit.sink_status()
+            })),
+        )
+            .into_response()),
+    }
+}
+
+fn finalize_strict_tx_http(
+    state: &AppState,
+    receipt: Option<machdive_core::audit::AuditTxReceipt>,
+    committed: bool,
+    detail: &str,
+) -> Result<(), Response> {
+    let Some(rc) = receipt else {
+        return Ok(());
+    };
+    if let Err(err) = state.audit.finalize_transaction(rc, committed, detail) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": format!("Strict-audit finalization failed; subsystem degraded: {err}"),
+                "audit_sink": state.audit.sink_status()
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 /// Renews `observer`, `operator`, and `refresh_token` using the current `refresh_token`.
 /// Works even after idle TTL expiry; NEVER reveals or changes `admin_token`.
+/// Enforces durable write-ahead `--strict-audit` transactions when enabled.
 pub async fn handle_session_refresh(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -184,6 +236,33 @@ pub async fn handle_session_refresh(
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
         return resp;
     }
+    // Read-only verification first so invalid tokens return 401 without creating WAL entries.
+    if let Err(e) = state.tokens.verify_refresh_token(&req.refresh_token) {
+        state.audit.record(
+            AuditCategory::Session,
+            "refresh",
+            "denied",
+            "Invalid, expired, or revoked refresh_token",
+        );
+        return (
+            map_auth_err(e),
+            Json(json!({ "ok": false, "error": "Invalid or expired refresh_token" })),
+        )
+            .into_response();
+    }
+
+    let _tx_guard = state.strict_tx_mutex.lock().await;
+    let receipt = match begin_strict_tx_http(
+        &state,
+        AuditCategory::Session,
+        "refresh",
+        "session_refresh",
+        "Renew observer/operator/refresh tokens",
+    ) {
+        Ok(rc) => rc,
+        Err(resp) => return resp,
+    };
+
     let obs = new_random_token();
     let op = new_random_token();
     let new_ref = new_random_token();
@@ -195,12 +274,7 @@ pub async fn handle_session_refresh(
     ) {
         Ok(r) => r,
         Err(e) => {
-            state.audit.record(
-                AuditCategory::Session,
-                "refresh",
-                "denied",
-                "Invalid, expired, or revoked refresh_token",
-            );
+            let _ = finalize_strict_tx_http(&state, receipt, false, "refresh token rejected");
             return (
                 map_auth_err(e),
                 Json(json!({ "ok": false, "error": "Invalid or expired refresh_token" })),
@@ -231,18 +305,29 @@ pub async fn handle_session_refresh(
         backend: state.backend_name.clone(),
     };
     if write_session_file_secure(&session).is_err() {
+        let _ = finalize_strict_tx_http(&state, receipt, false, "session.json write failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": "Failed to update session.json" })),
         )
             .into_response();
     }
-    state.audit.record(
-        AuditCategory::Session,
-        "refresh",
-        "renewed",
-        format!("expires_in_secs={rem}"),
-    );
+    if let Err(resp) = finalize_strict_tx_http(
+        &state,
+        receipt,
+        true,
+        &format!("renewed expires_in_secs={rem}"),
+    ) {
+        return resp;
+    }
+    if !state.strict_audit {
+        state.audit.record(
+            AuditCategory::Session,
+            "refresh",
+            "renewed",
+            format!("expires_in_secs={rem}"),
+        );
+    }
     Json(json!({
         "ok": true,
         "refreshed": true,
@@ -253,25 +338,6 @@ pub async fn handle_session_refresh(
         "refresh_token": new_ref
     }))
     .into_response()
-}
-
-fn check_strict_audit(state: &AppState) -> Result<(), Response> {
-    if !state.strict_audit {
-        return Ok(());
-    }
-    let sink = state.audit.sink_status();
-    if !sink.configured || sink.degraded {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "ok": false,
-                "error": "Blocked by --strict-audit: persistent audit sink is degraded",
-                "audit_sink": sink
-            })),
-        )
-            .into_response());
-    }
-    Ok(())
 }
 
 pub async fn handle_session_rotate(
@@ -286,9 +352,18 @@ pub async fn handle_session_rotate(
         )
             .into_response();
     }
-    if let Err(resp) = check_strict_audit(&state) {
-        return resp;
-    }
+    let _tx_guard = state.strict_tx_mutex.lock().await;
+    let receipt = match begin_strict_tx_http(
+        &state,
+        AuditCategory::Session,
+        "admin",
+        "session_rotate",
+        "Rotate all session tokens",
+    ) {
+        Ok(rc) => rc,
+        Err(resp) => return resp,
+    };
+
     let ttl = state.tokens.ttl_secs();
     let obs = new_random_token();
     let op = new_random_token();
@@ -320,18 +395,29 @@ pub async fn handle_session_rotate(
         backend: state.backend_name.clone(),
     };
     if write_session_file_secure(&session).is_err() {
+        let _ = finalize_strict_tx_http(&state, receipt, false, "session.json write failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": "Failed to update session.json" })),
         )
             .into_response();
     }
-    state.audit.record(
-        AuditCategory::Session,
-        "admin",
-        "rotated",
+    if let Err(resp) = finalize_strict_tx_http(
+        &state,
+        receipt,
+        true,
         "All tokens rotated (admin token kept off disk)",
-    );
+    ) {
+        return resp;
+    }
+    if !state.strict_audit {
+        state.audit.record(
+            AuditCategory::Session,
+            "admin",
+            "rotated",
+            "All tokens rotated (admin token kept off disk)",
+        );
+    }
     Json(json!({
         "ok": true,
         "rotated": true,
@@ -432,6 +518,14 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
         audit_degraded: sink.degraded,
         audit_write_errors: sink.write_errors,
         strict_audit: state.strict_audit,
+        audit_wal_active: sink.durable_wal,
+        unresolved_audit_transactions: sink.unresolved_transactions,
+        privacy_healthy: state.privacy_healthy.load(Ordering::Acquire),
+        privacy_errors: state.privacy_errors.load(Ordering::Relaxed),
+        privacy_suppressed_frames: state.privacy_suppressed_frames.load(Ordering::Relaxed),
+        privacy_mask_age_ms: now_epoch_ms()
+            .saturating_sub(state.privacy_mask_updated_ms.load(Ordering::Acquire)),
+        privacy_last_error: state.privacy_last_error.read().clone(),
         capture_origin: origin,
         hud_enabled: state.hud.is_enabled(),
         safety: state
@@ -557,11 +651,40 @@ pub async fn handle_approval_decide(
         )
             .into_response();
     }
+    let _tx_guard = if req.approve {
+        Some(state.strict_tx_mutex.lock().await)
+    } else {
+        None
+    };
+
     if req.approve {
-        if let Err(resp) = check_strict_audit(&state) {
-            return resp;
+        if let Err(e) = state.approvals.can_decide(&req.request_id, true) {
+            let status = if e.contains("truncated") {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else if e.contains("already in state") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            return (status, Json(json!({ "ok": false, "error": e }))).into_response();
         }
     }
+
+    let receipt = if req.approve {
+        match begin_strict_tx_http(
+            &state,
+            AuditCategory::Approval,
+            "admin",
+            "approval_grant",
+            &format!("id={}", req.request_id),
+        ) {
+            Ok(rc) => rc,
+            Err(resp) => return resp,
+        }
+    } else {
+        None
+    };
+
     let tok = if req.approve {
         new_random_token()
     } else {
@@ -569,15 +692,26 @@ pub async fn handle_approval_decide(
     };
     match state.approvals.decide(&req.request_id, req.approve, tok) {
         Ok(view) => {
-            state.audit.record(
-                AuditCategory::Approval,
-                "admin",
-                if req.approve { "approved" } else { "denied" },
-                format!("id={}", req.request_id),
-            );
+            if let Err(resp) = finalize_strict_tx_http(
+                &state,
+                receipt,
+                true,
+                &format!("approved id={}", req.request_id),
+            ) {
+                return resp;
+            }
+            if !req.approve || !state.strict_audit {
+                state.audit.record(
+                    AuditCategory::Approval,
+                    "admin",
+                    if req.approve { "approved" } else { "denied" },
+                    format!("id={}", req.request_id),
+                );
+            }
             Json(json!({ "ok": true, "decision": view })).into_response()
         }
         Err(e) => {
+            let _ = finalize_strict_tx_http(&state, receipt, false, &e);
             let status = if e.contains("truncated") {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else if e.contains("already in state") {
@@ -648,6 +782,11 @@ pub async fn handle_observe(
     };
     match observe_internal(&state, req) {
         Ok(r) => Json(r).into_response(),
+        Err(e) if e.contains("privacy mask") => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e })),
@@ -661,6 +800,10 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
     state
         .last_observe_ms
         .store(now_epoch_ms(), Ordering::Relaxed);
+
+    if req.mode != ObserveMode::TelemetryOnly && !state.privacy_healthy.load(Ordering::Acquire) {
+        return Err("Frame suppressed: privacy mask enumeration failed closed".to_string());
+    }
 
     let (latest, metrics) = state
         .ring
@@ -1230,29 +1373,39 @@ pub async fn handle_safety(
                 )
                     .into_response();
             }
-            if let Err(resp) = check_strict_audit(&state) {
-                return resp;
-            }
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = match begin_strict_tx_http(
+                &state,
+                AuditCategory::Safety,
+                role.as_str(),
+                "safety_resume",
+                "Resume from emergency stop",
+            ) {
+                Ok(rc) => rc,
+                Err(resp) => return resp,
+            };
             if let Err(msg) = state.safety.resume_with_role(role) {
-                state.audit.record(
-                    AuditCategory::Safety,
-                    role.as_str(),
-                    "resume_denied",
-                    msg.clone(),
-                );
+                let _ = finalize_strict_tx_http(&state, receipt, false, &msg);
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({ "ok": false, "error": msg })),
                 )
                     .into_response();
             }
+            if let Err(resp) =
+                finalize_strict_tx_http(&state, receipt, true, "Resumed via admin role")
+            {
+                return resp;
+            }
             state.input.drain_escape_latch();
-            state.audit.record(
-                AuditCategory::Safety,
-                role.as_str(),
-                "resumed",
-                "Resumed via admin role",
-            );
+            if !state.strict_audit {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    "resumed",
+                    "Resumed via admin role",
+                );
+            }
         }
         "add_blocklist" => {
             if !role.satisfies(Role::Operator) {
@@ -1263,7 +1416,14 @@ pub async fn handle_safety(
                     .into_response();
             }
             if let Some(list) = req.blocklist {
+                let count = list.len();
                 state.safety.add_blocklist(list);
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    "add_blocklist",
+                    format!("added={count}"),
+                );
             }
         }
         "set_blocklist" => {
@@ -1276,16 +1436,39 @@ pub async fn handle_safety(
                 )
                     .into_response();
             }
-            if let Err(resp) = check_strict_audit(&state) {
-                return resp;
-            }
             let list = req.blocklist.unwrap_or_default();
+            let count = list.len();
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = match begin_strict_tx_http(
+                &state,
+                AuditCategory::Safety,
+                role.as_str(),
+                "set_blocklist",
+                &format!("entries={count}"),
+            ) {
+                Ok(rc) => rc,
+                Err(resp) => return resp,
+            };
             if let Err(msg) = state.safety.set_blocklist_with_role(list, role) {
+                let _ = finalize_strict_tx_http(&state, receipt, false, &msg);
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({ "ok": false, "error": msg })),
                 )
                     .into_response();
+            }
+            if let Err(resp) =
+                finalize_strict_tx_http(&state, receipt, true, &format!("entries={count}"))
+            {
+                return resp;
+            }
+            if !state.strict_audit {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    "set_blocklist",
+                    format!("entries={count}"),
+                );
             }
         }
         other => {
@@ -1540,4 +1723,187 @@ pub async fn handle_http_mcp(
     Ok(Json(
         crate::daemon::mcp_dispatch::dispatch_mcp_request(&state, req, role).await,
     ))
+}
+
+pub async fn handle_interact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<machdive_core::voice::InteractRequest>,
+) -> Response {
+    let role = match check_auth(&state, &headers, Role::Observer) {
+        Ok(r) => r,
+        Err(s) => {
+            return (
+                s,
+                Json(json!({ "ok": false, "error": "Unauthorized or forbidden" })),
+            )
+                .into_response()
+        }
+    };
+    let rkey = client_rate_key(&headers, role, "/interact");
+    if let Err(resp) = check_rate_limit(&state, &rkey, 10.0, 20.0) {
+        return resp;
+    }
+    match interact_internal(&state, req, role).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err((status, msg)) => (status, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+pub async fn handle_conversation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    check_auth(&state, &headers, Role::Observer)?;
+    let since_id = q.since_id.unwrap_or(0);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let turns = state.conversation.since(since_id, limit);
+    Ok(Json(json!({
+        "ok": true,
+        "turns": turns,
+        "voice_status": state.conversation.status(state.ws_voice_subscribers.load(Ordering::Relaxed))
+    })))
+}
+
+pub async fn handle_voice_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<machdive_core::voice::VoiceStatus>, StatusCode> {
+    check_auth(&state, &headers, Role::Observer)?;
+    Ok(Json(state.conversation.status(
+        state.ws_voice_subscribers.load(Ordering::Relaxed),
+    )))
+}
+
+#[derive(Deserialize)]
+pub struct VoiceConfigReq {
+    tts_enabled: Option<bool>,
+    barge_in_enabled: Option<bool>,
+    language: Option<String>,
+    speech_rate: Option<f32>,
+}
+
+pub async fn handle_voice_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceConfigReq>,
+) -> Result<Json<Value>, StatusCode> {
+    check_auth(&state, &headers, Role::Operator)?;
+    let cfg = state.conversation.update_config(
+        req.tts_enabled,
+        req.barge_in_enabled,
+        req.language,
+        req.speech_rate,
+    );
+    Ok(Json(json!({ "ok": true, "config": cfg })))
+}
+
+pub async fn handle_ws_voice(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let role = check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
+    Ok(ws.on_upgrade(move |socket| ws_voice_loop(socket, state, role)))
+}
+
+async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) {
+    state.ws_voice_subscribers.fetch_add(1, Ordering::AcqRel);
+    let _sub_guard = SubGuard {
+        counter: state.ws_voice_subscribers.clone(),
+    };
+    let mut rx = state.voice_tx.subscribe();
+
+    let hello = json!({
+        "type": "voice_hello",
+        "role": role.as_str(),
+        "status": state.conversation.status(state.ws_voice_subscribers.load(Ordering::Relaxed)),
+        "recent_turns": state.conversation.since(0, 20)
+    });
+    if socket.send(Message::Text(hello.to_string())).await.is_err() {
+        return;
+    }
+
+    loop {
+        if state.shutdown.load(Ordering::Relaxed) || state.tokens.is_revoked() {
+            break;
+        }
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(payload) => {
+                        if tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            socket.send(Message::Text(payload.to_string()))
+                        ).await.map(|r| r.is_err()).unwrap_or(true) {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(txt))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                        match val["type"].as_str().unwrap_or("") {
+                            "interrupt" => {
+                                let count = state.conversation.record_barge_in();
+                                let _ = state.voice_tx.send(json!({
+                                    "type": "barge_in",
+                                    "count": count,
+                                    "reason": "user_interrupt"
+                                }));
+                            }
+                            "state" => {
+                                let st = match val["state"].as_str().unwrap_or("idle") {
+                                    "listening" => machdive_core::voice::VoiceSessionState::Listening,
+                                    "thinking" => machdive_core::voice::VoiceSessionState::Thinking,
+                                    "speaking" => machdive_core::voice::VoiceSessionState::Speaking,
+                                    "paused" => machdive_core::voice::VoiceSessionState::Paused,
+                                    _ => machdive_core::voice::VoiceSessionState::Idle,
+                                };
+                                state.conversation.set_state(st);
+                                let _ = state.voice_tx.send(json!({
+                                    "type": "voice_state",
+                                    "state": val["state"].as_str().unwrap_or("idle")
+                                }));
+                            }
+                            "utterance" => {
+                                let text = val["text"].as_str().unwrap_or("").to_string();
+                                let mode = if val["mode"].as_str() == Some("voice") {
+                                    machdive_core::voice::InteractionMode::Voice
+                                } else {
+                                    machdive_core::voice::InteractionMode::Typed
+                                };
+                                let execute = val["execute"].as_bool().unwrap_or(true);
+                                let observe_context = val["observe_context"].as_bool().unwrap_or(true);
+                                let approval_token = val["approval_token"].as_str().map(ToOwned::to_owned);
+                                let req = machdive_core::voice::InteractRequest {
+                                    text,
+                                    mode,
+                                    execute,
+                                    observe_context,
+                                    approval_token,
+                                };
+                                if let Err((code, err)) = interact_internal(&state, req, role).await {
+                                    let _ = socket.send(Message::Text(json!({
+                                        "type": "voice_error",
+                                        "status": code.as_u16(),
+                                        "error": err
+                                    }).to_string())).await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }

@@ -1,4 +1,4 @@
-"""End-to-end live integration tests for MachDive v3.1.1 Sentinel Hardened daemon, SDK, WS, and 11 MCP tools."""
+"""End-to-end live integration tests for MachDive v3.2.0 Sentinel Live daemon, SDK, WS, voice, and 12 MCP tools."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class TestMachDiveLive(unittest.TestCase):
     def test_status_and_windows(self) -> None:
         st = self.client.status()
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "3.1.1")
+        self.assertEqual(st["version"], "3.2.0")
         self.assertGreater(st["screen_width"], 0)
         self.assertGreater(st["screen_height"], 0)
         self.assertGreaterEqual(st["ring_len"], 1)
@@ -146,7 +146,7 @@ class TestMachDiveLive(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         tools = data["result"]["tools"]
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 12)
         self.assertNotIn("allow_destructive", json.dumps(tools))
 
     def test_stdio_mcp_handshake_and_eleven_tools(self) -> None:
@@ -162,11 +162,12 @@ class TestMachDiveLive(unittest.TestCase):
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "machdive")
-        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "3.1.1")
+        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "3.2.0")
         tools = lines[1]["result"]["tools"]
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 12)
         self.assertNotIn("allow_destructive", json.dumps(tools))
         self.assertIn("machdive_audit", [t["name"] for t in tools])
+        self.assertIn("machdive_interact", [t["name"] for t in tools])
         if native:
             st = json.loads(lines[2]["result"]["content"][0]["text"])
             self.assertFalse(st["capture_active"])

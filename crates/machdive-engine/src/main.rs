@@ -461,7 +461,7 @@ fn make_embedded_state(
     privacy_allowlist: Vec<String>,
     audit_log_path: Option<std::path::PathBuf>,
     strict_audit: bool,
-) -> AppState {
+) -> Result<AppState, String> {
     let clips_dir = managed_clips_dir();
     let _ = std::fs::create_dir_all(&clips_dir);
     let input = Arc::new(create_input_backend());
@@ -470,16 +470,24 @@ fn make_embedded_state(
         privacy_mode,
         privacy_allowlist,
     ));
-    let audit = Arc::new(AuditLog::new(512, audit_log_path));
+    let audit = if strict_audit {
+        let path = audit_log_path
+            .clone()
+            .ok_or_else(|| "--strict-audit requires --audit-log <path>".to_string())?;
+        Arc::new(AuditLog::new_strict(512, path)?)
+    } else {
+        Arc::new(AuditLog::new(512, audit_log_path))
+    };
     let init_sink = audit.sink_status();
     safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
+    let (voice_tx, _) = tokio::sync::broadcast::channel(64);
     safety.set_hardware_hooks_status(
         input.hardware_hooks_active(),
         input.hardware_hooks_degraded(),
         input.hardware_hooks_error(),
     );
     safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
-    AppState {
+    Ok(AppState {
         started_at: Instant::now(),
         port: 0,
         tokens: Arc::new(SessionTokenStore::new(
@@ -494,6 +502,10 @@ fn make_embedded_state(
         approvals: Arc::new(ApprovalStore::new()),
         audit,
         strict_audit,
+        strict_tx_mutex: Arc::new(AsyncMutex::new(())),
+        conversation: Arc::new(machdive_core::voice::ConversationStore::new()),
+        voice_tx,
+        ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),
         limiter: Arc::new(TokenBucketLimiter::new()),
         launch_policy: Arc::new(LaunchPolicy::new(Vec::new())),
         target_fps: fps,
@@ -514,6 +526,11 @@ fn make_embedded_state(
         last_observe_ms: Arc::new(AtomicU64::new(0)),
         capture_healthy: Arc::new(AtomicBool::new(true)),
         capture_errors: Arc::new(AtomicU64::new(0)),
+        privacy_healthy: Arc::new(AtomicBool::new(true)),
+        privacy_errors: Arc::new(AtomicU64::new(0)),
+        privacy_suppressed_frames: Arc::new(AtomicU64::new(0)),
+        privacy_last_error: Arc::new(RwLock::new(None)),
+        privacy_mask_updated_ms: Arc::new(AtomicU64::new(crate::daemon::session::now_epoch_ms())),
         capture_active: Arc::new(AtomicBool::new(initial_active)),
         capture_wanted: Arc::new(AtomicBool::new(initial_active)),
         capture_state: Arc::new(RwLock::new(
@@ -535,7 +552,7 @@ fn make_embedded_state(
         shutdown_notify: Arc::new(Notify::new()),
         backend_name,
         session_path: session_file_path(),
-    }
+    })
 }
 
 async fn cmd_mcp(args: &[String]) -> Result<(), String> {
@@ -585,7 +602,7 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
         privacy_allowlist,
         audit_log_path,
         strict_audit,
-    ));
+    )?);
 
     let windows_init = {
         let displays = state.a11y.list_displays();
@@ -705,7 +722,7 @@ fn make_oneshot_state() -> Result<AppState, String> {
         Vec::new(),
         None,
         false,
-    );
+    )?;
     let windows = st.a11y.list_windows();
     {
         let mut wc = st.window_cache.write();

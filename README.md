@@ -1,18 +1,19 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.1.1 Sentinel Hardened — Live-Video Desktop Vision & Control" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.2.0 Sentinel Live — Live-Video Desktop Vision, WAL Strict Audit & Experimental Provider-Agnostic Voice Layer" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-Sentinel%20v3.1.1-f59e0b?style=for-the-badge" alt="Sentinel v3.1.1" />
+  <img src="https://img.shields.io/badge/security-Sentinel%20Live%20v3.2.0-f59e0b?style=for-the-badge" alt="Sentinel Live v3.2.0" />
+  <img src="https://img.shields.io/badge/interaction-Voice%20%2B%20Typed-a855f7?style=for-the-badge" alt="Voice + Typed" />
   <img src="https://img.shields.io/badge/releases-SLSA%20Immutable-10b981?style=for-the-badge" alt="SLSA Immutable Releases" />
 </p>
 
-**MachDive v3.1.1 ("Sentinel Hardened")** is an open-source, **security-hardened live-video desktop vision and closed-loop reflex engine** packaged as a native Rust binary, an **11-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK, a pure-Python fallback daemon with security parity, live binary WebSocket streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.2.0 ("Sentinel Live")** is an open-source, **security-hardened live-video desktop vision, durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK with capability negotiation, a clearly restricted experimental Python fallback, live binary WebSocket video & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
 
-> **Note:** `v3.0.0` has been marked as a **Pre-Release** following a code security audit. `v3.1.0` resolved the primary P1/P2 findings, and `v3.1.1` completes the remaining audit hardening: **100% untruncated approval previews** (with fail-closed rejection of truncated previews), **strict release immutability** (no `--clobber` + GitHub Immutable Releases), **real per-monitor DPI & live monitor origin refresh**, and optional **`--strict-audit`** fail-closed gating.
+> **Note:** `v3.0.0` is a **Pre-Release**; `v3.1.0`/`v3.1.1` resolved the earlier audit findings; and **`v3.2.0`** introduces **durable write-ahead strict audit (two-phase `INTENT -> COMMITTED|FAILED` + `sync_data()` + crash recovery)**, **fail-closed privacy redaction**, **restricted Python fallback remediation (zero false success)**, and the **first experimental real-time voice layer, provider-agnostic by design** — sharing the exact same session, RBAC, approval, and safety engine as typed interaction.
 
 ---
 
@@ -31,7 +32,7 @@
 Measured by `python benchmarks/bench_suite.py` (self-measured, not an independent audit; full stats with `stdev`, `min`, `max`, `p50`, `p95`, `p99` in [`benchmarks/results/V3_BENCHMARK_REPORT.md`](benchmarks/results/V3_BENCHMARK_REPORT.md) and [`benchmarks/results/windows-live-benchmark.json`](benchmarks/results/windows-live-benchmark.json)). WebSocket FPS below is a single `2.5 s` sample, distinct from the `N = 5` multi-run trials.
 
 <p align="center">
-  <img src="assets/benchmark-comparison.png" alt="MachDive v3.1.1 Multi-Run Latency Breakdown" width="96%" />
+  <img src="assets/benchmark-comparison.png" alt="MachDive v3.2.0 Multi-Run Latency Breakdown" width="96%" />
 </p>
 
 | Metric | n | Mean | p50 | p95 | Notes |
@@ -53,8 +54,14 @@ Measured by `python benchmarks/bench_suite.py` (self-measured, not an independen
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture-diagram.png" alt="MachDive v3.1.1 Sentinel Hardened Architecture" width="96%" />
+  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.0 Sentinel Live Architecture" width="96%" />
 </p>
+
+## What Changed in v3.2.0 ("Sentinel Live")
+- **Durable Write-Ahead Strict Audit (P0/P1):** Two-phase `INTENT -> mutate -> COMMITTED|FAILED` WAL transactions with `flush()` + `sync_data()`, serialized under `strict_tx_mutex`, shared owner-only ACL enforcement/verification on every write (failing closed on insecure pre-existing files), startup crash recovery exposing unresolved `INTENT` records, and full coverage across `approval_grant`, `session_rotate`, `session_refresh`, `safety_resume`, `set_blocklist`, and destructive/`launch`/approval-consuming `/act` batches. Defensive `pause`, `deny`, `revoke`, and `stop` remain available.
+- **Fail-Closed Privacy Redaction (P1):** Checked `try_list_windows()` (`EnumWindows`) suppresses and zeroizes frames on enumeration failure or stale masks (`> 250 ms`), returning HTTP `503` on `/observe` and exposing `privacy_healthy`, `privacy_errors`, `privacy_suppressed_frames`, and `privacy_mask_age_ms`.
+- **Python Fallback Remediation & Capability Negotiation (P1):** Explicitly labeled `experimental_restricted_fallback` (no native hooks, rejects `--strict-audit` at startup). Fixed `/act` false success with whole-batch preflight returning HTTP `501` (`executed_steps: 0`) for unsupported ops and checked Win32 returns. `MachDiveClient` defaults to `allow_fallback=False` with `require_native_hooks` and `require_strict_audit`.
+- **First Experimental Real-Time Voice Layer, Provider-Agnostic by Design:** Shared `ConversationStore` & intent parser (`voice.rs`), `/interact`, `/conversation`, `/voice/status`, `/voice/config`, `/ws/voice`, **12th MCP tool `machdive_interact`**, upgraded **Sentinel Live Cockpit** (Web Speech mic + AudioContext meter + barge-in TTS + typed console), and `machdive-py voice` / `interact`. Destructive voice intents automatically route to out-of-band human approval; `"pause"` immediately triggers barge-in + emergency pause.
 
 ## What Changed in v3.1.1 ("Sentinel Hardened")
 - **Full Untruncated Approval Previews (P1):** `type` and `paste` payloads preserve 100% of text with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`. `ApprovalStore::decide` and `fallback_daemon.py` reject truncated previews (`422`), and Sentinel Cockpit disables **"Approve Exact Hash"** until every long payload `<details>` is expanded.
@@ -82,13 +89,14 @@ Measured by `python benchmarks/bench_suite.py` (self-measured, not an independen
 
 ## Security Posture & Release Integrity Summary
 
-| Layer | Status in `v3.1.1` |
+| Layer | Status in `v3.2.0` |
 | :--- | :--- |
 | **Out-of-Band Admin Isolation** | `admin_token` is never stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` or `--print-admin-token`); owner-only ACLs verified before write and after atomic replace. |
+| **Durable WAL Strict Audit** | Two-phase `INTENT -> COMMITTED|FAILED` with `sync_data()`, owner-only ACL re-verification, crash recovery (`unresolved_audit_transactions`), and defensive bypass for `pause`/`deny`/`revoke`/`stop`. |
 | **Untruncated Human Approvals** | `type`/`paste` previews preserve 100% of `text` with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`. Truncated previews are rejected (`422`); Cockpit disables approve until long payloads are expanded. |
-| **Multi-Monitor DPI Privacy** | Live `GetMonitorInfoW` origins + `GetDpiForMonitor` scaling align masks, drag trails, cursor overlays, and UIA elements before ring-buffer insertion. Use `--privacy-mode allowlist` for sensitive workflows. |
-| **Hardware Hooks & Lock Gate** | `WH_KEYBOARD_LL`/`WH_MOUSE_LL` with `MACHDIVE_INPUT_MAGIC`, 3x retry + degraded posture reporting, checked `SendInput`, and fail-closed `OpenInputDesktop` / `GetUserObjectInformationW`. |
-| **3-Tier Audit Policy** | Tier 1: In-memory 512-entry ring. Tier 2: Persistent JSONL (`--audit-log`) with optional fail-closed `--strict-audit` (`503` on sensitive mutations; `pause`/`deny`/`revoke`/`stop` stay available). Tier 3: Tamper-evident remote audit not implemented. |
+| **Fail-Closed Privacy & Mixed-DPI** | `EnumWindows` errors or stale masks (`> 250 ms`) zeroize/suppress frames (`HTTP 503`). Live `GetMonitorInfoW` origins + `GetDpiForMonitor` scaling align masks before ring-buffer insertion. |
+| **Experimental Voice Layer** | First experimental real-time voice layer, provider-agnostic by design. Both voice (`/ws/voice`, `machdive-py voice`) and typed (`/interact`, `machdive_interact`) share one session, RBAC, approval flow, and instant barge-in emergency pause. |
+| **Fallback Honesty** | `fallback_daemon.py` is `experimental_restricted_fallback` (no native hooks, rejects `--strict-audit`, `HTTP 501` for unsupported ops). `MachDiveClient` refuses silent downgrade by default. |
 | **Release Integrity & Signing** | `SHA256SUMS.txt`, `PROVENANCE.json`, SLSA `actions/attest-build-provenance@v2`, no-`--clobber` release workflow, and **GitHub Immutable Releases** enabled. *(GPG commit/tag signing and Windows Authenticode EV signing not yet implemented.)* |
 
 ---

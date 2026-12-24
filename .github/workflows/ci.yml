@@ -82,8 +82,8 @@ jobs:
         run: python scripts/verify_english_only.py
       - name: Run skill and config integrity tests
         run: python -m unittest tests/test_skill_integrity.py -v
-      - name: Run Python fallback security parity tests
-        run: python -m unittest tests/test_fallback_parity.py -v
+      - name: Run Python fallback security parity and voice runtime tests
+        run: python -m unittest tests/test_fallback_parity.py tests/test_voice_runtime.py -v
 
   security-audit:
     runs-on: ubuntu-latest

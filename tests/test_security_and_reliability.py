@@ -1,4 +1,4 @@
-"""Live security, privacy, RBAC, approval, hardware-hook, and reliability tests for MachDive v3.1.1."""
+"""Live security, privacy, RBAC, WAL strict-audit, voice, approval, hardware-hook, and reliability tests for MachDive v3.2.0."""
 
 from __future__ import annotations
 
@@ -520,12 +520,47 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             self.skipTest("Native binary required for strict-audit test")
 
         with _tempfile.TemporaryDirectory() as td:
+            # 1) Unwritable sink MUST fail startup immediately under --strict-audit
             blocker = Path(td) / "not_a_dir"
             blocker.write_text("blocker", encoding="utf-8")
             bad_sink = blocker / "audit.jsonl"
+            env = os.environ.copy()
+            env["MACHDIVE_ADMIN_TOKEN"] = _secrets.token_hex(32)
+            fail_proc = subprocess.run(
+                [str(native), "daemon", "--port", "17438", "--fps", "15", "--audit-log", str(bad_sink), "--strict-audit"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertNotEqual(fail_proc.returncode, 0, "--strict-audit must fail startup on unwritable sink")
+
+            # 2) Pre-populated unresolved INTENT record is recovered on startup & exposed in /status
+            wal_dir = Path(td) / "wal_store"
+            wal_dir.mkdir(parents=True, exist_ok=True)
+            wal_path = wal_dir / "audit.jsonl"
+            intent_line = json.dumps({
+                "id": 1,
+                "timestamp_ms": 1700000000000,
+                "category": "session",
+                "role": "admin",
+                "outcome": "session_rotate",
+                "detail": "simulated crash",
+                "tx_id": "tx-crash-recovery-001",
+                "tx_phase": "intent",
+                "persisted": True,
+            })
+            wal_path.write_text(intent_line + "\n", encoding="utf-8")
+            if os.name == "nt":
+                who = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True)
+                sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
+                subprocess.run(["icacls", str(wal_dir), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)(F)"], capture_output=True, check=True)
+                subprocess.run(["icacls", str(wal_path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"], capture_output=True, check=True)
+            else:
+                os.chmod(wal_dir, 0o700)
+                os.chmod(wal_path, 0o600)
 
             adm_tok = _secrets.token_hex(32)
-            env = os.environ.copy()
             env["MACHDIVE_ADMIN_TOKEN"] = adm_tok
             proc = subprocess.Popen(
                 [
@@ -538,7 +573,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                     "--idle-stop-secs",
                     "5",
                     "--audit-log",
-                    str(bad_sink),
+                    str(wal_path),
                     "--strict-audit",
                 ],
                 stdout=subprocess.DEVNULL,
@@ -562,6 +597,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             assert sess is not None
 
             op_tok = sess["tokens"]["operator"]
+            ref_tok = sess["refresh_token"]
             obs_client = MachDiveClient(
                 port=17437, fps=15, role="observer", token=sess["tokens"]["observer"], auto_start=False
             )
@@ -569,10 +605,12 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 port=17437, fps=15, role="operator", token=op_tok, auto_start=False
             )
 
-            def req_port(method: str, path: str, tok: str, body: dict | None = None) -> tuple[int, dict]:
+            def req_port(method: str, path: str, tok: str | None, body: dict | None = None) -> tuple[int, dict]:
                 conn = http.client.HTTPConnection("127.0.0.1", 17437, timeout=5)
                 raw = json.dumps(body).encode("utf-8") if body is not None else None
-                hdrs = {"Authorization": f"Bearer {tok}"}
+                hdrs: dict[str, str] = {}
+                if tok:
+                    hdrs["Authorization"] = f"Bearer {tok}"
                 if raw is not None:
                     hdrs["Content-Type"] = "application/json"
                 conn.request(method, path, body=raw, headers=hdrs)
@@ -584,23 +622,67 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             try:
                 st = obs_client.status()
                 self.assertTrue(st["strict_audit"])
-                self.assertTrue(st["audit_degraded"])
+                self.assertTrue(st["audit_wal_active"])
+                self.assertFalse(st["audit_degraded"])
+                self.assertTrue(
+                    any(u["tx_id"] == "tx-crash-recovery-001" for u in st["unresolved_audit_transactions"]),
+                    "Expected startup crash recovery to expose unresolved INTENT transaction",
+                )
 
-                # Sensitive state-granting / policy-weakening operations MUST fail closed (503)
+                # Healthy strict WAL write succeeds & persists INTENT + COMMITTED
+                code, _ = req_port("POST", "/safety", adm_tok, {"action": "set_blocklist", "blocklist": ["1password"]})
+                self.assertEqual(code, 200)
+                wal_lines = [json.loads(line) for line in wal_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertTrue(any(e.get("outcome") == "set_blocklist" and e.get("tx_phase") == "intent" for e in wal_lines))
+                self.assertTrue(any(e.get("outcome") == "set_blocklist:committed" and e.get("tx_phase") == "committed" for e in wal_lines))
+
+                # Prepare a pending approval AND a pre-approved approval BEFORE tampering ACL
+                req_res = op_client.request_approval(
+                    [{"op": "close_window", "app": "NonExistent"}], reason="strict audit test"
+                )
+                req_id = req_res["approval"]["request_id"]
+                pre_res = op_client.request_approval(
+                    [{"op": "close_window", "app": "NonExistentPreApproved"}], reason="strict audit pre-approved"
+                )
+                pre_id = pre_res["approval"]["request_id"]
+                code, pre_dec = req_port("POST", "/approval/decide", adm_tok, {"request_id": pre_id, "approve": True})
+                self.assertEqual(code, 200)
+                pre_tok = pre_dec["decision"]["approval_token"]
+
+                # Tamper audit file ACL at runtime -> every sensitive operation MUST fail closed (503)
+                if os.name == "nt":
+                    subprocess.run(["icacls", str(wal_path), "/grant", "*S-1-5-32-545:(R)"], capture_output=True, check=True)
+                else:
+                    os.chmod(wal_path, 0o644)
+
                 code, _ = req_port("POST", "/session/rotate", adm_tok, {})
+                self.assertEqual(code, 503)
+
+                code, _ = req_port("POST", "/session/refresh", None, {"refresh_token": ref_tok})
                 self.assertEqual(code, 503)
 
                 code, _ = req_port("POST", "/safety", adm_tok, {"action": "set_blocklist", "blocklist": []})
                 self.assertEqual(code, 503)
 
-                req_res = op_client.request_approval(
-                    [{"op": "close_window", "app": "NonExistent"}], reason="strict audit test"
-                )
-                req_id = req_res["approval"]["request_id"]
                 code, _ = req_port("POST", "/approval/decide", adm_tok, {"request_id": req_id, "approve": True})
                 self.assertEqual(code, 503)
 
-                # Defensive actions (deny, pause, stop) MUST remain available!
+                # Pre-approved destructive /act MUST also fail closed (503) under tampered ACL
+                code, _ = req_port(
+                    "POST",
+                    "/act",
+                    op_tok,
+                    {"steps": [{"op": "close_window", "app": "NonExistentPreApproved"}], "approval_token": pre_tok},
+                )
+                self.assertEqual(code, 503)
+
+                # Verify failed rotate/refresh/set_blocklist left prior tokens & blocklist unchanged
+                st_after = obs_client.status()
+                self.assertIn("1password", st_after["safety"]["privacy_blocklist"])
+                code, _ = req_port("GET", "/status", op_tok)
+                self.assertEqual(code, 200)
+
+                # Defensive actions (deny, pause, revoke, stop) MUST remain available!
                 code, _ = req_port("POST", "/approval/decide", adm_tok, {"request_id": req_id, "approve": False})
                 self.assertEqual(code, 200)
 
@@ -619,6 +701,70 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+
+    def test_19_voice_and_typed_unified_session_and_safety(self) -> None:
+        r_typed = self.op.interact("status", mode="typed")
+        self.assertTrue(r_typed["ok"])
+        self.assertEqual(r_typed["mode"], "typed")
+        self.assertEqual(r_typed["intent"], "report_status")
+
+        # Voice destructive intent MUST route to out-of-band approval (never bypass!)
+        r_destr = self.op.interact("close NonExistentMachDiveWindow", mode="voice")
+        self.assertTrue(r_destr["ok"])
+        self.assertEqual(r_destr["mode"], "voice")
+        self.assertTrue(r_destr["requires_approval"])
+        self.assertIsNotNone(r_destr["approval_request"])
+        req_id = r_destr["approval_request"]["request_id"]
+
+        # Voice self-approval attempt MUST be refused
+        r_ref = self.op.interact(f"approve {req_id}", mode="voice")
+        self.assertTrue(r_ref["ok"])
+        self.assertEqual(r_ref["intent"], "refuse_self_approval")
+
+        # Both typed and voice turns appear in the same conversation history
+        conv = self.obs.conversation(since_id=0, limit=20)
+        modes = {t["mode"] for t in conv["turns"]}
+        self.assertIn("typed", modes)
+        self.assertIn("voice", modes)
+
+        # Clean up pending approval request
+        self.admin.decide_approval(req_id, approve=False)
+
+        # Voice emergency pause engages pause immediately & admin resumes
+        r_pause = self.op.interact("pause", mode="voice")
+        self.assertTrue(r_pause["ok"])
+        self.assertEqual(r_pause["voice_state"], "paused")
+        self.assertTrue(self.obs.status()["safety"]["manual_pause"])
+        self.admin.safety("resume")
+
+        # Live /ws/voice WebSocket with single-use /auth/ws-ticket
+        import websockets
+
+        tkt = self.op.create_ws_ticket()["ticket"]
+        ws_url = f"ws://127.0.0.1:{self.op._port}/ws/voice?ticket={tkt}"
+
+        async def _check_ws_voice() -> None:
+            async def _wait_type(ws_conn: object, expected: str) -> dict:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    msg = json.loads(await asyncio.wait_for(ws_conn.recv(), timeout=3.0))
+                    if msg.get("type") == expected:
+                        return msg
+                raise AssertionError(f"Did not receive {expected} on /ws/voice")
+
+            async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
+                hello = await _wait_type(ws, "voice_hello")
+                self.assertEqual(hello.get("type"), "voice_hello")
+
+                await ws.send(json.dumps({"type": "utterance", "text": "status", "mode": "voice"}))
+                reply = await _wait_type(ws, "assistant_reply")
+                self.assertEqual(reply["response"]["intent"], "report_status")
+
+                await ws.send(json.dumps({"type": "interrupt"}))
+                barge = await _wait_type(ws, "barge_in")
+                self.assertEqual(barge.get("type"), "barge_in")
+
+        asyncio.run(_check_ws_voice())
 
 
 if __name__ == "__main__":

@@ -113,8 +113,9 @@ class TestFallbackDaemonParity(unittest.TestCase):
         self.assertEqual(code, 403)
 
     def test_05_out_of_band_approval_flow_and_replay_protection(self) -> None:
-        steps = [{"op": "close_window", "app": "NonExistentWindow"}]
-        code, req_res = self._req("POST", "/approval/request", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": steps, "reason": "parity test"})
+        # 1) Approval flow & replay protection on supported operation (sleep)
+        sleep_steps = [{"op": "sleep", "ms": 5}]
+        code, req_res = self._req("POST", "/approval/request", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": sleep_steps, "reason": "parity test"})
         self.assertEqual(code, 200)
         req_id = req_res["approval"]["request_id"]
 
@@ -123,14 +124,28 @@ class TestFallbackDaemonParity(unittest.TestCase):
         app_tok = dec_res["decision"]["approval_token"]
         self.assertTrue(app_tok)
 
-        # Operator executes once with bound approval_token
-        code, act_res = self._req("POST", "/act", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": steps, "approval_token": app_tok})
+        code, act_res = self._req("POST", "/act", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": sleep_steps, "approval_token": app_tok})
         self.assertEqual(code, 200)
         self.assertTrue(act_res["ok"])
+        self.assertEqual(act_res["executed_steps"], 1)
 
         # Replay rejected
-        code, _ = self._req("POST", "/act", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": steps, "approval_token": app_tok})
+        code, _ = self._req("POST", "/act", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": sleep_steps, "approval_token": app_tok})
         self.assertEqual(code, 403)
+
+        # 2) Unsupported op (close_window) returns 501 with 0 executed steps even with approval/admin
+        close_steps = [{"op": "close_window", "app": "NonExistentWindow"}]
+        code, req_res = self._req("POST", "/approval/request", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": close_steps, "reason": "unsupported op"})
+        self.assertEqual(code, 200)
+        req_id2 = req_res["approval"]["request_id"]
+        code, dec_res2 = self._req("POST", "/approval/decide", {"Authorization": f"Bearer {self.admin_tok}"}, {"request_id": req_id2, "approve": True})
+        self.assertEqual(code, 200)
+        app_tok2 = dec_res2["decision"]["approval_token"]
+
+        code, res2 = self._req("POST", "/act", {"Authorization": f"Bearer {self.op_tok}"}, {"steps": close_steps, "approval_token": app_tok2})
+        self.assertEqual(code, 501)
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["executed_steps"], 0)
 
     def test_06_refresh_recovers_after_short_ttl(self) -> None:
         time.sleep(2.3)
@@ -165,6 +180,103 @@ class TestFallbackDaemonParity(unittest.TestCase):
         self.assertEqual(p0["details"]["text_len"], 4000)
         self.assertEqual(p0["details"]["truncated"], False)
         self.assertEqual(p0["details"]["text_sha256"], hashlib.sha256(payload.encode("utf-8")).hexdigest())
+
+    def test_08_unsupported_act_returns_501_never_false_success(self) -> None:
+        # Mixed valid sleep + unsupported paste must reject entire batch with 501 and 0 executed steps
+        code, res = self._req(
+            "POST",
+            "/act",
+            {"Authorization": f"Bearer {self.op_tok}"},
+            {"steps": [{"op": "sleep", "ms": 1}, {"op": "paste", "text": "hello"}]},
+        )
+        self.assertEqual(code, 501)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["executed_steps"], 0)
+        self.assertIn("paste", res["unsupported_ops"])
+
+        # Malformed schema returns 400
+        code, res = self._req(
+            "POST",
+            "/act",
+            {"Authorization": f"Bearer {self.op_tok}"},
+            {"steps": [{"op": "click", "x": 999999, "y": 10}]},
+        )
+        self.assertEqual(code, 400)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["executed_steps"], 0)
+
+    def test_09_fallback_status_is_explicitly_restricted_and_rejects_strict_audit(self) -> None:
+        code, st = self._req("GET", "/status", {"Authorization": f"Bearer {self.obs_tok}"})
+        self.assertEqual(code, 200)
+        self.assertEqual(st["execution_mode"], "experimental_restricted_fallback")
+        self.assertFalse(st["safety"]["hardware_hooks_active"])
+        self.assertTrue(st["safety"]["hardware_hooks_degraded"])
+        self.assertFalse(st["strict_audit"])
+        self.assertFalse(st["audit_wal_active"])
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT / "python")
+        proc = subprocess.run(
+            [sys.executable, "-m", "machdive.fallback_daemon", "--port", "17459", "--strict-audit"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("strict-audit", proc.stderr.lower())
+
+    def test_10_client_refuses_silent_downgrade_to_fallback(self) -> None:
+        from unittest.mock import patch
+        from machdive.client import MachDiveClient, MachDiveError
+
+        with patch("machdive.client.find_native_binary", return_value=None), patch.object(
+            MachDiveClient, "_load_session", return_value=False
+        ):
+            c_default = MachDiveClient(port=17458, auto_start=True, allow_fallback=False)
+            with self.assertRaises(MachDiveError):
+                c_default.ensure_running()
+
+            c_hooks = MachDiveClient(port=17458, auto_start=True, allow_fallback=True, require_native_hooks=True)
+            with self.assertRaises(MachDiveError):
+                c_hooks.ensure_running()
+
+            c_wal = MachDiveClient(port=17458, auto_start=True, allow_fallback=True, require_strict_audit=True)
+            with self.assertRaises(MachDiveError):
+                c_wal.ensure_running()
+
+    def test_11_privacy_enumeration_failure_fails_closed(self) -> None:
+        from unittest.mock import patch
+        from machdive import fallback_daemon as fb
+
+        if os.name == "nt":
+            with patch("ctypes.windll.user32.EnumWindows", return_value=0):
+                with self.assertRaises(RuntimeError):
+                    fb._win_privacy_rects(["1password"])
+        else:
+            # Non-Windows fallback reports no Windows EnumWindows backend without crashing
+            self.assertEqual(fb._win_privacy_rects(["1password"]), [])
+
+    def test_12_session_revoke_works(self) -> None:
+        # Rotate via refresh first so we have a fresh token to revoke without breaking other tests
+        code, ref_res = self._req("POST", "/session/refresh", {}, {"refresh_token": self.ref_tok})
+        self.assertEqual(code, 200)
+        self.__class__.obs_tok = ref_res["observer_token"]
+        self.__class__.op_tok = ref_res["operator_token"]
+        self.__class__.ref_tok = ref_res["refresh_token"]
+
+        code, rev_res = self._req("POST", "/session/revoke", {"Authorization": f"Bearer {self.admin_tok}"}, {})
+        self.assertEqual(code, 200)
+        self.assertTrue(rev_res.get("ok"))
+
+        # Old operator token and refresh token are now rejected (fail-closed revocation)
+        code, _ = self._req("GET", "/status", {"Authorization": f"Bearer {self.op_tok}"})
+        self.assertEqual(code, 401)
+        code, _ = self._req("POST", "/session/refresh", {}, {"refresh_token": self.ref_tok})
+        self.assertEqual(code, 401)
+        # Revoked session also blocks rotate until daemon restart
+        code, _ = self._req("POST", "/session/rotate", {"Authorization": f"Bearer {self.admin_tok}"}, {})
+        self.assertEqual(code, 401)
 
 
 if __name__ == "__main__":

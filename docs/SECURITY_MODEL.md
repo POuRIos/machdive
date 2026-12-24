@@ -1,4 +1,4 @@
-# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.1.1 "Sentinel Hardened")
+# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.2.0 "Sentinel Live")
 
 ## 1. Explicit Threat Model
 - **Protected Assets:** Out-of-band `admin` control, human physical input authority, sensitive desktop window pixels/metadata, clip output paths, and executable launch integrity.
@@ -44,10 +44,11 @@
 - **`LaunchPolicy`:** Resolves executables to canonical full paths on disk, rejects embedded arguments/whitespace, expands shell/LOLBin blocklist (`cmd`, `powershell`, `pwsh`, `python`, `node`, `wsl`, `certutil`, `msiexec`, `curl`, `bash`, etc.), and matches `--launch-allowlist` strictly by **canonical full path** (never basename-only).
 - **`validate_clip_path`:** Rejects UNC (`\\`), extended (`\\?\`), ADS (`:`), NUL, `..`, non-`.mp4`, symlinks (including **broken/dangling symlinks** via `symlink_metadata`), and Windows reparse points, verifying canonicalized ancestors before and after directory creation. FFmpeg encodes into a unique staging file created with `create_new(true)` before atomically finalizing the target path.
 - **Visual Reflex Hardening:** Single-shot (`max_fires = 1`), rejects `allow_destructive`, `launch`, `close_window`, and destructive combos unconditionally, disabled whenever hardware hooks are degraded, supports exact `process_name` matching for `window_appear`, and audits every arm/fire/reject/timeout.
-- **Structured Audit Log & Explicit 3-Tier Audit Model (`GET /audit` / `machdive_audit`):**
-  1. **Tier 1 — In-Memory Ring Audit (default):** Bounded 512-entry volatile ring (never logs tokens or typed/clipboard text).
-  2. **Tier 2 — Persistent JSONL Audit (`--audit-log <path>`):** Best-effort append by default; sink failures increment `audit_write_errors`, set `audit_degraded: true`, and mark `security_posture: "degraded"`. Passing **`--strict-audit`** enables fail-closed gating returning HTTP `503 Service Unavailable` on approvals (`approve=true`), session rotations, emergency `resume`, `set_blocklist`, and destructive/`launch` action batches whenever the persistent sink is degraded — while keeping defensive `pause`, `deny`, `revoke`, and `stop` available.
-  3. **Tier 3 — Tamper-Evident / Remote Append-Only Audit:** *Not implemented* (out of scope for same-user local files; a compromised local OS user could modify local JSONL logs).
+- **Structured Audit Log & Explicit 4-Tier Audit Model (`GET /audit` / `machdive_audit`):**
+  1. **Tier 1 — In-Memory Ring Audit (default):** Bounded 512-entry volatile ring (`persisted: false`; never logs tokens or sensitive secrets).
+  2. **Tier 2 — Persistent JSONL Audit (`--audit-log <path>`):** Best-effort append attempting `write` + `flush` + `sync_data` before inserting into the in-memory ring; sink failures increment `audit_write_errors`, set `audit_degraded: true`, and mark `security_posture: "degraded"`.
+  3. **Tier 3 — Durable Write-Ahead Strict Audit (`--audit-log <path> --strict-audit`):** Enforces owner-only directory/file ACLs at startup (failing closed on insecure pre-existing files), re-verifies ACLs on every write, and wraps every sensitive mutation (`approval_grant`, `session_rotate`, `session_refresh`, `safety_resume`, `set_blocklist`, and destructive/`launch`/approval-consuming `/act` batches) in a serialized `INTENT -> mutate -> COMMITTED|FAILED` WAL transaction with `flush()` + `sync_data()`. Unresolved `INTENT` records are recovered on restart and exposed in `unresolved_audit_transactions`. Defensive `pause`, `deny`, `revoke`, and `stop` remain available when degraded.
+  4. **Tier 4 — Tamper-Evident / Remote Append-Only Audit:** *Not implemented* (out of scope for same-user local files; a compromised local OS user could modify local JSONL logs).
 
 ## 7. Release Integrity & Signing Posture
 - **Provided:** `SHA256SUMS.txt`, `PROVENANCE.json`, GitHub SLSA Build Provenance attestations (`actions/attest-build-provenance@v2`), strict no-`--clobber` release workflow failing if a tag release already exists, and **GitHub Immutable Releases** enabled on the repository.
