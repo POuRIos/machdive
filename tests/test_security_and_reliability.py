@@ -535,9 +535,31 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             )
             self.assertNotEqual(fail_proc.returncode, 0, "--strict-audit must fail startup on unwritable sink")
 
-            # 2) Pre-populated unresolved INTENT record is recovered on startup & exposed in /status
+            # 1b) Pre-existing insecure audit.jsonl MUST fail startup closed under --strict-audit
+            insecure_dir = Path(td) / "insecure_wal"
+            insecure_dir.mkdir(parents=True, exist_ok=True)
+            insecure_sink = insecure_dir / "audit.jsonl"
+            insecure_sink.write_text("", encoding="utf-8")
+            if os.name == "nt":
+                subprocess.run(
+                    ["icacls", str(insecure_sink), "/grant", "*S-1-5-32-545:(R)"],
+                    capture_output=True,
+                    check=True,
+                )
+            else:
+                os.chmod(insecure_sink, 0o644)
+            insecure_proc = subprocess.run(
+                [str(native), "daemon", "--port", "17439", "--fps", "15", "--audit-log", str(insecure_sink), "--strict-audit"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertNotEqual(insecure_proc.returncode, 0, "--strict-audit must fail startup on insecure existing sink")
+
+            # 2) Seed WAL via daemon #1 so MachDive itself creates & verifies owner-only ACLs,
+            #    then append a simulated-crash INTENT line and verify daemon #2 recovers it.
             wal_dir = Path(td) / "wal_store"
-            wal_dir.mkdir(parents=True, exist_ok=True)
             wal_path = wal_dir / "audit.jsonl"
             intent_line = json.dumps({
                 "id": 1,
@@ -550,72 +572,6 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 "tx_phase": "intent",
                 "persisted": True,
             })
-            wal_path.write_text(intent_line + "\n", encoding="utf-8")
-            if os.name == "nt":
-                who = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True)
-                sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
-                remove_args: list[str] = []
-                for rsid in ("S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-544", "S-1-5-18"):
-                    if sid.lower() != rsid.lower():
-                        remove_args.extend(["/remove:g", f"*{rsid}"])
-                subprocess.run(
-                    ["icacls", str(wal_dir), "/inheritance:r", *remove_args, "/grant:r", f"*{sid}:(OI)(CI)(F)"],
-                    capture_output=True,
-                    check=True,
-                )
-                subprocess.run(
-                    ["icacls", str(wal_path), "/inheritance:r", *remove_args, "/grant:r", f"*{sid}:(F)"],
-                    capture_output=True,
-                    check=True,
-                )
-            else:
-                os.chmod(wal_dir, 0o700)
-                os.chmod(wal_path, 0o600)
-
-            adm_tok = _secrets.token_hex(32)
-            env["MACHDIVE_ADMIN_TOKEN"] = adm_tok
-            proc = subprocess.Popen(
-                [
-                    str(native),
-                    "daemon",
-                    "--port",
-                    "17437",
-                    "--fps",
-                    "15",
-                    "--idle-stop-secs",
-                    "5",
-                    "--audit-log",
-                    str(wal_path),
-                    "--strict-audit",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
-            )
-            sp = session_file_path()
-            deadline = time.monotonic() + 8.0
-            sess = None
-            while time.monotonic() < deadline:
-                if sp.is_file():
-                    try:
-                        data = json.loads(sp.read_text(encoding="utf-8"))
-                        if data.get("port") == 17437 and data.get("pid") == proc.pid:
-                            sess = data
-                            break
-                    except Exception:
-                        pass
-                time.sleep(0.05)
-            self.assertIsNotNone(sess, "Strict-audit test daemon on 17437 did not start")
-            assert sess is not None
-
-            op_tok = sess["tokens"]["operator"]
-            ref_tok = sess["refresh_token"]
-            obs_client = MachDiveClient(
-                port=17437, fps=15, role="observer", token=sess["tokens"]["observer"], auto_start=False
-            )
-            op_client = MachDiveClient(
-                port=17437, fps=15, role="operator", token=op_tok, auto_start=False
-            )
 
             def req_port(method: str, path: str, tok: str | None, body: dict | None = None) -> tuple[int, dict]:
                 conn = http.client.HTTPConnection("127.0.0.1", 17437, timeout=5)
@@ -630,6 +586,99 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 data = json.loads(resp.read().decode("utf-8"))
                 conn.close()
                 return resp.status, data
+
+            def start_strict_daemon(adm_tok_val: str, label: str) -> tuple[subprocess.Popen[bytes], dict]:
+                e = os.environ.copy()
+                e["MACHDIVE_ADMIN_TOKEN"] = adm_tok_val
+                p = subprocess.Popen(
+                    [
+                        str(native),
+                        "daemon",
+                        "--port",
+                        "17437",
+                        "--fps",
+                        "15",
+                        "--idle-stop-secs",
+                        "5",
+                        "--audit-log",
+                        str(wal_path),
+                        "--strict-audit",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=e,
+                )
+                sp_local = session_file_path()
+                dl = time.monotonic() + 8.0
+                s_data = None
+                while time.monotonic() < dl:
+                    if p.poll() is not None:
+                        break
+                    if sp_local.is_file():
+                        try:
+                            data = json.loads(sp_local.read_text(encoding="utf-8"))
+                            if data.get("port") == 17437 and data.get("pid") == p.pid:
+                                s_data = data
+                                break
+                        except Exception:
+                            pass
+                    time.sleep(0.05)
+                if s_data is None:
+                    rc = p.poll()
+                    out_b = b""
+                    err_b = b""
+                    try:
+                        out_b, err_b = p.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        out_b, err_b = p.communicate(timeout=2)
+                    self.fail(
+                        f"Strict-audit test daemon ({label}) on 17437 did not start "
+                        f"(rc={rc}, stderr={err_b.decode('utf-8', errors='replace').strip()!r}, "
+                        f"stdout={out_b.decode('utf-8', errors='replace').strip()!r})"
+                    )
+                return p, s_data
+
+            def close_proc_pipes(p: subprocess.Popen[bytes]) -> None:
+                for stream in (p.stdout, p.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+            # Daemon #1 creates wal_dir & wal_path with verified owner-only ACLs
+            adm_tok_1 = _secrets.token_hex(32)
+            proc1, _ = start_strict_daemon(adm_tok_1, "seed")
+            try:
+                code, _ = req_port("POST", "/stop", adm_tok_1, {})
+                self.assertEqual(code, 200)
+                proc1.wait(timeout=5)
+            finally:
+                if proc1.poll() is None:
+                    proc1.terminate()
+                    try:
+                        proc1.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc1.kill()
+                close_proc_pipes(proc1)
+
+            # Append simulated crash INTENT line preserving existing NTFS DACL
+            with wal_path.open("a", encoding="utf-8") as f:
+                f.write(intent_line + "\n")
+
+            # Daemon #2 recovers unresolved INTENT and runs full WAL strict-audit checks
+            adm_tok = _secrets.token_hex(32)
+            proc, sess = start_strict_daemon(adm_tok, "recovery")
+
+            op_tok = sess["tokens"]["operator"]
+            ref_tok = sess["refresh_token"]
+            obs_client = MachDiveClient(
+                port=17437, fps=15, role="observer", token=sess["tokens"]["observer"], auto_start=False
+            )
+            op_client = MachDiveClient(
+                port=17437, fps=15, role="operator", token=op_tok, auto_start=False
+            )
 
             try:
                 st = obs_client.status()
@@ -707,12 +756,18 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 code, _ = req_port("POST", "/stop", adm_tok, {})
                 self.assertEqual(code, 200)
             finally:
+                for cli in (obs_client, op_client):
+                    try:
+                        cli._close_conn()
+                    except Exception:
+                        pass
                 if proc.poll() is None:
                     proc.terminate()
                     try:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+                close_proc_pipes(proc)
 
     def test_19_voice_and_typed_unified_session_and_safety(self) -> None:
         r_typed = self.op.interact("status", mode="typed")

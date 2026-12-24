@@ -843,9 +843,10 @@ pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
             "S-1-5-32-545", // BUILTIN\Users
             "S-1-5-32-544", // BUILTIN\Administrators
             "S-1-5-18",     // NT AUTHORITY\SYSTEM
+            "S-1-3-0",      // CREATOR OWNER
         ] {
             if !sid.eq_ignore_ascii_case(remove_sid) {
-                cmd.args(["/remove:g", &format!("*{remove_sid}")]);
+                cmd.args(["/remove", &format!("*{remove_sid}")]);
             }
         }
         let out = cmd
