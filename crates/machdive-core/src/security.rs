@@ -833,9 +833,23 @@ pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
         } else {
             format!("*{sid}:(F)")
         };
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r", &grant])
+        let mut cmd = std::process::Command::new("icacls");
+        cmd.arg(path).arg("/inheritance:r");
+        // Explicitly remove common broad/built-in principals that may exist as non-inherited ACEs
+        // (e.g. NT AUTHORITY\SYSTEM or BUILTIN\Administrators on CI runners / shared temp roots).
+        for remove_sid in [
+            "S-1-1-0",      // Everyone
+            "S-1-5-11",     // Authenticated Users
+            "S-1-5-32-545", // BUILTIN\Users
+            "S-1-5-32-544", // BUILTIN\Administrators
+            "S-1-5-18",     // NT AUTHORITY\SYSTEM
+        ] {
+            if !sid.eq_ignore_ascii_case(remove_sid) {
+                cmd.args(["/remove:g", &format!("*{remove_sid}")]);
+            }
+        }
+        let out = cmd
+            .args(["/grant:r", &grant])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("icacls failed: {e}"))?;
