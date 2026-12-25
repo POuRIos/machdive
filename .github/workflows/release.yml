@@ -63,7 +63,7 @@ jobs:
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/machdive-v*-windows-x86_64.exe
