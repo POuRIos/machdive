@@ -28,7 +28,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 crossbeam-channel = "0.5"
-windows = { version = "0.58", features = [
+windows = { version = "0.101", features = [
   "Foundation",
   "Graphics",
   "Graphics_Capture",
