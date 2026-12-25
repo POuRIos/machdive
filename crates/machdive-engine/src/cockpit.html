@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.2.0 — Sentinel Live Cockpit (Voice + Typed)</title>
+  <title>MachDive v3.2.1 — Sentinel Live Cockpit (Voice + Typed)</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,7 +58,7 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v3.2.0 Session Sign-In</h2>
+      <h2>MachDive v3.2.1 Session Sign-In</h2>
       <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v3.2.0 SENTINEL LIVE</span>
+      <span>MACHDIVE v3.2.1 SENTINEL LIVE</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -97,21 +97,43 @@
       </div>
       <div class="card">
         <h3>Live Voice &amp; Typed Console</h3>
+        <div style="font-size:10px;color:#94a3b8;margin-bottom:6px;line-height:1.4;">
+          Experimental provider-agnostic voice layer. Voice actions are capped at <strong>Operator</strong>; input-injecting &amp; destructive commands require human approval. Browser Web Speech sends audio to your browser vendor's cloud STT.
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:6px;align-items:center;">
+          <select id="voiceProviderSel" style="flex:1;padding:5px 8px;background:#080c14;border:1px solid #1d2a40;border-radius:6px;color:#e2e8f0;font-size:11px;">
+            <option value="local_ptt">Local Push-to-Talk (Browser STT)</option>
+            <option value="openai">OpenAI Realtime GA (WebRTC)</option>
+            <option value="gemini">Gemini Live (WS Audio)</option>
+          </select>
+          <button id="providerBtn" class="primary" onclick="toggleProviderSession()" style="padding:5px 10px;font-size:11px;">Connect</button>
+        </div>
+        <div id="voiceTokenRow" style="display:none;margin-bottom:6px;">
+          <input id="voiceTokenInput" type="password" placeholder="Optional separate Operator token for voice..." autocomplete="off" style="width:100%;padding:5px 8px;background:#080c14;border:1px solid #1d2a40;border-radius:6px;color:#e2e8f0;font-size:11px;font-family:ui-monospace,monospace;" />
+        </div>
         <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
-          <button id="micBtn" class="primary" onclick="toggleMic()" style="flex:1;padding:6px 10px;font-size:12px;">Mic: OFF</button>
+          <button id="pttBtn" class="primary" onmousedown="startPtt()" onmouseup="stopPtt()" onmouseleave="stopPtt()" ontouchstart="startPtt()" ontouchend="stopPtt()" style="flex:1;padding:6px 10px;font-size:12px;">Hold to Talk (PTT)</button>
           <button id="ttsBtn" onclick="toggleTts()" style="padding:6px 10px;font-size:12px;">TTS: ON</button>
           <button onclick="sendInterrupt()" class="danger" style="padding:6px 10px;font-size:12px;">Stop Audio</button>
         </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:10px;color:#94a3b8;margin-bottom:6px;">
+          <input id="wakeToggle" type="checkbox" /> Require wake word ("machdive") if mic stays open
+        </label>
         <div style="height:5px;background:#080c14;border:1px solid #1d2a40;border-radius:4px;overflow:hidden;margin-bottom:6px;">
           <div id="micMeter" style="height:100%;width:0%;background:#10b981;transition:width 60ms linear;"></div>
         </div>
-        <div id="voiceStateLine" style="font-size:11px;color:#64748b;margin-bottom:6px;font-family:ui-monospace,monospace;">voice: idle | ws: disconnected</div>
+        <audio id="providerAudio" autoplay style="display:none;"></audio>
+        <div id="voiceStateLine" style="font-size:11px;color:#64748b;margin-bottom:6px;font-family:ui-monospace,monospace;">voice: idle | mode: local_ptt | ws: disconnected</div>
         <div id="interimLine" style="font-size:11px;color:#00e5ff;min-height:14px;margin-bottom:6px;"></div>
         <div style="display:flex;gap:6px;margin-bottom:8px;">
           <input id="typedInput" type="text" placeholder="Type command (e.g. status, focus Notepad)..." style="flex:1;padding:6px 8px;background:#080c14;border:1px solid #1d2a40;border-radius:6px;color:#e2e8f0;font-size:12px;" onkeydown="if(event.key==='Enter')sendTyped();" />
           <button class="primary" onclick="sendTyped()" style="padding:6px 10px;font-size:12px;">Send</button>
         </div>
         <div id="convFeed" class="log" style="max-height:150px;"></div>
+      </div>
+      <div id="walRecoveryCard" class="card" style="display:none;border-color:#f43f5e;">
+        <h3>Strict-Audit WAL Recovery (Admin)</h3>
+        <div id="walRecoveryList" style="font-size:11px;color:#fda4af;line-height:1.5;"></div>
       </div>
       <div class="card">
         <h3>Pending Human Approvals</h3>
@@ -134,12 +156,22 @@
     let paused = false, hudEnabled = false, wsFrames = 0, lastBbox = null, sw = 1920, sh = 1080;
     let ws = null, voiceWs = null, reconnectDelayMs = 1000, reconnectTimer = null, statusTimer = null;
     let ttsEnabled = true, micActive = false, recognition = null, micStream = null, audioCtx = null, meterRaf = null;
+    let providerActive = false, providerPc = null, providerDc = null, providerWs = null, providerPlayCtx = null, providerPlayTime = 0;
     const inspectedPayloads = new Set();
     let renderedApprovalSig = "";
 
     function authHeaders() {
       return authToken
         ? { "Authorization": "Bearer " + authToken, "Content-Type": "application/json" }
+        : { "Content-Type": "application/json" };
+    }
+
+    function voiceAuthHeaders() {
+      const overrideEl = document.getElementById("voiceTokenInput");
+      const overrideTok = overrideEl ? overrideEl.value.trim() : "";
+      const tok = overrideTok || authToken;
+      return tok
+        ? { "Authorization": "Bearer " + tok, "Content-Type": "application/json" }
         : { "Content-Type": "application/json" };
     }
 
@@ -197,8 +229,54 @@
         `Audit: ${d.audit_degraded ? `DEGRADED (${d.audit_write_errors || 0})` : (d.audit_wal_active ? "WAL-STRICT" : "OK")} (unres=${(d.unresolved_audit_transactions || []).length}) | ` +
         `TTL: ${d.token_expires_in_secs || 0}s`;
       if ((d.auth_role || authRole) === "admin") {
+        document.getElementById("voiceTokenRow").style.display = "block";
         refreshApprovals();
+        renderWalRecovery(d.unresolved_audit_transactions || []);
+      } else {
+        document.getElementById("voiceTokenRow").style.display = "none";
+        document.getElementById("walRecoveryCard").style.display = "none";
       }
+    }
+
+    function renderWalRecovery(items) {
+      const card = document.getElementById("walRecoveryCard");
+      const list = document.getElementById("walRecoveryList");
+      if (!items.length) {
+        card.style.display = "none";
+        list.textContent = "";
+        return;
+      }
+      card.style.display = "block";
+      list.textContent = "";
+      items.forEach(tx => {
+        const row = document.createElement("div");
+        row.style.marginBottom = "8px";
+        row.style.padding = "6px";
+        row.style.border = "1px solid #4c1d24";
+        row.style.borderRadius = "6px";
+        const info = document.createElement("div");
+        info.textContent = `${tx.tx_id} • ${tx.operation} (${tx.source})`;
+        row.appendChild(info);
+        const btn = document.createElement("button");
+        btn.className = "primary";
+        btn.style.marginTop = "4px";
+        btn.style.padding = "3px 8px";
+        btn.style.fontSize = "10px";
+        btn.textContent = "Acknowledge Unknown";
+        btn.onclick = () => reconcileWalTx(tx.tx_id, "unknown_acknowledged");
+        row.appendChild(btn);
+        list.appendChild(row);
+      });
+    }
+
+    async function reconcileWalTx(txId, outcome) {
+      const res = await fetch("/audit/reconcile", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ tx_id: txId, confirmed_outcome: outcome, note: "Reconciled via Sentinel Live Cockpit" })
+      });
+      log(`audit:reconcile ${txId} -> HTTP ${res.status}`);
+      refreshStatus();
     }
 
     async function refreshApprovals() {
@@ -521,23 +599,39 @@
 
     function sendInterrupt() {
       if (window.speechSynthesis) window.speechSynthesis.cancel();
+      if (providerDc && providerDc.readyState === "open") {
+        try { providerDc.send(JSON.stringify({ type: "response.cancel" })); } catch {}
+      }
+      if (providerPlayCtx) {
+        try { providerPlayCtx.close(); } catch {}
+        providerPlayCtx = null; providerPlayTime = 0;
+      }
       if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
         voiceWs.send(JSON.stringify({ type: "interrupt" }));
       }
-      document.getElementById("voiceStateLine").textContent = "voice: interrupted | listening";
+      document.getElementById("voiceStateLine").textContent = "voice: interrupted | ready";
     }
 
     async function sendUtterance(mode, text) {
       const clean = (text || "").trim();
       if (!clean) return;
-      if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+      if (mode === "voice" && providerDc && providerDc.readyState === "open") {
+        providerDc.send(JSON.stringify({
+          type: "conversation.item.create",
+          item: { type: "message", role: "user", content: [{ type: "input_text", text: clean }] }
+        }));
+        providerDc.send(JSON.stringify({ type: "response.create" }));
+        return;
+      }
+      const overrideTok = (document.getElementById("voiceTokenInput")?.value || "").trim();
+      if (!overrideTok && voiceWs && voiceWs.readyState === WebSocket.OPEN) {
         voiceWs.send(JSON.stringify({ type: "utterance", mode, text: clean, execute: true }));
         return;
       }
       try {
         const res = await fetch("/interact", {
           method: "POST",
-          headers: authHeaders(),
+          headers: mode === "voice" ? voiceAuthHeaders() : authHeaders(),
           body: JSON.stringify({ text: clean, mode, execute: true })
         });
         if (res.ok) {
@@ -557,22 +651,33 @@
       sendUtterance("typed", text);
     }
 
-    async function toggleMic() {
-      const btn = document.getElementById("micBtn");
-      if (micActive) {
-        micActive = false;
-        if (recognition) { try { recognition.stop(); } catch {} recognition = null; }
-        if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
-        if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-        if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
-        document.getElementById("micMeter").style.width = "0%";
-        document.getElementById("interimLine").textContent = "";
-        btn.textContent = "Mic: OFF";
-        return;
+    function stopLocalMic() {
+      micActive = false;
+      if (recognition) { try { recognition.stop(); } catch {} recognition = null; }
+      if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
+      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
+      document.getElementById("micMeter").style.width = "0%";
+      document.getElementById("interimLine").textContent = "";
+      const btn = document.getElementById("pttBtn");
+      if (btn) btn.textContent = "Hold to Talk (PTT)";
+    }
+
+    function stopPtt() {
+      if (document.getElementById("voiceProviderSel").value !== "local_ptt") return;
+      if (recognition) {
+        try { recognition.stop(); } catch {}
       }
+      stopLocalMic();
+    }
+
+    async function startPtt() {
+      if (document.getElementById("voiceProviderSel").value !== "local_ptt") return;
+      if (micActive) return;
+      const btn = document.getElementById("pttBtn");
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) {
-        document.getElementById("interimLine").textContent = "Browser SpeechRecognition unavailable; use typed mode or machdive-py voice.";
+        document.getElementById("interimLine").textContent = "Browser SpeechRecognition unavailable; use typed mode or provider bridge.";
         return;
       }
       try {
@@ -588,16 +693,15 @@
           analyser.getByteFrequencyData(bins);
           let sum = 0;
           for (let i = 0; i < bins.length; i++) sum += bins[i];
-          const pct = Math.min(100, Math.round((sum / bins.length) * 1.4));
-          document.getElementById("micMeter").style.width = pct + "%";
+          document.getElementById("micMeter").style.width = Math.min(100, Math.round((sum / bins.length) * 1.4)) + "%";
           meterRaf = requestAnimationFrame(updateMeter);
         };
         micActive = true;
-        btn.textContent = "Mic: LIVE";
+        btn.textContent = "Listening... (release to send)";
         updateMeter();
 
         recognition = new SR();
-        recognition.continuous = true;
+        recognition.continuous = false;
         recognition.interimResults = true;
         recognition.lang = "en-US";
         recognition.onresult = (ev) => {
@@ -605,8 +709,14 @@
           for (let i = ev.resultIndex; i < ev.results.length; i++) {
             const tr = ev.results[i][0].transcript;
             if (ev.results[i].isFinal) {
+              const requireWake = document.getElementById("wakeToggle").checked;
+              const cleaned = tr.trim();
+              if (requireWake && !cleaned.toLowerCase().startsWith("machdive")) {
+                document.getElementById("interimLine").textContent = "ignored (missing wake word 'machdive')";
+                continue;
+              }
               if (window.speechSynthesis && window.speechSynthesis.speaking) sendInterrupt();
-              sendUtterance("voice", tr);
+              sendUtterance("voice", cleaned);
               document.getElementById("interimLine").textContent = "";
             } else {
               interim += tr;
@@ -614,15 +724,187 @@
           }
           if (interim) document.getElementById("interimLine").textContent = "hearing: " + interim;
         };
-        recognition.onend = () => {
-          if (micActive && recognition) { try { recognition.start(); } catch {} }
-        };
+        recognition.onerror = () => stopLocalMic();
+        recognition.onend = () => stopLocalMic();
         recognition.start();
       } catch (e) {
-        micActive = false;
-        btn.textContent = "Mic: OFF";
+        stopLocalMic();
         document.getElementById("interimLine").textContent = "Mic permission denied or unavailable.";
       }
+    }
+
+    function teardownProviderSession() {
+      providerActive = false;
+      if (providerDc) { try { providerDc.close(); } catch {} providerDc = null; }
+      if (providerPc) { try { providerPc.close(); } catch {} providerPc = null; }
+      if (providerWs) { try { providerWs.close(); } catch {} providerWs = null; }
+      if (providerPlayCtx) { try { providerPlayCtx.close(); } catch {} providerPlayCtx = null; providerPlayTime = 0; }
+      stopLocalMic();
+      const btn = document.getElementById("providerBtn");
+      if (btn) btn.textContent = "Connect";
+      document.getElementById("voiceStateLine").textContent = "voice: idle | disconnected";
+    }
+
+    function playPcm16(b64, sampleRate) {
+      if (!ttsEnabled) return;
+      try {
+        if (!providerPlayCtx) providerPlayCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+        const raw = atob(b64);
+        const samples = new Int16Array(raw.length / 2);
+        for (let i = 0; i < samples.length; i++) {
+          samples[i] = raw.charCodeAt(i * 2) | (raw.charCodeAt(i * 2 + 1) << 8);
+        }
+        const f32 = new Float32Array(samples.length);
+        for (let i = 0; i < samples.length; i++) f32[i] = samples[i] / 32768;
+        const buf = providerPlayCtx.createBuffer(1, f32.length, sampleRate);
+        buf.getChannelData(0).set(f32);
+        const src = providerPlayCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(providerPlayCtx.destination);
+        const now = providerPlayCtx.currentTime;
+        const startAt = Math.max(now, providerPlayTime);
+        src.start(startAt);
+        providerPlayTime = startAt + buf.duration;
+      } catch {}
+    }
+
+    async function callVoiceTool(name, args) {
+      const res = await fetch("/voice/tool-call", {
+        method: "POST",
+        headers: voiceAuthHeaders(),
+        body: JSON.stringify({ name, arguments: args || {} })
+      });
+      return await res.json();
+    }
+
+    async function syncProviderTurn(speaker, text) {
+      if (!text) return;
+      try {
+        await fetch("/voice/turn", {
+          method: "POST",
+          headers: voiceAuthHeaders(),
+          body: JSON.stringify({ speaker, mode: "voice", text })
+        });
+      } catch {}
+    }
+
+    async function toggleProviderSession() {
+      if (providerActive) {
+        teardownProviderSession();
+        return;
+      }
+      const provider = document.getElementById("voiceProviderSel").value;
+      if (provider === "local_ptt") {
+        document.getElementById("interimLine").textContent = "Local Push-to-Talk active — hold the PTT button to speak.";
+        return;
+      }
+      const btn = document.getElementById("providerBtn");
+      btn.textContent = "Connecting...";
+      try {
+        const epRes = await fetch("/voice/provider/ephemeral", {
+          method: "POST",
+          headers: voiceAuthHeaders(),
+          body: JSON.stringify({ provider })
+        });
+        const ep = await epRes.json();
+        if (!epRes.ok || !ep.ok) {
+          throw new Error(ep.error || `HTTP ${epRes.status}`);
+        }
+        providerActive = true;
+        btn.textContent = "Disconnect";
+        if (provider === "openai") {
+          await connectOpenAiWebRtc(ep);
+        } else if (provider === "gemini") {
+          await connectGeminiLiveWs(ep);
+        }
+      } catch (e) {
+        teardownProviderSession();
+        document.getElementById("interimLine").textContent = `Provider error: ${e.message || e}`;
+      }
+    }
+
+    async function connectOpenAiWebRtc(ep) {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      providerPc = new RTCPeerConnection();
+      const audioEl = document.getElementById("providerAudio");
+      providerPc.ontrack = (e) => { audioEl.srcObject = e.streams[0]; };
+      micStream.getTracks().forEach(t => providerPc.addTrack(t, micStream));
+      providerDc = providerPc.createDataChannel("oai-events");
+      providerDc.onmessage = async (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "conversation.item.input_audio_transcription.completed") {
+            syncProviderTurn("user", msg.transcript);
+          } else if (msg.type === "response.output_audio_transcript.done") {
+            syncProviderTurn("assistant", msg.transcript);
+          } else if (msg.type === "response.function_call_arguments.done") {
+            let args = {};
+            try { args = JSON.parse(msg.arguments || "{}"); } catch {}
+            const out = await callVoiceTool(msg.name, args);
+            providerDc.send(JSON.stringify({
+              type: "conversation.item.create",
+              item: { type: "function_call_output", call_id: msg.call_id, output: JSON.stringify(out) }
+            }));
+            providerDc.send(JSON.stringify({ type: "response.create" }));
+          }
+        } catch {}
+      };
+      providerDc.onerror = () => teardownProviderSession();
+      const offer = await providerPc.createOffer();
+      await providerPc.setLocalDescription(offer);
+      const sdpRes = await fetch(`${ep.calls_url}?model=${encodeURIComponent(ep.model)}`, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${ep.ephemeral_token}`, "Content-Type": "application/sdp" },
+        body: offer.sdp
+      });
+      if (!sdpRes.ok) throw new Error(`WebRTC SDP exchange failed (${sdpRes.status})`);
+      await providerPc.setRemoteDescription({ type: "answer", sdp: await sdpRes.text() });
+      document.getElementById("voiceStateLine").textContent = "voice: live | openai_ga (WebRTC)";
+    }
+
+    async function connectGeminiLiveWs(ep) {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      providerWs = new WebSocket(`${ep.ws_url}?access_token=${encodeURIComponent(ep.ephemeral_token)}`);
+      providerWs.onopen = () => {
+        providerWs.send(JSON.stringify({
+          setup: {
+            model: ep.model,
+            generationConfig: { responseModalities: ["AUDIO"] },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {}
+          }
+        }));
+        document.getElementById("voiceStateLine").textContent = "voice: live | gemini_live (WS)";
+      };
+      providerWs.onmessage = async (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          const sc = d.serverContent;
+          if (sc) {
+            if (sc.interrupted && providerPlayCtx) {
+              try { providerPlayCtx.close(); } catch {}
+              providerPlayCtx = null; providerPlayTime = 0;
+            }
+            if (sc.inputTranscription?.text) syncProviderTurn("user", sc.inputTranscription.text);
+            if (sc.outputTranscription?.text) syncProviderTurn("assistant", sc.outputTranscription.text);
+            for (const part of (sc.modelTurn?.parts || [])) {
+              if (part.inlineData?.data && String(part.inlineData.mimeType || "").startsWith("audio/")) {
+                playPcm16(part.inlineData.data, 24000);
+              }
+            }
+          }
+          if (d.toolCall?.functionCalls) {
+            const functionResponses = [];
+            for (const fc of d.toolCall.functionCalls) {
+              const out = await callVoiceTool(fc.name, fc.args || {});
+              functionResponses.push({ id: fc.id, name: fc.name, response: out });
+            }
+            providerWs.send(JSON.stringify({ toolResponse: { functionResponses } }));
+          }
+        } catch {}
+      };
+      providerWs.onerror = () => teardownProviderSession();
+      providerWs.onclose = () => teardownProviderSession();
     }
 
     async function connectVoiceWs() {

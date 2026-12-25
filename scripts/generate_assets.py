@@ -1,4 +1,4 @@
-"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.0 (Sentinel Live)."""
+"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.1 (Sentinel Live)."""
 
 from __future__ import annotations
 
@@ -59,10 +59,10 @@ def make_hero(v3: dict) -> None:
     f_val = load_font(38, bold=True, mono=True)
     f_lbl = load_font(16)
 
-    draw.text((88, 70), "MACHDIVE v3.2.0 SENTINEL LIVE  •  WAL AUDIT, PRIVACY & EXPERIMENTAL VOICE LAYER", fill=(0, 229, 255), font=f_mono)
-    draw.text((84, 114), "MachDive 3.2", fill=(248, 250, 252), font=f_title)
-    draw.text((88, 212), "Durable write-ahead strict audit, fail-closed privacy masking, restricted fallback,", fill=(148, 163, 184), font=f_sub)
-    draw.text((88, 252), "and our first experimental real-time voice layer, provider-agnostic by design.", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 70), "MACHDIVE v3.2.1 SENTINEL LIVE  •  WAL RECOVERY, ATOMIC PRIVACY & MODERN VOICE", fill=(0, 229, 255), font=f_mono)
+    draw.text((84, 114), "MachDive 3.2.1", fill=(248, 250, 252), font=f_title)
+    draw.text((88, 212), "Hardened WAL recovery, atomic privacy invalidation, TTS stdin isolation,", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 252), "and modernized OpenAI Realtime GA & Gemini Live experimental voice bridges.", fill=(148, 163, 184), font=f_sub)
 
     px = 88
     for label, col in [
@@ -107,8 +107,8 @@ def make_architecture() -> None:
     f_b = load_font(17)
     f_mono = load_font(16, bold=True, mono=True)
 
-    draw.text((72, 42), "MachDive v3.2.0 Sentinel Live Architecture", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 90), "Lazy WGC + DPI -> Fail-closed privacy -> Zeroized RAM ring -> WAL Strict Audit, Experimental Voice & 12 MCP tools", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 42), "MachDive v3.2.1 Sentinel Live Architecture", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 90), "Lazy WGC + DPI -> Atomic privacy epoch -> Zeroized RAM ring -> WAL recovery, OpenAI GA / Gemini Live & 12 MCP tools", fill=(148, 163, 184), font=f_sub)
 
     top = [
         (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nLive GetMonitorInfoW origin\nGetDpiForMonitor scaling\nAuto-stop & DXGI/GDI fallback", (0, 229, 255)),
@@ -148,7 +148,7 @@ def make_benchmarks(v3: dict) -> None:
     f_lbl = load_font(18)
     f_val = load_font(17, bold=True, mono=True)
 
-    draw.text((72, 38), "MachDive v3.2.0 Honest Self-Measured Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 38), "MachDive v3.2.1 Honest Self-Measured Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
     draw.text((72, 84), "Separates warm IPC, default RAM cache, fresh CPU JPEG encode, native WGC capture & 2.5s WS sample", fill=(148, 163, 184), font=f_sub)
 
     draw.rounded_rectangle([72, 140, 860, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
@@ -207,7 +207,7 @@ def main() -> None:
     make_hero(v3)
     make_architecture()
     make_benchmarks(v3)
-    print("Regenerated v3.2.0 Sentinel Live PNG assets.")
+    print("Regenerated v3.2.1 Sentinel Live PNG assets.")
 
 
 if __name__ == "__main__":

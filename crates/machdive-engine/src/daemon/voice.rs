@@ -7,16 +7,317 @@ use crate::daemon::pipeline::get_cached_windows;
 use crate::daemon::{ensure_capture_active, AppState};
 use axum::http::StatusCode;
 use machdive_core::audit::AuditCategory;
-use machdive_core::protocol::{ActBatchRequest, ObserveMode, ObserveRequest};
+use machdive_core::protocol::{ActBatchRequest, ActionStep, ObserveMode, ObserveRequest};
 use machdive_core::security::{steps_fingerprint, Role};
 use machdive_core::voice::{
-    parse_utterance, InteractRequest, InteractResponse, ParsedIntent, VoiceSessionState,
+    parse_utterance_for_mode, redact_steps_for_response, redact_text_for_conversation,
+    InteractRequest, InteractResponse, InteractionMode, ParsedIntent, VoiceSessionState,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn broadcast_event(state: &AppState, payload: serde_json::Value) {
+fn broadcast_event(state: &AppState, payload: Value) {
     let _ = state.voice_tx.send(payload);
+}
+
+fn effective_role_for_mode(role: Role, mode: InteractionMode) -> Role {
+    // Voice input is capped at Operator even when an Admin token is used in Cockpit,
+    // preventing ambient audio from ever exercising Admin-only capabilities.
+    if mode == InteractionMode::Voice && role == Role::Admin {
+        Role::Operator
+    } else {
+        role
+    }
+}
+
+/// Records a provider-transcribed user or assistant turn (from OpenAI Realtime GA or Gemini Live)
+/// into the unified `ConversationStore` with secret redaction for Observer safety.
+#[allow(clippy::too_many_arguments)]
+pub fn record_provider_turn(
+    state: &AppState,
+    speaker: &str,
+    mode: InteractionMode,
+    text: &str,
+    intent: Option<String>,
+    requires_approval: bool,
+    approval_request_id: Option<String>,
+    executed_steps: Option<usize>,
+) -> machdive_core::voice::ConversationTurn {
+    let safe_speaker = if speaker == "assistant" {
+        "assistant"
+    } else {
+        "user"
+    };
+    let parsed = parse_utterance_for_mode(text, mode);
+    let display_text = if safe_speaker == "user" {
+        redact_text_for_conversation(text, &parsed)
+    } else {
+        text.trim().to_string()
+    };
+    let turn = state.conversation.push_turn(
+        safe_speaker,
+        mode,
+        display_text,
+        intent,
+        requires_approval,
+        approval_request_id,
+        executed_steps,
+    );
+    broadcast_event(
+        state,
+        json!({
+            "type": if safe_speaker == "assistant" { "assistant_turn" } else { "user_turn" },
+            "mode": mode.as_str(),
+            "turn": turn
+        }),
+    );
+    turn
+}
+
+/// Executes a validated tool call emitted by a real-time voice provider (OpenAI Realtime GA
+/// or Gemini Live). Never trusts model parameters, strips `allow_destructive`, caps authority
+/// at `Role::Operator`, and routes destructive or input-injecting steps to human approval.
+pub async fn execute_voice_tool_call(
+    state: &Arc<AppState>,
+    tool_name: &str,
+    mut args: Value,
+    role: Role,
+) -> Result<Value, (StatusCode, String)> {
+    let eff_role = effective_role_for_mode(role, InteractionMode::Voice);
+    if !eff_role.satisfies(Role::Observer) {
+        return Err((StatusCode::FORBIDDEN, "Unauthorized".to_string()));
+    }
+
+    // Never honor model-supplied allow_destructive.
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove("allow_destructive");
+    }
+
+    match tool_name {
+        "machdive_status" => {
+            Ok(serde_json::to_value(build_status(state, eff_role)).unwrap_or_default())
+        }
+        "machdive_windows" => {
+            let include_elements = args["include_elements"].as_bool().unwrap_or(false);
+            let app_filter = args["app_filter"].as_str();
+            let (displays, raw_windows) = get_cached_windows(state);
+            let windows = state.safety.redact_windows(&raw_windows);
+            let elements = if include_elements
+                && !state.safety.should_block_elements(&raw_windows, app_filter)
+            {
+                state.a11y.list_elements(app_filter, 50)
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "ok": true,
+                "displays": displays,
+                "windows": windows,
+                "elements": elements
+            }))
+        }
+        "machdive_events" => {
+            let _lease = ensure_capture_active(state, 4000)
+                .await
+                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            let since_id = args["since_id"].as_u64().unwrap_or(0);
+            let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 256) as usize;
+            Ok(json!({
+                "ok": true,
+                "latest_id": state.events.latest_id(),
+                "events": state.events.since(since_id, limit)
+            }))
+        }
+        "machdive_audit" => {
+            let since_id = args["since_id"].as_u64().unwrap_or(0);
+            let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 256) as usize;
+            let sink = state.audit.sink_status();
+            Ok(json!({
+                "ok": true,
+                "latest_id": state.audit.latest_id(),
+                "audit_degraded": sink.degraded,
+                "audit_sink": sink,
+                "entries": state.audit.since(since_id, limit)
+            }))
+        }
+        "machdive_observe" => {
+            let _lease = ensure_capture_active(state, 4000)
+                .await
+                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            let req: ObserveRequest = serde_json::from_value(args).unwrap_or_default();
+            let resp = observe_internal(state, req).map_err(|e| {
+                if e.contains("privacy") {
+                    (StatusCode::SERVICE_UNAVAILABLE, e)
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, e)
+                }
+            })?;
+            Ok(json!({
+                "ok": resp.ok,
+                "mode": resp.mode,
+                "screen": [resp.screen_width, resp.screen_height],
+                "frame_seq": resp.frame_seq,
+                "stale": resp.stale,
+                "redacted_windows": resp.redacted_windows,
+                "active_window": resp.active_window,
+                "motion": resp.motion,
+                "elements": resp.elements,
+                "recent_events": resp.recent_events
+            }))
+        }
+        "machdive_watch" => {
+            let _lease = ensure_capture_active(state, 4000)
+                .await
+                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            let req = serde_json::from_value(args)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid watch args: {e}")))?;
+            let resp = crate::daemon::handlers::watch_internal(state, req)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            Ok(serde_json::to_value(resp).unwrap_or_default())
+        }
+        "machdive_hud" => {
+            if !eff_role.satisfies(Role::Operator) {
+                return Err((StatusCode::FORBIDDEN, "Operator role required".to_string()));
+            }
+            match args["action"].as_str().unwrap_or("status") {
+                "on" => state.hud.set_enabled(true),
+                "off" => state.hud.set_enabled(false),
+                "clear" => state.hud.clear(),
+                "status" => {}
+                other => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("Unsupported voice HUD action: {other}"),
+                    ))
+                }
+            }
+            Ok(json!({ "ok": true, "hud_enabled": state.hud.is_enabled() }))
+        }
+        "machdive_safety" => {
+            let action = args["action"].as_str().unwrap_or("status");
+            if !matches!(action, "status" | "pause" | "add_blocklist") {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("Voice tool calls may not invoke admin safety action '{action}'"),
+                ));
+            }
+            let blocklist = serde_json::from_value::<Vec<String>>(args["blocklist"].clone()).ok();
+            let safety_state = crate::daemon::handlers::execute_safety_action(
+                state,
+                action,
+                blocklist,
+                None,
+                None,
+                eff_role,
+                "voice_tool",
+            )
+            .await?;
+            Ok(json!({ "ok": true, "safety": safety_state }))
+        }
+        "machdive_act" => {
+            if !eff_role.satisfies(Role::Operator) {
+                return Err((StatusCode::FORBIDDEN, "Operator role required".to_string()));
+            }
+            let mut batch: ActBatchRequest = serde_json::from_value(args)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid act args: {e}")))?;
+            batch.allow_destructive = false;
+
+            // Voice-originated input injection (type/paste/press) or destructive steps require
+            // explicit out-of-band human approval when no approval_token is supplied.
+            let needs_voice_approval = batch.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    ActionStep::Type { .. }
+                        | ActionStep::Paste { .. }
+                        | ActionStep::Press { .. }
+                        | ActionStep::KeyDown { .. }
+                        | ActionStep::CloseWindow { .. }
+                        | ActionStep::Launch { .. }
+                )
+            });
+            if needs_voice_approval && batch.approval_token.is_none() {
+                let steps_hash = steps_fingerprint(&batch.steps);
+                let steps_preview = preview_action_steps(&batch.steps);
+                let summary = summarize_approval_steps(&steps_preview);
+                let req_id = uuid::Uuid::new_v4().simple().to_string();
+                let view = state
+                    .approvals
+                    .request(
+                        req_id.clone(),
+                        steps_hash.clone(),
+                        summary,
+                        "Voice provider tool call requiring out-of-band human approval".to_string(),
+                        steps_preview,
+                        60,
+                    )
+                    .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e))?;
+                state.audit.record(
+                    AuditCategory::Approval,
+                    eff_role.as_str(),
+                    "requested",
+                    format!("source=voice_tool id={req_id} hash={}", &steps_hash[..12]),
+                );
+                state
+                    .conversation
+                    .set_state(VoiceSessionState::AwaitingApproval);
+                return Ok(json!({
+                    "ok": true,
+                    "requires_approval": true,
+                    "executed_steps": 0,
+                    "approval_request": {
+                        "request_id": view.request_id,
+                        "steps_hash": view.steps_hash,
+                        "step_count": view.step_count,
+                        "state": view.state,
+                        "expires_in_secs": view.expires_in_secs,
+                        "reason": view.reason
+                    }
+                }));
+            }
+
+            let _lease = if act_requires_capture(&batch) {
+                Some(
+                    ensure_capture_active(state, 4000)
+                        .await
+                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                )
+            } else {
+                None
+            };
+            let res = act_internal(state, batch, eff_role)
+                .await
+                .map_err(|e| match e {
+                    ActValidationError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+                    ActValidationError::ServiceUnavailable(m) => {
+                        (StatusCode::SERVICE_UNAVAILABLE, m)
+                    }
+                    ActValidationError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+                })?;
+            Ok(json!({
+                "ok": res.ok,
+                "executed_steps": res.executed_steps,
+                "paused_by_human": res.paused_by_human,
+                "blocked_reason": res.blocked_reason,
+                "results": res.results
+            }))
+        }
+        "machdive_interact" => {
+            let mut req: InteractRequest = serde_json::from_value(args).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid interact args: {e}"),
+                )
+            })?;
+            req.mode = InteractionMode::Voice;
+            let resp = interact_internal(state, req, eff_role).await?;
+            Ok(serde_json::to_value(resp).unwrap_or_default())
+        }
+        other => Err((
+            StatusCode::FORBIDDEN,
+            format!("Tool '{other}' is not allowed via voice provider router"),
+        )),
+    }
 }
 
 /// Executes a unified typed or voice turn on the exact same MachDive session,
@@ -40,12 +341,14 @@ pub async fn interact_internal(
         ));
     }
 
-    let intent = parse_utterance(&text);
+    let eff_role = effective_role_for_mode(role, req.mode);
+    let intent = parse_utterance_for_mode(&text, req.mode);
     let intent_name = intent.name().to_string();
+    let redacted_user_text = redact_text_for_conversation(&text, &intent);
     let user_turn = state.conversation.push_turn(
         "user",
         req.mode,
-        &text,
+        redacted_user_text.clone(),
         Some(intent_name.clone()),
         false,
         None,
@@ -84,7 +387,7 @@ pub async fn interact_internal(
             state.conversation.set_state(VoiceSessionState::Paused);
             state.audit.record(
                 AuditCategory::Safety,
-                role.as_str(),
+                eff_role.as_str(),
                 "manual_pause",
                 format!("Emergency pause via {}", req.mode.as_str()),
             );
@@ -110,14 +413,14 @@ pub async fn interact_internal(
         ParsedIntent::RefuseSelfApproval => {
             state.audit.record(
                 AuditCategory::Approval,
-                role.as_str(),
+                eff_role.as_str(),
                 "voice_self_approve_denied",
                 format!("Rejected approval attempt via {}", req.mode.as_str()),
             );
             reply_text = "I cannot approve destructive actions through voice or agent chat. Please approve out-of-band in Sentinel Cockpit or with `machdive approve` using MACHDIVE_ADMIN_TOKEN.".to_string();
         }
         ParsedIntent::ReportStatus => {
-            let st = build_status(state, role);
+            let st = build_status(state, eff_role);
             reply_text = format!(
                 "MachDive {} is online. Posture is {}, capture is {}, privacy is {}, strict audit is {}, and {} pending approval(s).",
                 st.version,
@@ -169,9 +472,10 @@ pub async fn interact_internal(
         ParsedIntent::ListAudit => {
             let sink = state.audit.sink_status();
             reply_text = format!(
-                "Audit has {} entries in memory. Degraded: {}. Unresolved transactions: {}.",
+                "Audit has {} entries in memory. Degraded: {}. Integrity degraded: {}. Unresolved transactions: {}.",
                 state.audit.len(),
                 sink.degraded,
+                sink.integrity_degraded,
                 sink.unresolved_transactions.len()
             );
         }
@@ -184,7 +488,7 @@ pub async fn interact_internal(
             };
         }
         ParsedIntent::HudToggle(on) => {
-            if !role.satisfies(Role::Operator) {
+            if !eff_role.satisfies(Role::Operator) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "Operator role required to toggle MachHUD".to_string(),
@@ -198,7 +502,7 @@ pub async fn interact_internal(
             };
         }
         ParsedIntent::RecordClip(_) => {
-            if !role.satisfies(Role::Operator) {
+            if !eff_role.satisfies(Role::Operator) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "Operator role required to record clips".to_string(),
@@ -213,8 +517,9 @@ pub async fn interact_internal(
             steps,
             destructive,
         } => {
-            planned_steps = Some(steps.clone());
-            if !role.satisfies(Role::Operator) {
+            // Always redact raw Type/Paste text in conversation responses (Observer-safe).
+            planned_steps = Some(redact_steps_for_response(&steps));
+            if !eff_role.satisfies(Role::Operator) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "Operator role required to execute desktop actions".to_string(),
@@ -231,14 +536,14 @@ pub async fn interact_internal(
                         req_id.clone(),
                         steps_hash.clone(),
                         summary,
-                        format!("Requested via {}: {text}", req.mode.as_str()),
+                        format!("Requested via {}: {redacted_user_text}", req.mode.as_str()),
                         steps_preview,
                         60,
                     )
                     .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e))?;
                 state.audit.record(
                     AuditCategory::Approval,
-                    role.as_str(),
+                    eff_role.as_str(),
                     "requested",
                     format!(
                         "source={} id={req_id} hash={}",
@@ -247,10 +552,17 @@ pub async fn interact_internal(
                     ),
                 );
                 requires_approval = true;
-                approval_request = Some(serde_json::to_value(&view).unwrap_or_default());
+                approval_request = Some(json!({
+                    "request_id": view.request_id,
+                    "steps_hash": view.steps_hash,
+                    "step_count": view.step_count,
+                    "state": view.state,
+                    "expires_in_secs": view.expires_in_secs,
+                    "reason": view.reason
+                }));
                 next_state = VoiceSessionState::AwaitingApproval;
                 reply_text = format!(
-                    "The action '{label}' is destructive and requires out-of-band human approval. Request {req_id} is now pending in Sentinel Cockpit."
+                    "The action '{label}' requires out-of-band human approval. Request {req_id} is now pending in Sentinel Cockpit."
                 );
             } else if req.execute {
                 let batch = ActBatchRequest {
@@ -271,7 +583,7 @@ pub async fn interact_internal(
                 } else {
                     None
                 };
-                match act_internal(state, batch, role).await {
+                match act_internal(state, batch, eff_role).await {
                     Ok(res) => {
                         executed_steps = Some(res.executed_steps);
                         if res.ok {
@@ -307,7 +619,7 @@ pub async fn interact_internal(
         ParsedIntent::ConversationalQuery => {
             let active_desc = active_window_title.as_deref().unwrap_or("no active window");
             reply_text = format!(
-                "I heard you via {} mode while viewing {active_desc}. You can say or type commands like 'status', 'what is on my screen', 'focus Notepad', 'type hello', 'click at 500 400', 'close Notepad' (routes to human approval), or 'pause'.",
+                "I heard you via {} mode while viewing {active_desc}. You can say or type commands like 'status', 'what is on my screen', 'focus Notepad', 'click at 500 400', 'close Notepad' (routes to human approval), or 'emergency stop'.",
                 req.mode.as_str()
             );
         }
@@ -331,7 +643,7 @@ pub async fn interact_internal(
     state.conversation.set_state(next_state);
     state.audit.record(
         AuditCategory::Voice,
-        role.as_str(),
+        eff_role.as_str(),
         format!("{}:{intent_name}", req.mode.as_str()),
         format!("turn_id={}", user_turn.id),
     );

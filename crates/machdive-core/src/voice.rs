@@ -346,18 +346,130 @@ fn parse_two_coords(s: &str) -> Option<(i32, i32)> {
     }
 }
 
-/// Parses a voice transcript or typed command into a safe structured desktop intent.
-/// Destructive operations are always marked `destructive: true` so they route through
-/// out-of-band human approval; self-approval attempts via voice/text are explicitly refused.
-pub fn parse_utterance(raw: &str) -> ParsedIntent {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let norm = lower.trim_end_matches(['.', '!', '?']).trim();
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if !prefix.is_ascii() || s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
 
+fn trim_trailing_punct(s: &str) -> &str {
+    s.trim_end_matches(['.', '!', '?', ' ']).trim()
+}
+
+/// Redacts raw `type`/`write`/`paste` payloads so Observer roles calling `GET /conversation`
+/// or listening on `/ws/voice` never receive typed or pasted secrets.
+pub fn redact_text_for_conversation(raw: &str, intent: &ParsedIntent) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "type ")
+        .or_else(|| strip_ascii_prefix_ci(trimmed, "write "))
+        .or_else(|| strip_ascii_prefix_ci(trimmed, "paste "))
+    {
+        let verb = &trimmed[..trimmed.len() - rest.len()].trim_end();
+        let digest = crate::security::sha256_hex(rest.as_bytes());
+        return format!(
+            "{verb} [REDACTED len={} sha256={}]",
+            rest.chars().count(),
+            &digest[..12]
+        );
+    }
     if matches!(
-        norm,
-        "stop" | "pause" | "freeze" | "halt" | "emergency stop" | "pause everything" | "stop now"
+        intent,
+        ParsedIntent::PlannedBatch { steps, .. }
+            if steps.iter().any(|s| matches!(s, ActionStep::Type { .. } | ActionStep::Paste { .. }))
     ) {
+        let digest = crate::security::sha256_hex(trimmed.as_bytes());
+        return format!(
+            "[REDACTED len={} sha256={}]",
+            trimmed.chars().count(),
+            &digest[..12]
+        );
+    }
+    trimmed.to_string()
+}
+
+/// Redacts raw text inside `Type`/`Paste` steps before returning them in conversation responses.
+pub fn redact_steps_for_response(steps: &[ActionStep]) -> Vec<ActionStep> {
+    steps
+        .iter()
+        .map(|s| match s {
+            ActionStep::Type { text, enter } => {
+                let digest = crate::security::sha256_hex(text.as_bytes());
+                ActionStep::Type {
+                    text: format!(
+                        "[REDACTED len={} sha256={}]",
+                        text.chars().count(),
+                        &digest[..12]
+                    ),
+                    enter: *enter,
+                }
+            }
+            ActionStep::Paste {
+                text,
+                enter,
+                restore_clipboard,
+            } => {
+                let digest = crate::security::sha256_hex(text.as_bytes());
+                ActionStep::Paste {
+                    text: format!(
+                        "[REDACTED len={} sha256={}]",
+                        text.chars().count(),
+                        &digest[..12]
+                    ),
+                    enter: *enter,
+                    restore_clipboard: *restore_clipboard,
+                }
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Parses a voice transcript or typed command into a safe structured desktop intent.
+/// Defaults to `InteractionMode::Typed` semantics for backwards compatibility.
+pub fn parse_utterance(raw: &str) -> ParsedIntent {
+    parse_utterance_for_mode(raw, InteractionMode::Typed)
+}
+
+/// Mode-aware utterance parser:
+/// - Safely slices on UTF-8 boundaries using `strip_ascii_prefix_ci` (never panics on non-ASCII
+///   or strips characters asymmetrically on trailing punctuation like `"focus Notepad."`).
+/// - In `InteractionMode::Voice`, requires explicit multi-word emergency pause phrases to prevent
+///   ambient-audio DoS from bare `"stop"`, and marks input-injecting actions (`type`, `paste`,
+///   `press`) as `destructive: true` so they route through out-of-band human approval.
+pub fn parse_utterance_for_mode(raw: &str, mode: InteractionMode) -> ParsedIntent {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+    let norm = trim_trailing_punct(&lower);
+
+    let is_pause = match mode {
+        InteractionMode::Typed => matches!(
+            norm,
+            "stop"
+                | "pause"
+                | "freeze"
+                | "halt"
+                | "emergency stop"
+                | "pause everything"
+                | "stop now"
+                | "machdive stop"
+                | "pause machdive"
+        ),
+        InteractionMode::Voice => matches!(
+            norm,
+            "emergency stop"
+                | "pause everything"
+                | "stop now"
+                | "machdive stop"
+                | "pause machdive"
+                | "freeze machdive"
+        ),
+    };
+    if is_pause {
         return ParsedIntent::EmergencyPause;
     }
 
@@ -414,11 +526,8 @@ pub fn parse_utterance(raw: &str) -> ParsedIntent {
     }
 
     for prefix in ["focus ", "switch to ", "bring up "] {
-        if let Some(rest) = norm.strip_prefix(prefix) {
-            let app = trimmed[trimmed.len() - rest.len()..]
-                .trim_end_matches(['.', '!', '?'])
-                .trim()
-                .to_string();
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, prefix) {
+            let app = trim_trailing_punct(rest).to_string();
             if !app.is_empty() {
                 return ParsedIntent::PlannedBatch {
                     label: format!("focus {app}"),
@@ -429,8 +538,8 @@ pub fn parse_utterance(raw: &str) -> ParsedIntent {
         }
     }
 
-    if let Some(rest) = norm.strip_prefix("minimize ") {
-        let app = rest.trim().to_string();
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "minimize ") {
+        let app = trim_trailing_punct(rest).to_string();
         if !app.is_empty() {
             return ParsedIntent::PlannedBatch {
                 label: format!("minimize {app}"),
@@ -439,8 +548,8 @@ pub fn parse_utterance(raw: &str) -> ParsedIntent {
             };
         }
     }
-    if let Some(rest) = norm.strip_prefix("maximize ") {
-        let app = rest.trim().to_string();
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "maximize ") {
+        let app = trim_trailing_punct(rest).to_string();
         if !app.is_empty() {
             return ParsedIntent::PlannedBatch {
                 label: format!("maximize {app}"),
@@ -449,8 +558,8 @@ pub fn parse_utterance(raw: &str) -> ParsedIntent {
             };
         }
     }
-    if let Some(rest) = norm.strip_prefix("restore ") {
-        let app = rest.trim().to_string();
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "restore ") {
+        let app = trim_trailing_punct(rest).to_string();
         if !app.is_empty() {
             return ParsedIntent::PlannedBatch {
                 label: format!("restore {app}"),
@@ -461,11 +570,8 @@ pub fn parse_utterance(raw: &str) -> ParsedIntent {
     }
 
     for prefix in ["close window ", "close "] {
-        if let Some(rest) = norm.strip_prefix(prefix) {
-            let app = trimmed[trimmed.len() - rest.len()..]
-                .trim_end_matches(['.', '!', '?'])
-                .trim()
-                .to_string();
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, prefix) {
+            let app = trim_trailing_punct(rest).to_string();
             if !app.is_empty() {
                 return ParsedIntent::PlannedBatch {
                     label: format!("close_window {app}"),
@@ -476,39 +582,43 @@ pub fn parse_utterance(raw: &str) -> ParsedIntent {
         }
     }
 
-    if let Some(rest) = lower
-        .strip_prefix("type ")
-        .or_else(|| lower.strip_prefix("write "))
+    let input_requires_approval = mode == InteractionMode::Voice;
+
+    if let Some(rest) =
+        strip_ascii_prefix_ci(trimmed, "type ").or_else(|| strip_ascii_prefix_ci(trimmed, "write "))
     {
-        let text = trimmed[trimmed.len() - rest.len()..].to_string();
-        if !text.is_empty() {
+        if !rest.is_empty() {
             return ParsedIntent::PlannedBatch {
                 label: "type text".to_string(),
-                steps: vec![ActionStep::Type { text, enter: false }],
-                destructive: false,
+                steps: vec![ActionStep::Type {
+                    text: rest.to_string(),
+                    enter: false,
+                }],
+                destructive: input_requires_approval,
             };
         }
     }
 
-    if let Some(rest) = lower.strip_prefix("paste ") {
-        let text = trimmed[trimmed.len() - rest.len()..].to_string();
-        if !text.is_empty() {
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "paste ") {
+        if !rest.is_empty() {
             return ParsedIntent::PlannedBatch {
                 label: "paste text".to_string(),
                 steps: vec![ActionStep::Paste {
-                    text,
+                    text: rest.to_string(),
                     enter: false,
                     restore_clipboard: true,
                 }],
-                destructive: false,
+                destructive: input_requires_approval,
             };
         }
     }
 
-    if let Some(combo_raw) = norm.strip_prefix("press ") {
-        let combo = combo_raw.trim().replace(' ', "+");
+    if let Some(combo_raw) = strip_ascii_prefix_ci(trimmed, "press ") {
+        let combo = trim_trailing_punct(combo_raw)
+            .to_lowercase()
+            .replace(' ', "+");
         if !combo.is_empty() {
-            let destructive = SafetyGuard::is_destructive_combo(&combo);
+            let destructive = input_requires_approval || SafetyGuard::is_destructive_combo(&combo);
             return ParsedIntent::PlannedBatch {
                 label: format!("press {combo}"),
                 steps: vec![ActionStep::Press { combo }],
@@ -663,5 +773,76 @@ mod tests {
             }
             other => panic!("Expected click batch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parser_handles_punctuation_case_unicode_voice_gating_and_redaction() {
+        let cases = [
+            ("focus Notepad.", "Notepad"),
+            ("FOCUS Chrome!!!", "Chrome"),
+            ("Switch To Visual Studio Code?", "Visual Studio Code"),
+            (
+                "focus \u{06CC}\u{0627}\u{062F}\u{062F}\u{0627}\u{0634}\u{062A}.",
+                "\u{06CC}\u{0627}\u{062F}\u{062F}\u{0627}\u{0634}\u{062A}",
+            ),
+            ("focus Caf\u{00E9}!", "Caf\u{00E9}"),
+        ];
+        for (input, expected_app) in cases {
+            match parse_utterance(input) {
+                ParsedIntent::PlannedBatch { steps, .. } => match &steps[0] {
+                    ActionStep::Focus { app } => assert_eq!(app, expected_app, "input={input}"),
+                    other => panic!("Expected Focus for {input}, got {other:?}"),
+                },
+                other => panic!("Expected PlannedBatch for {input}, got {other:?}"),
+            }
+        }
+
+        // Bare "stop" in voice mode must NOT trigger emergency pause (prevents ambient-audio DoS)
+        assert!(matches!(
+            parse_utterance_for_mode("stop", InteractionMode::Voice),
+            ParsedIntent::ConversationalQuery
+        ));
+        assert!(matches!(
+            parse_utterance_for_mode("emergency stop", InteractionMode::Voice),
+            ParsedIntent::EmergencyPause
+        ));
+        assert!(matches!(
+            parse_utterance_for_mode("stop", InteractionMode::Typed),
+            ParsedIntent::EmergencyPause
+        ));
+
+        // Voice input-injecting actions MUST require out-of-band human approval
+        for cmd in ["type hunter2", "paste secret", "press enter"] {
+            match parse_utterance_for_mode(cmd, InteractionMode::Voice) {
+                ParsedIntent::PlannedBatch { destructive, .. } => {
+                    assert!(destructive, "Voice command '{cmd}' must require approval")
+                }
+                other => panic!("Expected PlannedBatch for {cmd}, got {other:?}"),
+            }
+        }
+
+        // Observer conversation redaction must never leak raw typed/pasted secrets
+        let intent = parse_utterance("type hunter2");
+        let redacted = redact_text_for_conversation("type hunter2", &intent);
+        assert!(!redacted.contains("hunter2"));
+        assert!(redacted.contains("[REDACTED len=7 sha256="));
+
+        if let ParsedIntent::PlannedBatch { steps, .. } = intent {
+            let safe_steps = redact_steps_for_response(&steps);
+            match &safe_steps[0] {
+                ActionStep::Type { text, .. } => {
+                    assert!(!text.contains("hunter2"));
+                    assert!(text.contains("[REDACTED"));
+                }
+                other => panic!("Expected redacted Type step, got {other:?}"),
+            }
+        }
+
+        // Ensure multi-byte non-ASCII input never panics on prefix checks
+        let _ = parse_utterance_for_mode(
+            "\u{00E9}\u{00E9}\u{00E9} \u{6F22}\u{5B57}.",
+            InteractionMode::Voice,
+        );
+        let _ = parse_utterance("type \u{00C9}lan world");
     }
 }

@@ -5,7 +5,6 @@ use crate::daemon::reflex::reflex_internal;
 use crate::daemon::voice::interact_internal;
 use crate::daemon::{ensure_capture_active, AppState};
 use crate::video_clip::encode_ring_clip;
-use machdive_core::audit::AuditCategory;
 use machdive_core::mcp::{mcp_initialize_result, mcp_tools_list, JsonRpcRequest, JsonRpcResponse};
 use machdive_core::protocol::{
     ActBatchRequest, ClipRequest, ObserveRequest, Rect, ReflexRequest, WatchEvent, WatchRequest,
@@ -208,10 +207,24 @@ async fn execute_mcp_tool(
                 state.allow_arbitrary_clip_paths,
             )?;
             let _lease = ensure_capture_active(state, 4000).await?;
+            if !state
+                .privacy_healthy
+                .load(std::sync::atomic::Ordering::Acquire)
+                || state
+                    .privacy_publishing_paused
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(
+                    "Clip suppressed: privacy policy transition or enumeration failure".to_string(),
+                );
+            }
             let Ok(_permit) = state.clip_semaphore.clone().try_acquire_owned() else {
                 return Err("Maximum concurrent clip encodes reached".to_string());
             };
-            let frames = state.ring.window_seconds(req.seconds.clamp(0.1, 10.0));
+            let epoch = state.safety.policy_epoch();
+            let frames = state
+                .ring
+                .window_seconds_for_epoch(req.seconds.clamp(0.1, 10.0), epoch);
             let fps = req.fps;
             let resp =
                 tokio::task::spawn_blocking(move || encode_ring_clip(&frames, fps, target_path))
@@ -272,111 +285,22 @@ async fn execute_mcp_tool(
         }
         "machdive_safety" => {
             let action = args["action"].as_str().unwrap_or("status");
-            match action {
-                "status" => {}
-                "pause" => {
-                    if !role.satisfies(Role::Operator) {
-                        return Err("Forbidden: operator role required for pause".to_string());
-                    }
-                    state.safety.set_manual_pause(true);
-                    state.input.release_all_held();
-                    state.audit.record(
-                        AuditCategory::Safety,
-                        role.as_str(),
-                        "manual_pause",
-                        "Manual pause via MCP",
-                    );
-                }
-                "resume" => {
-                    if !role.satisfies(Role::Admin) {
-                        return Err("Forbidden: admin role required to resume".to_string());
-                    }
-                    let _tx_guard = state.strict_tx_mutex.lock().await;
-                    let receipt = if state.strict_audit {
-                        Some(state.audit.begin_transaction(
-                            AuditCategory::Safety,
-                            role.as_str(),
-                            "mcp_safety_resume",
-                            "Resume via MCP admin",
-                        )?)
-                    } else {
-                        None
-                    };
-                    let res = state.safety.resume_with_role(role);
-                    if let Some(rc) = receipt {
-                        state.audit.finalize_transaction(
-                            rc,
-                            res.is_ok(),
-                            if res.is_ok() { "resumed" } else { "denied" },
-                        )?;
-                    } else if res.is_ok() {
-                        state.audit.record(
-                            AuditCategory::Safety,
-                            role.as_str(),
-                            "resumed",
-                            "Resumed via MCP admin",
-                        );
-                    }
-                    res?;
-                    state.input.drain_escape_latch();
-                }
-                "add_blocklist" => {
-                    if !role.satisfies(Role::Operator) {
-                        return Err(
-                            "Forbidden: operator role required for add_blocklist".to_string()
-                        );
-                    }
-                    if let Ok(list) =
-                        serde_json::from_value::<Vec<String>>(args["blocklist"].clone())
-                    {
-                        state.safety.add_blocklist(list);
-                        state.audit.record(
-                            AuditCategory::Safety,
-                            role.as_str(),
-                            "add_blocklist",
-                            "Blocklist entries added via MCP",
-                        );
-                    }
-                }
-                "set_blocklist" => {
-                    if !role.satisfies(Role::Admin) {
-                        return Err("Forbidden: admin role required for set_blocklist".to_string());
-                    }
-                    let list = serde_json::from_value::<Vec<String>>(args["blocklist"].clone())
-                        .unwrap_or_default();
-                    let _tx_guard = state.strict_tx_mutex.lock().await;
-                    let receipt = if state.strict_audit {
-                        Some(state.audit.begin_transaction(
-                            AuditCategory::Safety,
-                            role.as_str(),
-                            "mcp_set_blocklist",
-                            &format!("entries={}", list.len()),
-                        )?)
-                    } else {
-                        None
-                    };
-                    let count = list.len();
-                    let res = state.safety.set_blocklist_with_role(list, role);
-                    if let Some(rc) = receipt {
-                        state.audit.finalize_transaction(
-                            rc,
-                            res.is_ok(),
-                            &format!("entries={count}"),
-                        )?;
-                    } else if res.is_ok() {
-                        state.audit.record(
-                            AuditCategory::Safety,
-                            role.as_str(),
-                            "set_blocklist",
-                            format!("entries={count}"),
-                        );
-                    }
-                    res?;
-                }
-                other => return Err(format!("Unknown safety action: {other}")),
-            }
+            let blocklist = serde_json::from_value::<Vec<String>>(args["blocklist"].clone()).ok();
+            let allowlist = serde_json::from_value::<Vec<String>>(args["allowlist"].clone()).ok();
+            let privacy_mode = args["privacy_mode"].as_str().map(ToOwned::to_owned);
+            let st = crate::daemon::handlers::execute_safety_action(
+                state,
+                action,
+                blocklist,
+                allowlist,
+                privacy_mode,
+                role,
+                "mcp",
+            )
+            .await
+            .map_err(|(_, msg)| msg)?;
             Ok(json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&state.safety.state_with_approvals(state.approvals.pending_count())).unwrap_or_default() }]
+                "content": [{ "type": "text", "text": serde_json::to_string(&st).unwrap_or_default() }]
             }))
         }
         "machdive_interact" => {

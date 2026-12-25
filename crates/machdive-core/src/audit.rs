@@ -1,4 +1,7 @@
-use crate::security::{is_reparse_or_symlink, restrict_owner_only, verify_owner_only_acl};
+use crate::security::{
+    is_forbidden_root_or_system_dir, is_reparse_or_symlink, restrict_owner_only,
+    verify_owner_only_acl, verify_parent_dir_acl,
+};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -31,6 +34,7 @@ pub enum AuditTxPhase {
     Intent,
     Committed,
     Failed,
+    Reconciled,
 }
 
 /// Deterministic fault injection mode for regression tests.
@@ -42,6 +46,8 @@ pub enum AuditFaultMode {
     FailIntentSync,
     FailFinalizeWrite,
     FailFinalizeSync,
+    FailDiskFull,
+    FailWalRead,
     SimulateCrashAfterIntent,
 }
 
@@ -96,9 +102,22 @@ pub struct AuditSinkStatus {
     pub strict_mode: bool,
     pub durable_wal: bool,
     pub degraded: bool,
+    #[serde(default)]
+    pub integrity_degraded: bool,
+    #[serde(default)]
+    pub corrupt_records: u64,
     pub write_errors: u64,
     pub last_error: Option<String>,
     pub unresolved_transactions: Vec<UnresolvedAuditTx>,
+}
+
+struct WalReconstruction {
+    max_id: u64,
+    max_tx_seq: u64,
+    entries: VecDeque<AuditEntry>,
+    unresolved: Vec<UnresolvedAuditTx>,
+    corrupt_records: u64,
+    last_corrupt_error: Option<String>,
 }
 
 struct AuditInner {
@@ -109,11 +128,17 @@ struct AuditInner {
     file_path: Option<PathBuf>,
     sink_configured: bool,
     strict_mode: bool,
+    io_fault: bool,
+    integrity_degraded: bool,
+    corrupt_records: u64,
     write_errors: u64,
     last_error: Option<String>,
     unresolved_transactions: Vec<UnresolvedAuditTx>,
-    runtime_unresolved_count: usize,
     fault_mode: AuditFaultMode,
+}
+
+fn is_degraded_locked(inner: &AuditInner) -> bool {
+    inner.io_fault || inner.integrity_degraded || !inner.unresolved_transactions.is_empty()
 }
 
 fn now_ms() -> u64 {
@@ -130,6 +155,13 @@ fn sanitize_detail(raw: &str) -> String {
         .collect()
 }
 
+fn extract_tx_seq(tx_id: &str) -> Option<u64> {
+    tx_id.rsplit('-').next()?.parse::<u64>().ok()
+}
+
+/// Validates and prepares the audit sink path WITHOUT modifying ACLs on pre-existing
+/// parent directories (only newly created dedicated subdirectories receive owner-only ACLs).
+/// Refuses filesystem roots and common OS system directories outright.
 fn ensure_secure_sink_path(path: &Path, strict: bool) -> Result<(), String> {
     if is_reparse_or_symlink(path) {
         return Err(format!(
@@ -141,19 +173,54 @@ fn ensure_secure_sink_path(path: &Path, strict: bool) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| "Audit sink path must have a parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("audit dir create failed: {e}"))?;
-    if is_reparse_or_symlink(parent) {
+    if is_forbidden_root_or_system_dir(parent) {
         return Err(format!(
-            "Audit sink parent directory is a symlink/reparse point: {}",
+            "Audit sink parent directory '{}' is a root or protected OS directory; use a dedicated subdirectory",
             parent.display()
         ));
     }
 
-    if strict {
-        restrict_owner_only(parent, true)?;
-        verify_owner_only_acl(parent)?;
-    } else {
-        let _ = restrict_owner_only(parent, true);
+    let parent_existed = match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(parent) {
+                return Err(format!(
+                    "Audit sink parent directory is a symlink/reparse point: {}",
+                    parent.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Audit sink parent path is not a directory: {}",
+                    parent.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("audit dir stat failed: {e}")),
+    };
+
+    if !parent_existed {
+        fs::create_dir_all(parent).map_err(|e| format!("audit dir create failed: {e}"))?;
+        if is_reparse_or_symlink(parent) {
+            return Err(format!(
+                "Audit sink parent directory became a symlink/reparse point: {}",
+                parent.display()
+            ));
+        }
+        if strict {
+            restrict_owner_only(parent, true)?;
+            verify_owner_only_acl(parent)?;
+        } else {
+            let _ = restrict_owner_only(parent, true);
+        }
+    } else if strict {
+        // Read-only verification on pre-existing parent dir: NEVER rewrite its ACLs!
+        verify_parent_dir_acl(parent).map_err(|e| {
+            format!(
+                "Pre-existing audit parent directory failed security check ({e}); use a dedicated owner-only subdirectory"
+            )
+        })?;
     }
 
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -190,53 +257,97 @@ fn ensure_secure_sink_path(path: &Path, strict: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Scans an existing JSONL audit file for `INTENT` records lacking a matching
-/// `COMMITTED` or `FAILED` completion record. Never silently marks them committed.
-fn recover_unresolved_transactions(path: &Path) -> Vec<UnresolvedAuditTx> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+/// Completely reconstructs WAL state from disk:
+/// - I/O read failures return `Err` (never silently treated as empty history).
+/// - Malformed or truncated JSONL lines increment `corrupt_records` and mark integrity degraded.
+/// - Restores monotonic `max_id`, `max_tx_seq`, recent `entries`, and all open `INTENT` records.
+fn reconstruct_wal_state(
+    path: &Path,
+    capacity: usize,
+    fault_read: bool,
+) -> Result<WalReconstruction, String> {
+    if fault_read {
+        return Err("Injected WAL read failure during recovery".to_string());
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read WAL {}: {e}", path.display()))?;
+
     let mut open: BTreeMap<String, UnresolvedAuditTx> = BTreeMap::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
+    let mut entries: VecDeque<AuditEntry> = VecDeque::with_capacity(capacity.min(512));
+    let mut max_id = 0u64;
+    let mut max_tx_seq = 0u64;
+    let mut corrupt_records = 0u64;
+    let mut last_corrupt_error: Option<String> = None;
+
+    for (line_idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<AuditEntry>(trimmed) else {
-            continue;
-        };
-        let (Some(tx_id), Some(phase)) = (entry.tx_id, entry.tx_phase) else {
-            continue;
-        };
-        match phase {
-            AuditTxPhase::Intent => {
-                open.insert(
-                    tx_id.clone(),
-                    UnresolvedAuditTx {
-                        tx_id,
-                        timestamp_ms: entry.timestamp_ms,
-                        category: entry.category,
-                        role: entry.role,
-                        operation: entry.outcome,
-                        detail: entry.detail,
-                        source: "startup_recovery".to_string(),
-                        mutation_outcome: None,
-                    },
-                );
+        match serde_json::from_str::<AuditEntry>(trimmed) {
+            Ok(entry) => {
+                max_id = max_id.max(entry.id);
+                if let Some(ref tx_id) = entry.tx_id {
+                    if let Some(seq) = extract_tx_seq(tx_id) {
+                        max_tx_seq = max_tx_seq.max(seq);
+                    }
+                    if let Some(phase) = entry.tx_phase {
+                        match phase {
+                            AuditTxPhase::Intent => {
+                                open.insert(
+                                    tx_id.clone(),
+                                    UnresolvedAuditTx {
+                                        tx_id: tx_id.clone(),
+                                        timestamp_ms: entry.timestamp_ms,
+                                        category: entry.category,
+                                        role: entry.role.clone(),
+                                        operation: entry.outcome.clone(),
+                                        detail: entry.detail.clone(),
+                                        source: "startup_recovery".to_string(),
+                                        mutation_outcome: None,
+                                    },
+                                );
+                            }
+                            AuditTxPhase::Committed
+                            | AuditTxPhase::Failed
+                            | AuditTxPhase::Reconciled => {
+                                open.remove(tx_id);
+                            }
+                        }
+                    }
+                }
+                while entries.len() >= capacity {
+                    entries.pop_front();
+                }
+                entries.push_back(entry);
             }
-            AuditTxPhase::Committed | AuditTxPhase::Failed => {
-                open.remove(&tx_id);
+            Err(err) => {
+                corrupt_records = corrupt_records.saturating_add(1);
+                last_corrupt_error = Some(format!(
+                    "Malformed or truncated WAL record at line {}: {err}",
+                    line_idx + 1
+                ));
             }
         }
     }
-    open.into_values().collect()
+
+    Ok(WalReconstruction {
+        max_id,
+        max_tx_seq,
+        entries,
+        unresolved: open.into_values().collect(),
+        corrupt_records,
+        last_corrupt_error,
+    })
 }
 
 fn append_durable_line(
     path: &Path,
     entry: &AuditEntry,
+    verify_acl: bool,
     fail_write: bool,
     fail_sync: bool,
+    fail_disk_full: bool,
 ) -> Result<(), String> {
     if is_reparse_or_symlink(path) {
         return Err(format!(
@@ -244,7 +355,12 @@ fn append_durable_line(
             path.display()
         ));
     }
-    verify_owner_only_acl(path)?;
+    if verify_acl {
+        verify_owner_only_acl(path)?;
+    }
+    if fail_disk_full {
+        return Err("Injected disk full (ENOSPC) during audit write".to_string());
+    }
     if fail_write {
         return Err("Injected audit disk write failure".to_string());
     }
@@ -268,7 +384,8 @@ fn append_durable_line(
 }
 
 /// Bounded in-memory audit ring with optional persistent JSONL sink and
-/// durable write-ahead transactional strict-audit mode (`sync_data` barrier + crash recovery).
+/// durable write-ahead transactional strict-audit mode (`sync_data` barrier, full WAL recovery,
+/// integrity checks, monotonic IDs across restarts, and explicit admin reconciliation).
 ///
 /// NOTE: Local JSONL files (even strict WAL) are NOT tamper-evident against a compromised
 /// same-user OS account. For tamper-evident logging, forward events to a remote append-only sink.
@@ -279,70 +396,119 @@ pub struct AuditLog {
 
 impl AuditLog {
     /// Creates a best-effort audit log (never aborts startup on sink errors,
-    /// but surfaces `degraded: true` and recovers any unresolved `INTENT` records).
+    /// but surfaces `degraded: true` and reconstructs any persisted history/unresolved records).
     pub fn new(capacity: usize, file_path: Option<PathBuf>) -> Self {
+        let cap = capacity.clamp(64, 4096);
         let sink_configured = file_path.is_some();
         let mut init_err: Option<String> = None;
+        let mut io_fault = false;
+        let mut integrity_degraded = false;
+        let mut corrupt_records = 0u64;
+        let mut next_id = 1u64;
+        let mut next_tx_seq = 1u64;
+        let mut entries = VecDeque::with_capacity(cap.min(512));
         let mut recovered = Vec::new();
+
         if let Some(ref p) = file_path {
             if let Err(e) = ensure_secure_sink_path(p, false) {
+                io_fault = true;
                 init_err = Some(e);
             } else {
-                recovered = recover_unresolved_transactions(p);
+                match reconstruct_wal_state(p, cap, false) {
+                    Ok(recon) => {
+                        next_id = recon.max_id.saturating_add(1);
+                        next_tx_seq = recon.max_tx_seq.saturating_add(1);
+                        entries = recon.entries;
+                        recovered = recon.unresolved;
+                        corrupt_records = recon.corrupt_records;
+                        if corrupt_records > 0 {
+                            integrity_degraded = true;
+                            init_err = recon.last_corrupt_error;
+                        }
+                    }
+                    Err(e) => {
+                        io_fault = true;
+                        init_err = Some(e);
+                    }
+                }
             }
         }
-        let write_errors = if let Some(ref msg) = init_err {
+        let write_errors = if io_fault { 1 } else { corrupt_records };
+        if let Some(ref msg) = init_err {
             eprintln!("[machdive] warning: persistent audit sink degraded: {msg}");
-            1
-        } else {
-            0
-        };
+        }
         Self {
             tx_lock: Mutex::new(()),
             inner: RwLock::new(AuditInner {
-                next_id: 1,
-                next_tx_seq: 1,
-                capacity: capacity.clamp(64, 4096),
-                entries: VecDeque::with_capacity(capacity.min(512)),
+                next_id,
+                next_tx_seq,
+                capacity: cap,
+                entries,
                 file_path,
                 sink_configured,
                 strict_mode: false,
+                io_fault,
+                integrity_degraded,
+                corrupt_records,
                 write_errors,
                 last_error: init_err,
                 unresolved_transactions: recovered,
-                runtime_unresolved_count: 0,
                 fault_mode: AuditFaultMode::None,
             }),
         }
     }
 
     /// Creates a strictly fail-closed durable write-ahead audit log.
-    /// Fails startup immediately if parent/file ACLs cannot be enforced/verified,
-    /// if a pre-existing audit file has insecure permissions, or if the file is unwritable.
+    /// Fails startup immediately if path is a root/system dir, parent/file ACLs fail verification,
+    /// pre-existing file has insecure permissions, or WAL cannot be read.
+    /// If malformed records or unresolved `INTENT` records exist, startup succeeds in
+    /// **degraded** posture so Admin can inspect and explicitly reconcile (blocking all sensitive ops).
     pub fn new_strict(capacity: usize, file_path: PathBuf) -> Result<Self, String> {
+        Self::new_strict_with_fault(capacity, file_path, AuditFaultMode::None)
+    }
+
+    pub fn new_strict_with_fault(
+        capacity: usize,
+        file_path: PathBuf,
+        startup_fault: AuditFaultMode,
+    ) -> Result<Self, String> {
+        let cap = capacity.clamp(64, 4096);
         ensure_secure_sink_path(&file_path, true)?;
-        let recovered = recover_unresolved_transactions(&file_path);
-        if !recovered.is_empty() {
-            eprintln!(
-                "[machdive] warning: recovered {} unresolved strict-audit transaction(s) from {}",
-                recovered.len(),
-                file_path.display()
-            );
+        let recon = reconstruct_wal_state(
+            &file_path,
+            cap,
+            startup_fault == AuditFaultMode::FailWalRead,
+        )?;
+        let integrity_degraded = recon.corrupt_records > 0;
+        let last_error = if integrity_degraded {
+            recon.last_corrupt_error.clone()
+        } else if !recon.unresolved.is_empty() {
+            Some(format!(
+                "Recovered {} unresolved WAL transaction(s); sensitive operations blocked until reconciled",
+                recon.unresolved.len()
+            ))
+        } else {
+            None
+        };
+        if let Some(ref msg) = last_error {
+            eprintln!("[machdive] warning: strict audit WAL degraded at startup: {msg}");
         }
         Ok(Self {
             tx_lock: Mutex::new(()),
             inner: RwLock::new(AuditInner {
-                next_id: 1,
-                next_tx_seq: 1,
-                capacity: capacity.clamp(64, 4096),
-                entries: VecDeque::with_capacity(capacity.min(512)),
+                next_id: recon.max_id.saturating_add(1),
+                next_tx_seq: recon.max_tx_seq.saturating_add(1),
+                capacity: cap,
+                entries: recon.entries,
                 file_path: Some(file_path),
                 sink_configured: true,
                 strict_mode: true,
-                write_errors: 0,
-                last_error: None,
-                unresolved_transactions: recovered,
-                runtime_unresolved_count: 0,
+                io_fault: false,
+                integrity_degraded,
+                corrupt_records: recon.corrupt_records,
+                write_errors: recon.corrupt_records,
+                last_error,
+                unresolved_transactions: recon.unresolved,
                 fault_mode: AuditFaultMode::None,
             }),
         })
@@ -369,11 +535,16 @@ impl AuditLog {
         let role_s = role.into();
         let outcome_s = outcome.into();
 
-        let (id, sink_path, fault) = {
+        let (id, sink_path, strict_mode, fault) = {
             let mut inner = self.inner.write();
             let id = inner.next_id;
             inner.next_id += 1;
-            (id, inner.file_path.clone(), inner.fault_mode)
+            (
+                id,
+                inner.file_path.clone(),
+                inner.strict_mode,
+                inner.fault_mode,
+            )
         };
 
         let mut entry = AuditEntry {
@@ -390,16 +561,21 @@ impl AuditLog {
 
         if let Some(path) = sink_path {
             entry.persisted = true;
+            // Only strict-audit writes run per-write ACL re-verification; non-strict routine
+            // events check symlink safety only to avoid spawning `icacls` inside async handlers.
             let res = append_durable_line(
                 &path,
                 &entry,
+                strict_mode,
                 fault == AuditFaultMode::FailIntentWrite,
                 fault == AuditFaultMode::FailIntentSync,
+                fault == AuditFaultMode::FailDiskFull,
             );
             if let Err(err) = res {
                 entry.persisted = false;
                 let mut inner = self.inner.write();
-                let first_error = inner.write_errors == 0;
+                let first_error = !inner.io_fault;
+                inner.io_fault = true;
                 inner.write_errors = inner.write_errors.saturating_add(1);
                 inner.last_error = Some(err.clone());
                 if first_error {
@@ -417,7 +593,8 @@ impl AuditLog {
     }
 
     /// Durable write-ahead phase 1: persists and `sync_data()`-flushes an `INTENT` record
-    /// BEFORE a sensitive mutation executes. Fails closed if ACL verification, write, or sync fails.
+    /// BEFORE a sensitive mutation executes. Refuses ALL sensitive transactions while
+    /// degraded, integrity-degraded, or any unresolved transaction exists (recovered or runtime).
     pub fn begin_transaction(
         &self,
         category: AuditCategory,
@@ -437,11 +614,15 @@ impl AuditLog {
                         .to_string(),
                 );
             }
-            if inner.runtime_unresolved_count > 0 {
-                return Err(
-                    "Strict audit degraded: unresolved runtime transaction blocks further sensitive operations"
-                        .to_string(),
-                );
+            if is_degraded_locked(&inner) {
+                let reason = if inner.integrity_degraded {
+                    "WAL integrity failure (malformed/truncated records detected)"
+                } else if !inner.unresolved_transactions.is_empty() {
+                    "unresolved WAL transaction(s) require explicit admin reconciliation"
+                } else {
+                    "persistent audit sink I/O fault"
+                };
+                return Err(format!("Strict audit degraded: {reason}"));
             }
             let id = inner.next_id;
             inner.next_id += 1;
@@ -471,10 +652,13 @@ impl AuditLog {
         if let Err(err) = append_durable_line(
             &path,
             &entry,
+            true,
             fault == AuditFaultMode::FailIntentWrite,
             fault == AuditFaultMode::FailIntentSync,
+            fault == AuditFaultMode::FailDiskFull,
         ) {
             let mut inner = self.inner.write();
+            inner.io_fault = true;
             inner.write_errors = inner.write_errors.saturating_add(1);
             inner.last_error = Some(err.clone());
             // Push non-persisted failure marker for observability; NEVER mark persisted: true.
@@ -548,8 +732,8 @@ impl AuditLog {
 
         if fault == AuditFaultMode::SimulateCrashAfterIntent {
             let mut inner = self.inner.write();
+            inner.io_fault = true;
             inner.write_errors = inner.write_errors.saturating_add(1);
-            inner.runtime_unresolved_count += 1;
             inner.last_error = Some("Simulated crash before final audit event".to_string());
             inner.unresolved_transactions.push(UnresolvedAuditTx {
                 tx_id: receipt.tx_id,
@@ -575,13 +759,15 @@ impl AuditLog {
         if let Err(err) = append_durable_line(
             &path,
             &entry,
+            true,
             fault == AuditFaultMode::FailFinalizeWrite,
             fault == AuditFaultMode::FailFinalizeSync,
+            fault == AuditFaultMode::FailDiskFull,
         ) {
             entry.persisted = false;
             let mut inner = self.inner.write();
+            inner.io_fault = true;
             inner.write_errors = inner.write_errors.saturating_add(1);
-            inner.runtime_unresolved_count += 1;
             inner.last_error = Some(err.clone());
             inner.unresolved_transactions.push(UnresolvedAuditTx {
                 tx_id: receipt.tx_id,
@@ -612,13 +798,104 @@ impl AuditLog {
         Ok(entry)
     }
 
+    /// Explicitly reconciles a recovered or failed-finalization unresolved WAL transaction
+    /// by durably appending a `RECONCILED` record (`confirmed_committed`, `confirmed_aborted`,
+    /// or `unknown_acknowledged`). Never discards unresolved records silently.
+    /// Refuses reconciliation when `integrity_degraded` is set (corrupt lines require rotation).
+    pub fn reconcile_transaction(
+        &self,
+        tx_id: &str,
+        role: &str,
+        confirmed_outcome: &str,
+        resolution_note: &str,
+    ) -> Result<AuditEntry, String> {
+        if !matches!(
+            confirmed_outcome,
+            "confirmed_committed" | "confirmed_aborted" | "unknown_acknowledged"
+        ) {
+            return Err(format!(
+                "Invalid confirmed_outcome '{confirmed_outcome}': expected confirmed_committed, confirmed_aborted, or unknown_acknowledged"
+            ));
+        }
+
+        let _guard = self.tx_lock.lock();
+        let timestamp_ms = now_ms();
+        let note_clean = sanitize_detail(resolution_note);
+
+        let (id, path, tx_cat, fault) = {
+            let mut inner = self.inner.write();
+            if inner.integrity_degraded {
+                return Err(
+                    "Cannot clear degraded state while WAL contains malformed/truncated records; rotate the audit log first"
+                        .to_string(),
+                );
+            }
+            let Some(found) = inner
+                .unresolved_transactions
+                .iter()
+                .find(|u| u.tx_id == tx_id)
+            else {
+                return Err(format!("Unresolved transaction '{tx_id}' not found"));
+            };
+            let cat = found.category;
+            let Some(p) = inner.file_path.clone() else {
+                return Err("No persistent audit sink configured".to_string());
+            };
+            let id = inner.next_id;
+            inner.next_id += 1;
+            (id, p, cat, inner.fault_mode)
+        };
+
+        let entry = AuditEntry {
+            id,
+            timestamp_ms,
+            category: tx_cat,
+            role: role.to_string(),
+            outcome: format!("reconcile:{confirmed_outcome}"),
+            detail: note_clean,
+            tx_id: Some(tx_id.to_string()),
+            tx_phase: Some(AuditTxPhase::Reconciled),
+            persisted: true,
+        };
+
+        append_durable_line(
+            &path,
+            &entry,
+            true,
+            fault == AuditFaultMode::FailFinalizeWrite,
+            fault == AuditFaultMode::FailFinalizeSync,
+            fault == AuditFaultMode::FailDiskFull,
+        )
+        .map_err(|err| {
+            let mut inner = self.inner.write();
+            inner.io_fault = true;
+            inner.write_errors = inner.write_errors.saturating_add(1);
+            inner.last_error = Some(err.clone());
+            format!("Failed to durably persist reconciliation record: {err}")
+        })?;
+
+        let mut inner = self.inner.write();
+        inner.unresolved_transactions.retain(|u| u.tx_id != tx_id);
+        if inner.unresolved_transactions.is_empty() && !inner.integrity_degraded {
+            inner.io_fault = false;
+            inner.last_error = None;
+        }
+        while inner.entries.len() >= inner.capacity {
+            inner.entries.pop_front();
+        }
+        inner.entries.push_back(entry.clone());
+        Ok(entry)
+    }
+
     pub fn sink_status(&self) -> AuditSinkStatus {
         let inner = self.inner.read();
         AuditSinkStatus {
             configured: inner.sink_configured,
             strict_mode: inner.strict_mode,
             durable_wal: inner.sink_configured && inner.strict_mode,
-            degraded: inner.write_errors > 0 || inner.runtime_unresolved_count > 0,
+            degraded: is_degraded_locked(&inner),
+            integrity_degraded: inner.integrity_degraded,
+            corrupt_records: inner.corrupt_records,
             write_errors: inner.write_errors,
             last_error: inner.last_error.clone(),
             unresolved_transactions: inner.unresolved_transactions.clone(),
@@ -626,8 +903,7 @@ impl AuditLog {
     }
 
     pub fn is_degraded(&self) -> bool {
-        let inner = self.inner.read();
-        inner.write_errors > 0 || inner.runtime_unresolved_count > 0
+        is_degraded_locked(&self.inner.read())
     }
 
     pub fn is_strict(&self) -> bool {
@@ -706,6 +982,17 @@ mod tests {
         }
     }
 
+    fn write_raw_wal(path: &Path, content: &str) {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.flush().unwrap();
+        f.sync_data().unwrap();
+    }
+
     #[test]
     fn audit_log_records_bounds_and_sanitizes() {
         let log = AuditLog::new(64, None);
@@ -748,20 +1035,35 @@ mod tests {
     }
 
     #[test]
+    fn strict_audit_rejects_root_and_does_not_modify_preexisting_parent_acl() {
+        #[cfg(windows)]
+        assert!(AuditLog::new_strict(64, PathBuf::from(r"C:\audit.jsonl")).is_err());
+        #[cfg(unix)]
+        assert!(AuditLog::new_strict(64, PathBuf::from("/audit.jsonl")).is_err());
+
+        let dir = temp_audit_dir("preexisting_parent");
+        fs::create_dir_all(&dir).unwrap();
+        loosen_acl(&dir);
+        let sink = dir.join("audit.jsonl");
+        // Must fail closed on broad pre-existing parent dir WITHOUT rewriting parent ACL!
+        assert!(AuditLog::new_strict(64, sink).is_err());
+        assert!(verify_parent_dir_acl(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn strict_audit_startup_fails_on_unwritable_or_insecure_existing_file() {
         let dir = temp_audit_dir("startup_fail");
         fs::create_dir_all(&dir).unwrap();
 
-        // Unwritable path (parent is a file)
         let blocker = dir.join("file_as_dir");
         fs::write(&blocker, b"x").unwrap();
         assert!(AuditLog::new_strict(64, blocker.join("audit.jsonl")).is_err());
 
-        // Pre-existing file with insecure ACL must fail closed at startup
-        let existing = dir.join("insecure_audit.jsonl");
-        fs::write(&existing, b"").unwrap();
-        restrict_owner_only(&dir, true).unwrap();
-        restrict_owner_only(&existing, false).unwrap();
+        let existing_dir = dir.join("secure_sub");
+        let existing = existing_dir.join("insecure_audit.jsonl");
+        let _ = AuditLog::new_strict(64, existing.clone()).unwrap();
         loosen_acl(&existing);
         assert!(AuditLog::new_strict(64, existing).is_err());
 
@@ -769,46 +1071,50 @@ mod tests {
     }
 
     #[test]
-    fn strict_audit_commits_intent_and_outcome_durably() {
-        let dir = temp_audit_dir("wal_ok");
+    fn strict_audit_read_failure_never_returns_empty_history() {
+        let dir = temp_audit_dir("read_fail");
         let path = dir.join("audit.jsonl");
-        let log = AuditLog::new_strict(64, path.clone()).unwrap();
-        assert!(verify_owner_only_acl(&path).is_ok());
+        let _ = AuditLog::new_strict(64, path.clone()).unwrap();
+        let res = AuditLog::new_strict_with_fault(64, path, AuditFaultMode::FailWalRead);
+        assert!(res.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        let tx = log
-            .begin_transaction(
-                AuditCategory::Session,
-                "admin",
-                "session_rotate",
-                "rotate keys",
-            )
-            .unwrap();
-        let tx_id = tx.tx_id.clone();
-        let done = log.finalize_transaction(tx, true, "rotated").unwrap();
-        assert!(done.persisted);
-        assert_eq!(done.tx_phase, Some(AuditTxPhase::Committed));
-        assert_eq!(done.tx_id.as_deref(), Some(tx_id.as_str()));
+    #[test]
+    fn strict_audit_corrupt_and_truncated_wal_records_fail_closed() {
+        let dir = temp_audit_dir("corrupt");
+        let path = dir.join("audit.jsonl");
+        let _ = AuditLog::new_strict(64, path.clone()).unwrap();
 
-        let st = log.sink_status();
-        assert!(st.strict_mode);
-        assert!(st.durable_wal);
-        assert!(!st.degraded);
-        assert!(st.unresolved_transactions.is_empty());
+        // Invalid JSON line
+        write_raw_wal(&path, "{not valid json\n");
+        let log_bad = AuditLog::new_strict(64, path.clone()).unwrap();
+        let st_bad = log_bad.sink_status();
+        assert!(st_bad.degraded);
+        assert!(st_bad.integrity_degraded);
+        assert_eq!(st_bad.corrupt_records, 1);
+        assert!(log_bad
+            .begin_transaction(AuditCategory::Session, "admin", "rotate", "blocked")
+            .is_err());
+        drop(log_bad);
 
-        let raw = fs::read_to_string(&path).unwrap();
-        let lines: Vec<AuditEntry> = raw
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].tx_phase, Some(AuditTxPhase::Intent));
-        assert_eq!(lines[1].tx_phase, Some(AuditTxPhase::Committed));
+        // Truncated JSON record
+        write_raw_wal(
+            &path,
+            "{\"id\":1,\"timestamp_ms\":100,\"category\":\"session\"",
+        );
+        let log_trunc = AuditLog::new_strict(64, path.clone()).unwrap();
+        assert!(log_trunc.is_degraded());
+        assert!(log_trunc.sink_status().integrity_degraded);
+        assert!(log_trunc
+            .begin_transaction(AuditCategory::Safety, "admin", "resume", "blocked")
+            .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn strict_audit_blocks_mutation_on_intent_write_or_sync_failure() {
+    fn strict_audit_blocks_mutation_on_write_sync_and_disk_full() {
         let dir = temp_audit_dir("intent_fail");
         let path = dir.join("audit.jsonl");
         let log = AuditLog::new_strict(64, path.clone()).unwrap();
@@ -821,12 +1127,17 @@ mod tests {
         assert!(log.since(0, 10).iter().all(|e| !e.persisted));
         assert!(fs::read_to_string(&path).unwrap().trim().is_empty());
 
+        log.set_fault_mode(AuditFaultMode::FailDiskFull);
+        assert!(log
+            .begin_transaction(AuditCategory::Launch, "admin", "launch", "app")
+            .is_err());
+        assert!(log.is_degraded());
+
         log.set_fault_mode(AuditFaultMode::FailIntentSync);
         assert!(log
             .begin_transaction(AuditCategory::Safety, "admin", "set_blocklist", "[]")
             .is_err());
         assert!(log.is_degraded());
-        // A failed sync_data may leave unconfirmed bytes on disk, so no entry may be marked persisted
         assert!(log.since(0, 10).iter().all(|e| !e.persisted));
 
         let _ = fs::remove_dir_all(&dir);
@@ -848,6 +1159,130 @@ mod tests {
         assert!(log
             .begin_transaction(AuditCategory::Session, "admin", "refresh", "attempt")
             .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_audit_commits_restarts_and_keeps_monotonic_ids() {
+        let dir = temp_audit_dir("monotonic");
+        let path = dir.join("audit.jsonl");
+
+        let log1 = AuditLog::new_strict(64, path.clone()).unwrap();
+        let tx1 = log1
+            .begin_transaction(AuditCategory::Session, "admin", "rotate", "r1")
+            .unwrap();
+        let c1 = log1.finalize_transaction(tx1, true, "ok").unwrap();
+        assert_eq!(c1.id, 2);
+        drop(log1);
+
+        let log2 = AuditLog::new_strict(64, path.clone()).unwrap();
+        assert!(!log2.is_degraded());
+        let tx2 = log2
+            .begin_transaction(AuditCategory::Safety, "admin", "set_blocklist", "r2")
+            .unwrap();
+        assert!(tx2.tx_id.ends_with("000002"));
+        let c2 = log2.finalize_transaction(tx2, true, "ok").unwrap();
+        assert_eq!(c2.id, 4);
+        drop(log2);
+
+        let log3 = AuditLog::new_strict(64, path.clone()).unwrap();
+        assert!(!log3.is_degraded());
+        assert_eq!(log3.latest_id(), 4);
+        let e5 = log3.record(AuditCategory::Auth, "admin", "ok", "after restart");
+        assert_eq!(e5.id, 5);
+        assert_eq!(log3.since(2, 10).len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_audit_recovery_blocks_until_all_unresolved_reconciled() {
+        let dir = temp_audit_dir("reconcile_multi");
+        let path = dir.join("audit.jsonl");
+
+        // Seed two unresolved INTENT records representing a crash mid-flight
+        let seed_log = AuditLog::new_strict(64, path.clone()).unwrap();
+        seed_log.set_fault_mode(AuditFaultMode::SimulateCrashAfterIntent);
+        let t1 = seed_log
+            .begin_transaction(AuditCategory::Session, "admin", "rotate", "c1")
+            .unwrap();
+        let id1 = t1.tx_id.clone();
+        assert!(seed_log
+            .finalize_transaction(t1, true, "unpersisted")
+            .is_err());
+        drop(seed_log);
+
+        // Append second unresolved INTENT directly preserving NTFS ACL
+        let intent2 = serde_json::json!({
+            "id": 99,
+            "timestamp_ms": 1700000000000u64,
+            "category": "approval",
+            "role": "admin",
+            "outcome": "approval_grant",
+            "detail": "c2",
+            "tx_id": "tx-0-1700000000000-000099",
+            "tx_phase": "intent",
+            "persisted": true
+        });
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{intent2}").unwrap();
+        f.sync_data().unwrap();
+        drop(f);
+
+        // Restart: BOTH unresolved transactions MUST degrade the subsystem and block ALL sensitive ops
+        let recovered = Arc::new(AuditLog::new_strict(64, path.clone()).unwrap());
+        let st = recovered.sink_status();
+        assert!(st.degraded);
+        assert_eq!(st.unresolved_transactions.len(), 2);
+
+        // Concurrent sensitive transactions during recovery MUST execute zero mutations
+        let mutations = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let l = recovered.clone();
+            let m = mutations.clone();
+            handles.push(std::thread::spawn(move || {
+                if l.begin_transaction(
+                    AuditCategory::Destructive,
+                    "admin",
+                    "act",
+                    &format!("w={i}"),
+                )
+                .is_ok()
+                {
+                    m.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(mutations.load(Ordering::SeqCst), 0);
+
+        // Reconcile first -> STILL degraded because second remains unresolved!
+        recovered
+            .reconcile_transaction(&id1, "admin", "confirmed_aborted", "verified rolled back")
+            .unwrap();
+        assert!(recovered.is_degraded());
+        assert!(recovered
+            .begin_transaction(AuditCategory::Safety, "admin", "resume", "still blocked")
+            .is_err());
+
+        // Reconcile second -> NOW healthy and sensitive transactions resume!
+        recovered
+            .reconcile_transaction(
+                "tx-0-1700000000000-000099",
+                "admin",
+                "unknown_acknowledged",
+                "operator reviewed",
+            )
+            .unwrap();
+        assert!(!recovered.is_degraded());
+        let tx_ok = recovered
+            .begin_transaction(AuditCategory::Safety, "admin", "resume", "now allowed")
+            .unwrap();
+        assert!(recovered.finalize_transaction(tx_ok, true, "done").is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -881,59 +1316,6 @@ mod tests {
         }
         assert_eq!(mutations.load(Ordering::SeqCst), 0);
         assert!(log.is_degraded());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn strict_audit_detects_unresolved_intent_on_crash_recovery_and_finalize_failure() {
-        let dir = temp_audit_dir("recovery");
-        let path = dir.join("audit.jsonl");
-        let log = AuditLog::new_strict(64, path.clone()).unwrap();
-
-        // Simulate crash after INTENT written before COMMITTED
-        log.set_fault_mode(AuditFaultMode::SimulateCrashAfterIntent);
-        let tx = log
-            .begin_transaction(
-                AuditCategory::Session,
-                "admin",
-                "session_rotate",
-                "crash test",
-            )
-            .unwrap();
-        let tx_id = tx.tx_id.clone();
-        assert!(log.finalize_transaction(tx, true, "done").is_err());
-        assert!(log.is_degraded());
-        assert_eq!(log.sink_status().unresolved_transactions.len(), 1);
-        assert_eq!(log.sink_status().unresolved_transactions[0].tx_id, tx_id);
-
-        // Subsequent sensitive tx must be blocked while runtime unresolved tx exists
-        log.set_fault_mode(AuditFaultMode::None);
-        assert!(log
-            .begin_transaction(AuditCategory::Safety, "admin", "resume", "must block")
-            .is_err());
-
-        // Restart recovery must read the JSONL and expose the unresolved INTENT (never mark committed!)
-        drop(log);
-        let recovered = AuditLog::new_strict(64, path.clone()).unwrap();
-        let st = recovered.sink_status();
-        assert_eq!(st.unresolved_transactions.len(), 1);
-        assert_eq!(st.unresolved_transactions[0].tx_id, tx_id);
-        assert_eq!(st.unresolved_transactions[0].source, "startup_recovery");
-        assert_eq!(st.unresolved_transactions[0].operation, "session_rotate");
-
-        // Runtime finalize write failure marks degraded and exposes unresolved entry
-        recovered.set_fault_mode(AuditFaultMode::FailFinalizeSync);
-        let tx2 = recovered
-            .begin_transaction(AuditCategory::Approval, "admin", "approve", "req=2")
-            .unwrap();
-        assert!(recovered.finalize_transaction(tx2, true, "ok").is_err());
-        assert!(recovered.is_degraded());
-        assert!(recovered
-            .sink_status()
-            .unresolved_transactions
-            .iter()
-            .any(|u| u.source == "runtime_finalization_failure"));
 
         let _ = fs::remove_dir_all(&dir);
     }

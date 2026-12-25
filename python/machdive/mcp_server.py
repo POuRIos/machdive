@@ -1,4 +1,4 @@
-"""Universal MCP stdio server for MachDive v3.2.0 (12 tools, RBAC & no agent allow_destructive)."""
+"""Universal MCP stdio server for MachDive v3.2.1 (12 tools, RBAC & no agent allow_destructive)."""
 
 from __future__ import annotations
 
@@ -141,13 +141,26 @@ TOOLS = [
     },
     {
         "name": "machdive_safety",
-        "description": "Inspect, pause, or resume MachDive safety state (resume and set_blocklist require out-of-band admin role; operators may use pause or add_blocklist).",
+        "description": "Inspect, pause, resume, or update MachDive privacy policy (resume, set_blocklist, set_allowlist, and set_privacy_mode require out-of-band admin role; operators may use pause or add_blocklist).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": {"type": "string", "enum": ["status", "pause", "resume", "add_blocklist", "set_blocklist"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "pause",
+                        "resume",
+                        "add_blocklist",
+                        "set_blocklist",
+                        "set_allowlist",
+                        "set_privacy_mode",
+                    ],
+                },
                 "blocklist": {"type": "array", "items": {"type": "string"}},
+                "allowlist": {"type": "array", "items": {"type": "string"}},
+                "privacy_mode": {"type": "string", "enum": ["blocklist", "allowlist"]},
             },
         },
     },

@@ -75,6 +75,34 @@ class TestVoiceRuntime(unittest.TestCase):
         sess.send_voice_text("status")
         self.assertEqual(spoken, [])
 
+    def test_tts_sapi_uses_stdin_never_interpolates_quotes_or_commands(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from machdive.voice import TTSBackend
+
+        payload = "x'; Start-Process calc; \u2018\u2019\u201A\u201B $(whoami) \"quoted\""
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_stdin = MagicMock()
+        fake_proc.stdin = fake_stdin
+
+        with patch("machdive.voice.shutil.which", return_value="powershell"), patch(
+            "machdive.voice.subprocess.Popen", return_value=fake_proc
+        ) as mock_popen:
+            tts = TTSBackend(mode="sapi")
+            ok = tts.speak(payload, async_play=True)
+            self.assertTrue(ok)
+            args, kwargs = mock_popen.call_args
+            argv = args[0]
+            self.assertIn("-EncodedCommand", argv)
+            joined = " ".join(argv)
+            # Untrusted payload MUST NEVER appear anywhere in command-line arguments!
+            self.assertNotIn("Start-Process", joined)
+            self.assertNotIn("whoami", joined)
+            self.assertNotIn("quoted", joined)
+            # Payload MUST be delivered strictly via UTF-8 stdin bytes.
+            fake_stdin.write.assert_called_once_with(payload.encode("utf-8"))
+            fake_stdin.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

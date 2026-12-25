@@ -119,7 +119,69 @@ pub fn cleanup_expired_clips(dir: &std::path::Path, retention_secs: u64) {
     }
 }
 
+/// Atomically transitions privacy policy:
+/// 1. Acquires `privacy_transition_lock`
+/// 2. Pauses frame publication
+/// 3. Zeroizes/purges `ring` and clears all cached frames (`frame_cache`)
+/// 4. Applies `mutate()` (which bumps `SafetyGuard::policy_epoch`)
+/// 5. Synchronously refreshes window cache & masks; fails closed if enumeration fails
+/// 6. Resumes publication only after the new policy is confirmed active
+pub fn transition_privacy_policy<F>(state: &AppState, mutate: F) -> Result<u64, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let _guard = state.privacy_transition_lock.lock();
+    state
+        .privacy_publishing_paused
+        .store(true, Ordering::Release);
+
+    state.ring.clear_and_zeroize();
+    {
+        let mut fc = state.frame_cache.write();
+        fc.foveal = None;
+        fc.delta_patch = None;
+        fc.stream = None;
+    }
+
+    let mutate_res = mutate();
+    if let Err(err) = mutate_res {
+        state
+            .privacy_publishing_paused
+            .store(false, Ordering::Release);
+        return Err(err);
+    }
+
+    let new_epoch = state.safety.policy_epoch();
+    match refresh_window_cache_checked(state) {
+        Ok(_) => {
+            state
+                .privacy_publishing_paused
+                .store(false, Ordering::Release);
+            state.frame_notify.notify_waiters();
+            state.stream_notify.notify_waiters();
+            Ok(new_epoch)
+        }
+        Err(err) => {
+            state.privacy_healthy.store(false, Ordering::Release);
+            state.capture_healthy.store(false, Ordering::Release);
+            state.privacy_errors.fetch_add(1, Ordering::Relaxed);
+            state
+                .privacy_suppressed_frames
+                .fetch_add(1, Ordering::Relaxed);
+            *state.privacy_last_error.write() = Some(err.clone());
+            // Keep ring & frame cache empty; privacy_healthy=false suppresses all downstream frames.
+            state
+                .privacy_publishing_paused
+                .store(false, Ordering::Release);
+            Err(format!(
+                "Privacy policy transition failed closed (window enumeration error): {err}"
+            ))
+        }
+    }
+}
+
 pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend>) {
+    let epoch_before = state.safety.policy_epoch();
     // Synchronous window/privacy refresh before frame #1; fail closed if enumeration fails.
     let windows = match refresh_window_cache_checked(state) {
         Ok((_, w)) => w,
@@ -149,7 +211,15 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
             let rc = redact_frame_in_place(
                 state, &mut bgra, width, height, origin_x, origin_y, &windows,
             );
-            state.ring.push_redacted_frame_at(
+            let _tx = state.privacy_transition_lock.lock();
+            if state.privacy_publishing_paused.load(Ordering::Acquire)
+                || state.safety.policy_epoch() != epoch_before
+                || !state.privacy_healthy.load(Ordering::Acquire)
+            {
+                machdive_core::security::zeroize_bytes(&mut bgra);
+                return;
+            }
+            state.ring.push_redacted_frame_with_epoch(
                 bgra,
                 width,
                 height,
@@ -158,6 +228,7 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
                 cap_ms,
                 t_red.elapsed().as_secs_f32() * 1000.0,
                 rc,
+                epoch_before,
                 backend,
             );
             state.frame_notify.notify_waiters();
@@ -197,6 +268,7 @@ pub fn spawn_background_threads(
             let mut capturer: Option<Box<dyn CaptureBackend>> = initial_capturer;
             let mut last_state = MotionState::Idle;
             let mut last_fg = st_cap.a11y.foreground_hwnd_id();
+            let mut last_topology: Option<(i32, i32, u32, u32)> = None;
             let pool = st_cap.ring.pool();
 
             if let Some(cap) = capturer.as_ref() {
@@ -334,15 +406,26 @@ pub fn spawn_background_threads(
                         backend,
                     }) => {
                         let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        st_cap.capture_healthy.store(true, Ordering::Release);
+                        let epoch_before = st_cap.safety.policy_epoch();
+                        let cur_topo = (origin_x, origin_y, width, height);
+                        let topo_changed =
+                            last_topology.map(|prev| prev != cur_topo).unwrap_or(false);
+                        last_topology = Some(cur_topo);
+                        if topo_changed {
+                            st_cap.ring.clear_and_zeroize();
+                            let mut fc = st_cap.frame_cache.write();
+                            fc.foveal = None;
+                            fc.delta_patch = None;
+                            fc.stream = None;
+                        }
                         *st_cap.capture_backend_name.write() = backend.to_string();
                         st_cap
                             .wgc_border_hidden
                             .store(cap.wgc_border_hidden(), Ordering::Release);
 
-                        // Refresh window cache synchronously if focus changed or > 33 ms stale.
+                        // Refresh window cache synchronously if focus changed, topology shifted, or > 33 ms stale.
                         let fg_now = st_cap.a11y.foreground_hwnd_id();
-                        let cache_stale = {
+                        let cache_stale = topo_changed || {
                             let wc = st_cap.window_cache.read();
                             wc.fg_hwnd != fg_now
                                 || wc
@@ -352,7 +435,10 @@ pub fn spawn_background_threads(
                         };
                         let windows = if cache_stale {
                             match refresh_window_cache_checked(&st_cap) {
-                                Ok((_, w)) => w,
+                                Ok((_, w)) => {
+                                    st_cap.capture_healthy.store(true, Ordering::Release);
+                                    w
+                                }
                                 Err(err) => {
                                     // Fail closed: zeroize raw frame and suppress instead of publishing unredacted pixels.
                                     machdive_core::security::zeroize_bytes(&mut bgra);
@@ -383,6 +469,7 @@ pub fn spawn_background_threads(
                                 st_cap.capture_healthy.store(false, Ordering::Release);
                                 continue;
                             }
+                            st_cap.capture_healthy.store(true, Ordering::Release);
                             st_cap.window_cache.read().windows.clone()
                         };
 
@@ -392,17 +479,28 @@ pub fn spawn_background_threads(
                         );
                         let redact_ms = t_red.elapsed().as_secs_f32() * 1000.0;
 
-                        let slot = st_cap.ring.push_redacted_frame_at(
-                            bgra,
-                            width,
-                            height,
-                            origin_x,
-                            origin_y,
-                            cap_ms,
-                            redact_ms,
-                            redacted_count,
-                            backend,
-                        );
+                        let slot = {
+                            let _tx = st_cap.privacy_transition_lock.lock();
+                            if st_cap.privacy_publishing_paused.load(Ordering::Acquire)
+                                || st_cap.safety.policy_epoch() != epoch_before
+                                || !st_cap.privacy_healthy.load(Ordering::Acquire)
+                            {
+                                machdive_core::security::zeroize_bytes(&mut bgra);
+                                continue;
+                            }
+                            st_cap.ring.push_redacted_frame_with_epoch(
+                                bgra,
+                                width,
+                                height,
+                                origin_x,
+                                origin_y,
+                                cap_ms,
+                                redact_ms,
+                                redacted_count,
+                                epoch_before,
+                                backend,
+                            )
+                        };
                         let ms = slot.diff.motion_state;
 
                         if ms == MotionState::PopupDetected
@@ -529,7 +627,14 @@ pub fn spawn_background_threads(
                     std::thread::sleep(Duration::from_millis(15));
                     continue;
                 }
-                let Some((latest, _)) = st_stream.ring.latest() else {
+                let cur_epoch = st_stream.safety.policy_epoch();
+                if st_stream.privacy_publishing_paused.load(Ordering::Acquire)
+                    || !st_stream.privacy_healthy.load(Ordering::Acquire)
+                {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+                let Some((latest, _)) = st_stream.ring.latest_for_epoch(cur_epoch) else {
                     std::thread::sleep(Duration::from_millis(8));
                     continue;
                 };
@@ -568,6 +673,7 @@ pub fn spawn_background_threads(
                         redacted_windows: latest.redacted_windows,
                         encode_ms: t_s.elapsed().as_secs_f32() * 1000.0,
                         processing_ms: latest.processing_ms,
+                        policy_epoch: cur_epoch,
                     });
                 }
 
@@ -602,11 +708,19 @@ pub fn spawn_background_threads(
                             redacted_windows: latest.redacted_windows,
                             encode_ms: t_d.elapsed().as_secs_f32() * 1000.0,
                             processing_ms: latest.processing_ms,
+                            policy_epoch: cur_epoch,
                         }
                     });
                 }
 
                 {
+                    let _tx = st_stream.privacy_transition_lock.lock();
+                    if st_stream.safety.policy_epoch() != cur_epoch
+                        || st_stream.privacy_publishing_paused.load(Ordering::Acquire)
+                        || !st_stream.privacy_healthy.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
                     let mut fc = st_stream.frame_cache.write();
                     if stream_img.is_some() {
                         fc.stream = stream_img;
@@ -642,7 +756,14 @@ pub fn spawn_background_threads(
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
                 }
-                let Some((latest, _)) = st_obs.ring.latest() else {
+                let cur_epoch = st_obs.safety.policy_epoch();
+                if st_obs.privacy_publishing_paused.load(Ordering::Acquire)
+                    || !st_obs.privacy_healthy.load(Ordering::Acquire)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                let Some((latest, _)) = st_obs.ring.latest_for_epoch(cur_epoch) else {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 };
@@ -683,6 +804,7 @@ pub fn spawn_background_threads(
                         redacted_windows: latest.redacted_windows,
                         encode_ms: t_d.elapsed().as_secs_f32() * 1000.0,
                         processing_ms: latest.processing_ms,
+                        policy_epoch: cur_epoch,
                     }
                 });
 
@@ -715,10 +837,18 @@ pub fn spawn_background_threads(
                         redacted_windows: latest.redacted_windows,
                         encode_ms: t_f.elapsed().as_secs_f32() * 1000.0,
                         processing_ms: latest.processing_ms,
+                        policy_epoch: cur_epoch,
                     }
                 });
 
                 {
+                    let _tx = st_obs.privacy_transition_lock.lock();
+                    if st_obs.safety.policy_epoch() != cur_epoch
+                        || st_obs.privacy_publishing_paused.load(Ordering::Acquire)
+                        || !st_obs.privacy_healthy.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
                     let mut fc = st_obs.frame_cache.write();
                     if delta_img.is_some() {
                         fc.delta_patch = delta_img;

@@ -789,29 +789,77 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> bool {
 #[cfg(windows)]
 fn current_windows_identity() -> Result<(String, String), String> {
     use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let who = std::process::Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("whoami failed: {e}"))?;
-    if !who.status.success() {
-        return Err("whoami returned non-zero status".to_string());
+    static CACHED_ID: OnceLock<Result<(String, String), String>> = OnceLock::new();
+    CACHED_ID
+        .get_or_init(|| {
+            let who = std::process::Command::new("whoami")
+                .args(["/user", "/fo", "csv", "/nh"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("whoami failed: {e}"))?;
+            if !who.status.success() {
+                return Err("whoami returned non-zero status".to_string());
+            }
+            let line = String::from_utf8_lossy(&who.stdout);
+            let mut parts = line.trim().splitn(2, ',');
+            let account = parts
+                .next()
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Could not parse current user account name".to_string())?;
+            let sid = parts
+                .next()
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| s.starts_with("S-1-"))
+                .ok_or_else(|| "Could not parse current user SID".to_string())?;
+            Ok((account, sid))
+        })
+        .clone()
+}
+
+/// Returns true if `path` is a filesystem root (e.g. `C:\` or `/`) or a protected OS system directory
+/// whose ACLs MachDive must never touch or use directly as an audit-log parent.
+pub fn is_forbidden_root_or_system_dir(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
     }
-    let line = String::from_utf8_lossy(&who.stdout);
-    let mut parts = line.trim().splitn(2, ',');
-    let account = parts
-        .next()
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Could not parse current user account name".to_string())?;
-    let sid = parts
-        .next()
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .filter(|s| s.starts_with("S-1-"))
-        .ok_or_else(|| "Could not parse current user SID".to_string())?;
-    Ok((account, sid))
+    let norm = path
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if norm.len() == 2 && norm.as_bytes()[1] == b':' {
+            return true;
+        }
+        if matches!(
+            norm.as_str(),
+            "c:\\windows"
+                | "c:\\windows\\system32"
+                | "c:\\program files"
+                | "c:\\program files (x86)"
+                | "c:\\programdata"
+                | "c:\\users"
+        ) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            norm.as_str(),
+            "/" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin" | "/lib" | "/home" | "/root" | "/tmp"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Restricts directory/file ACLs strictly to the current user (owner-only).
@@ -879,6 +927,17 @@ pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
 
 /// Verifies that `path` is not a symlink and has owner-only permissions with no inherited or non-owner ACEs.
 pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
+    verify_acl_impl(path, false)
+}
+
+/// Read-only ACL check for pre-existing parent directories: rejects symlinks, broad/unprivileged
+/// principals, and foreign users, while allowing OS privileged accounts (`SYSTEM`, `Administrators`)
+/// so Defender, backup, and indexing services are never disrupted.
+pub fn verify_parent_dir_acl(path: &Path) -> Result<(), String> {
+    verify_acl_impl(path, true)
+}
+
+fn verify_acl_impl(path: &Path, allow_system_principals: bool) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("stat failed for {}: {e}", path.display()))?;
     if is_reparse_or_symlink(path) {
@@ -933,7 +992,7 @@ pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
             if trimmed.is_empty() || !trimmed.contains(':') {
                 continue;
             }
-            if trimmed.contains("(I)") {
+            if !allow_system_principals && trimmed.contains("(I)") {
                 return Err(format!(
                     "Unexpected inherited ACE on {}: {trimmed}",
                     path.display()
@@ -954,9 +1013,12 @@ pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
                     | "users"
                     | "nt authority\\authenticated users"
                     | "authenticated users"
+                    | "nt authority\\interactive"
+                    | "interactive"
                     | "s-1-1-0"
                     | "s-1-5-32-545"
                     | "s-1-5-11"
+                    | "s-1-5-4"
             ) {
                 return Err(format!(
                     "Forbidden broad ACL principal '{principal}' on {}",
@@ -969,6 +1031,20 @@ pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
                 || principal.ends_with(&format!("\\{short_name_lc}"))
             {
                 saw_owner_ace = true;
+            } else if allow_system_principals
+                && matches!(
+                    principal.as_str(),
+                    "nt authority\\system"
+                        | "system"
+                        | "s-1-5-18"
+                        | "builtin\\administrators"
+                        | "administrators"
+                        | "s-1-5-32-544"
+                        | "owner rights"
+                        | "s-1-3-4"
+                )
+            {
+                continue;
             } else {
                 return Err(format!(
                     "Unexpected non-owner ACL principal '{principal}' on {}",
@@ -984,6 +1060,7 @@ pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
+        let _ = allow_system_principals;
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
@@ -996,7 +1073,7 @@ pub fn verify_owner_only_acl(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = (meta, path);
+        let _ = (meta, path, allow_system_principals);
         Ok(())
     }
 }

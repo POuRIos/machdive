@@ -48,7 +48,7 @@ jobs:
         run: |
           python -m unittest tests/test_skill_integrity.py tests/test_fallback_parity.py tests/test_voice_runtime.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py -v
+          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py -v
           exit $LASTEXITCODE
       - name: Package release artifacts, SHA256SUMS.txt, and PROVENANCE.json
         shell: pwsh

@@ -934,6 +934,7 @@ mod tests {
             diff_ms: 0.2,
             processing_ms: 0.2,
             redacted_windows: 0,
+            policy_epoch: 1,
             backend: "test".to_string(),
         };
 
@@ -1058,6 +1059,7 @@ mod tests {
                 diff_ms: 0.1,
                 processing_ms: 0.1,
                 redacted_windows: 1,
+                policy_epoch: 1,
                 backend: "test".to_string(),
             };
             let el = UiElement {

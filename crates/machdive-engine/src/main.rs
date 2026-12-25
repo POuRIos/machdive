@@ -531,6 +531,8 @@ fn make_embedded_state(
         privacy_suppressed_frames: Arc::new(AtomicU64::new(0)),
         privacy_last_error: Arc::new(RwLock::new(None)),
         privacy_mask_updated_ms: Arc::new(AtomicU64::new(crate::daemon::session::now_epoch_ms())),
+        privacy_transition_lock: Arc::new(parking_lot::Mutex::new(())),
+        privacy_publishing_paused: Arc::new(AtomicBool::new(false)),
         capture_active: Arc::new(AtomicBool::new(initial_active)),
         capture_wanted: Arc::new(AtomicBool::new(initial_active)),
         capture_state: Arc::new(RwLock::new(

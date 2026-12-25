@@ -65,18 +65,17 @@ fn map_auth_err(e: AuthError) -> StatusCode {
 }
 
 fn client_rate_key(headers: &HeaderMap, role: Role, route: &str) -> String {
-    let tag: String = headers
-        .get("x-machdive-client")
+    // Derive rate-limit bucket from the authenticated Authorization credential hash
+    // rather than an untrusted caller-supplied header (prevents trivial bucket spoofing).
+    let auth_hash = headers
+        .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(|s| {
-            s.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(32)
-                .collect()
+            let h = machdive_core::security::sha256_hex(s.as_bytes());
+            h[..12].to_string()
         })
-        .filter(|s: &String| !s.is_empty())
-        .unwrap_or_else(|| "default".to_string());
-    format!("{}:{tag}:{route}", role.as_str())
+        .unwrap_or_else(|| "anon".to_string());
+    format!("{}:{auth_hash}:{route}", role.as_str())
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap, required: Role) -> Result<Role, StatusCode> {
@@ -555,6 +554,66 @@ pub async fn handle_audit(
 }
 
 #[derive(Deserialize)]
+pub struct AuditReconcileReq {
+    tx_id: String,
+    confirmed_outcome: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// Admin-only endpoint to explicitly reconcile an unresolved strict-audit WAL transaction
+/// without silently discarding it. Durably persists a `RECONCILED` record to disk.
+pub async fn handle_audit_reconcile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AuditReconcileReq>,
+) -> Response {
+    if let Err(s) = check_auth(&state, &headers, Role::Admin) {
+        return (
+            s,
+            Json(json!({ "ok": false, "error": "Admin role required to reconcile audit transactions" })),
+        )
+            .into_response();
+    }
+    let _tx_guard = state.strict_tx_mutex.lock().await;
+    match state
+        .audit
+        .reconcile_transaction(&req.tx_id, "admin", &req.confirmed_outcome, &req.note)
+    {
+        Ok(entry) => {
+            let sink = state.audit.sink_status();
+            state
+                .safety
+                .set_audit_sink_health(sink.degraded, sink.write_errors);
+            Json(json!({
+                "ok": true,
+                "entry": entry,
+                "audit_sink": sink
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let status = if err.contains("Invalid confirmed_outcome") {
+                StatusCode::BAD_REQUEST
+            } else if err.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (
+                status,
+                Json(json!({
+                    "ok": false,
+                    "error": err,
+                    "audit_sink": state.audit.sink_status()
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub struct ApprovalRequestBody {
     steps: Vec<ActionStep>,
     #[serde(default)]
@@ -801,14 +860,19 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         .last_observe_ms
         .store(now_epoch_ms(), Ordering::Relaxed);
 
-    if req.mode != ObserveMode::TelemetryOnly && !state.privacy_healthy.load(Ordering::Acquire) {
-        return Err("Frame suppressed: privacy mask enumeration failed closed".to_string());
+    if req.mode != ObserveMode::TelemetryOnly
+        && (!state.privacy_healthy.load(Ordering::Acquire)
+            || state.privacy_publishing_paused.load(Ordering::Acquire))
+    {
+        return Err(
+            "Frame suppressed: privacy mask policy transition or enumeration failure".to_string(),
+        );
     }
 
-    let (latest, metrics) = state
-        .ring
-        .latest()
-        .ok_or_else(|| "Ring buffer has no captured frames yet".to_string())?;
+    let cur_epoch = state.safety.policy_epoch();
+    let (latest, metrics) = state.ring.latest_for_epoch(cur_epoch).ok_or_else(|| {
+        "Ring buffer has no captured frames for active privacy policy".to_string()
+    })?;
 
     let (_, raw_windows) = get_cached_windows(state);
     let redacted_windows = state.safety.redact_windows(&raw_windows);
@@ -864,7 +928,10 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         };
         if let Some(c) = cached {
             let age_ms = state.ring.frame_age_ms(c.timestamp_us);
-            if latest.seq.saturating_sub(c.seq) <= 2 && age_ms <= STALE_FRAME_MS {
+            if c.policy_epoch == cur_epoch
+                && latest.seq.saturating_sub(c.seq) <= 2
+                && age_ms <= STALE_FRAME_MS
+            {
                 return Ok(ObserveResponse {
                     ok: true,
                     mode: req.mode,
@@ -1219,8 +1286,21 @@ pub async fn handle_clip(
                 .into_response()
         }
     };
+    if !state.privacy_healthy.load(Ordering::Acquire)
+        || state.privacy_publishing_paused.load(Ordering::Acquire)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "Clip suppressed: privacy policy transition or enumeration failure"
+            })),
+        )
+            .into_response();
+    }
     let seconds = req.seconds.clamp(0.1, 10.0);
-    let frames = state.ring.window_seconds(seconds);
+    let cur_epoch = state.safety.policy_epoch();
+    let frames = state.ring.window_seconds_for_epoch(seconds, cur_epoch);
     let fps = req.fps;
 
     let res =
@@ -1321,6 +1401,314 @@ pub async fn handle_hud(
 pub struct SafetyReq {
     action: String,
     blocklist: Option<Vec<String>>,
+    allowlist: Option<Vec<String>>,
+    privacy_mode: Option<String>,
+}
+
+/// Shared safety & privacy-policy execution path used identically by BOTH HTTP (`POST /safety`)
+/// and MCP (`machdive_safety`) and voice tool router (`POST /voice/tool-call`).
+/// Enforces RBAC, durable WAL `--strict-audit` transactions, and atomic privacy-policy transitions
+/// that immediately purge/invalidate frames captured under any obsolete policy.
+pub async fn execute_safety_action(
+    state: &Arc<AppState>,
+    action: &str,
+    blocklist: Option<Vec<String>>,
+    allowlist: Option<Vec<String>>,
+    privacy_mode: Option<String>,
+    role: Role,
+    source: &str,
+) -> Result<machdive_core::protocol::SafetyState, (StatusCode, String)> {
+    match action {
+        "status" => {}
+        "pause" => {
+            if !role.satisfies(Role::Operator) {
+                return Err((StatusCode::FORBIDDEN, "Operator role required".to_string()));
+            }
+            state.safety.set_manual_pause(true);
+            state.input.release_all_held();
+            state.audit.record(
+                AuditCategory::Safety,
+                role.as_str(),
+                "manual_pause",
+                format!("Manual emergency pause engaged via {source}"),
+            );
+        }
+        "resume" => {
+            if !role.satisfies(Role::Admin) {
+                let msg = "Admin role required to resume from emergency stop".to_string();
+                state
+                    .audit
+                    .record(AuditCategory::Safety, role.as_str(), "resume_denied", &msg);
+                return Err((StatusCode::FORBIDDEN, msg));
+            }
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = if state.strict_audit {
+                Some(
+                    state
+                        .audit
+                        .begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "safety_resume",
+                            &format!("Resume from emergency stop via {source}"),
+                        )
+                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                )
+            } else {
+                None
+            };
+            let res = state.safety.resume_with_role(role);
+            if let Some(rc) = receipt {
+                state
+                    .audit
+                    .finalize_transaction(
+                        rc,
+                        res.is_ok(),
+                        if res.is_ok() { "resumed" } else { "denied" },
+                    )
+                    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            } else if res.is_ok() {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    "resumed",
+                    format!("Resumed via admin ({source})"),
+                );
+            }
+            res.map_err(|e| (StatusCode::FORBIDDEN, e))?;
+            state.input.drain_escape_latch();
+        }
+        "add_blocklist" => {
+            if !role.satisfies(Role::Operator) {
+                return Err((StatusCode::FORBIDDEN, "Operator role required".to_string()));
+            }
+            let list = blocklist.unwrap_or_default();
+            let count = list.len();
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = if state.strict_audit {
+                Some(
+                    state
+                        .audit
+                        .begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "add_blocklist",
+                            &format!("source={source} added={count}"),
+                        )
+                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                )
+            } else {
+                None
+            };
+            let trans = crate::daemon::pipeline::transition_privacy_policy(state, || {
+                state.safety.add_blocklist(list);
+                Ok(())
+            });
+            if let Some(rc) = receipt {
+                state
+                    .audit
+                    .finalize_transaction(
+                        rc,
+                        trans.is_ok(),
+                        &match &trans {
+                            Ok(ep) => format!("added={count} epoch={ep}"),
+                            Err(e) => e.clone(),
+                        },
+                    )
+                    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            } else {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    if trans.is_ok() {
+                        "add_blocklist"
+                    } else {
+                        "add_blocklist_fail_closed"
+                    },
+                    format!("source={source} added={count}"),
+                );
+            }
+            trans.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        }
+        "set_blocklist" => {
+            if !role.satisfies(Role::Admin) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Admin role required to replace blocklist".to_string(),
+                ));
+            }
+            let list = blocklist.unwrap_or_default();
+            let count = list.len();
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = if state.strict_audit {
+                Some(
+                    state
+                        .audit
+                        .begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "set_blocklist",
+                            &format!("source={source} entries={count}"),
+                        )
+                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                )
+            } else {
+                None
+            };
+            let trans = crate::daemon::pipeline::transition_privacy_policy(state, || {
+                state.safety.set_blocklist_with_role(list, role)
+            });
+            if let Some(rc) = receipt {
+                state
+                    .audit
+                    .finalize_transaction(
+                        rc,
+                        trans.is_ok(),
+                        &match &trans {
+                            Ok(ep) => format!("entries={count} epoch={ep}"),
+                            Err(e) => e.clone(),
+                        },
+                    )
+                    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            } else {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    if trans.is_ok() {
+                        "set_blocklist"
+                    } else {
+                        "set_blocklist_fail_closed"
+                    },
+                    format!("source={source} entries={count}"),
+                );
+            }
+            trans.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        }
+        "set_allowlist" => {
+            if !role.satisfies(Role::Admin) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Admin role required to replace allowlist".to_string(),
+                ));
+            }
+            let list = allowlist.unwrap_or_default();
+            let count = list.len();
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = if state.strict_audit {
+                Some(
+                    state
+                        .audit
+                        .begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "set_allowlist",
+                            &format!("source={source} entries={count}"),
+                        )
+                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                )
+            } else {
+                None
+            };
+            let trans = crate::daemon::pipeline::transition_privacy_policy(state, || {
+                state.safety.set_allowlist_with_role(list, role)
+            });
+            if let Some(rc) = receipt {
+                state
+                    .audit
+                    .finalize_transaction(
+                        rc,
+                        trans.is_ok(),
+                        &match &trans {
+                            Ok(ep) => format!("entries={count} epoch={ep}"),
+                            Err(e) => e.clone(),
+                        },
+                    )
+                    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            } else {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    if trans.is_ok() {
+                        "set_allowlist"
+                    } else {
+                        "set_allowlist_fail_closed"
+                    },
+                    format!("source={source} entries={count}"),
+                );
+            }
+            trans.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        }
+        "set_privacy_mode" => {
+            if !role.satisfies(Role::Admin) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Admin role required to change privacy_mode".to_string(),
+                ));
+            }
+            let mode_raw = privacy_mode.unwrap_or_default();
+            let Some(mode) = machdive_core::safety::PrivacyMode::parse(&mode_raw) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Invalid privacy_mode '{mode_raw}': expected 'blocklist' or 'allowlist'"
+                    ),
+                ));
+            };
+            let _tx_guard = state.strict_tx_mutex.lock().await;
+            let receipt = if state.strict_audit {
+                Some(
+                    state
+                        .audit
+                        .begin_transaction(
+                            AuditCategory::Safety,
+                            role.as_str(),
+                            "set_privacy_mode",
+                            &format!("source={source} mode={}", mode.as_str()),
+                        )
+                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                )
+            } else {
+                None
+            };
+            let trans = crate::daemon::pipeline::transition_privacy_policy(state, || {
+                state.safety.set_privacy_mode_with_role(mode, role)
+            });
+            if let Some(rc) = receipt {
+                state
+                    .audit
+                    .finalize_transaction(
+                        rc,
+                        trans.is_ok(),
+                        &match &trans {
+                            Ok(ep) => format!("mode={} epoch={ep}", mode.as_str()),
+                            Err(e) => e.clone(),
+                        },
+                    )
+                    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+            } else {
+                state.audit.record(
+                    AuditCategory::Safety,
+                    role.as_str(),
+                    if trans.is_ok() {
+                        "set_privacy_mode"
+                    } else {
+                        "set_privacy_mode_fail_closed"
+                    },
+                    format!("source={source} mode={}", mode.as_str()),
+                );
+            }
+            trans.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown safety action: {other}"),
+            ));
+        }
+    }
+    Ok(state
+        .safety
+        .state_with_approvals(state.approvals.pending_count()))
 }
 
 pub async fn handle_safety(
@@ -1342,148 +1730,33 @@ pub async fn handle_safety(
     if let Err(resp) = check_rate_limit(&state, &rkey, 20.0, 30.0) {
         return resp;
     }
-    match req.action.as_str() {
-        "status" => {}
-        "pause" => {
-            if !role.satisfies(Role::Operator) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": "Operator role required" })),
-                )
-                    .into_response();
-            }
-            state.safety.set_manual_pause(true);
-            state.input.release_all_held();
-            state.audit.record(
-                AuditCategory::Safety,
-                role.as_str(),
-                "manual_pause",
-                "Manual emergency pause engaged",
-            );
-        }
-        "resume" => {
-            if !role.satisfies(Role::Admin) {
-                let msg = "Admin role required to resume from emergency stop".to_string();
-                state
-                    .audit
-                    .record(AuditCategory::Safety, role.as_str(), "resume_denied", &msg);
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": msg })),
-                )
-                    .into_response();
-            }
-            let _tx_guard = state.strict_tx_mutex.lock().await;
-            let receipt = match begin_strict_tx_http(
-                &state,
-                AuditCategory::Safety,
-                role.as_str(),
-                "safety_resume",
-                "Resume from emergency stop",
-            ) {
-                Ok(rc) => rc,
-                Err(resp) => return resp,
-            };
-            if let Err(msg) = state.safety.resume_with_role(role) {
-                let _ = finalize_strict_tx_http(&state, receipt, false, &msg);
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": msg })),
-                )
-                    .into_response();
-            }
-            if let Err(resp) =
-                finalize_strict_tx_http(&state, receipt, true, "Resumed via admin role")
-            {
-                return resp;
-            }
-            state.input.drain_escape_latch();
-            if !state.strict_audit {
-                state.audit.record(
-                    AuditCategory::Safety,
-                    role.as_str(),
-                    "resumed",
-                    "Resumed via admin role",
-                );
-            }
-        }
-        "add_blocklist" => {
-            if !role.satisfies(Role::Operator) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": "Operator role required" })),
-                )
-                    .into_response();
-            }
-            if let Some(list) = req.blocklist {
-                let count = list.len();
-                state.safety.add_blocklist(list);
-                state.audit.record(
-                    AuditCategory::Safety,
-                    role.as_str(),
-                    "add_blocklist",
-                    format!("added={count}"),
-                );
-            }
-        }
-        "set_blocklist" => {
-            if !role.satisfies(Role::Admin) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(
-                        json!({ "ok": false, "error": "Admin role required to replace blocklist" }),
-                    ),
-                )
-                    .into_response();
-            }
-            let list = req.blocklist.unwrap_or_default();
-            let count = list.len();
-            let _tx_guard = state.strict_tx_mutex.lock().await;
-            let receipt = match begin_strict_tx_http(
-                &state,
-                AuditCategory::Safety,
-                role.as_str(),
-                "set_blocklist",
-                &format!("entries={count}"),
-            ) {
-                Ok(rc) => rc,
-                Err(resp) => return resp,
-            };
-            if let Err(msg) = state.safety.set_blocklist_with_role(list, role) {
-                let _ = finalize_strict_tx_http(&state, receipt, false, &msg);
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": msg })),
-                )
-                    .into_response();
-            }
-            if let Err(resp) =
-                finalize_strict_tx_http(&state, receipt, true, &format!("entries={count}"))
-            {
-                return resp;
-            }
-            if !state.strict_audit {
-                state.audit.record(
-                    AuditCategory::Safety,
-                    role.as_str(),
-                    "set_blocklist",
-                    format!("entries={count}"),
-                );
-            }
-        }
-        other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("Unknown safety action: {other}") })),
-            )
-                .into_response();
-        }
+    match execute_safety_action(
+        &state,
+        &req.action,
+        req.blocklist,
+        req.allowlist,
+        req.privacy_mode,
+        role,
+        "http",
+    )
+    .await
+    {
+        Ok(safety) => Json(json!({
+            "ok": true,
+            "policy_epoch": state.safety.policy_epoch(),
+            "safety": safety
+        }))
+        .into_response(),
+        Err((status, msg)) => (
+            status,
+            Json(json!({
+                "ok": false,
+                "error": msg,
+                "audit_sink": state.audit.sink_status()
+            })),
+        )
+            .into_response(),
     }
-    Json(json!({
-        "ok": true,
-        "safety": state.safety.state_with_approvals(state.approvals.pending_count())
-    }))
-    .into_response()
 }
 
 pub async fn handle_stop(
@@ -1535,15 +1808,28 @@ pub async fn handle_mjpeg(
         if st.shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let chunk = if let Some(img) = st.frame_cache.read().stream.clone() {
-            let mut part = format!(
-                "--machdiveframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                img.bytes.len()
-            )
-            .into_bytes();
-            part.extend_from_slice(&img.bytes);
-            part.extend_from_slice(b"\r\n");
-            Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part))
+        let cur_epoch = st.safety.policy_epoch();
+        let privacy_ok = st.privacy_healthy.load(Ordering::Acquire)
+            && !st.privacy_publishing_paused.load(Ordering::Acquire);
+        let chunk = if privacy_ok {
+            if let Some(img) = st
+                .frame_cache
+                .read()
+                .stream
+                .clone()
+                .filter(|i| i.policy_epoch == cur_epoch)
+            {
+                let mut part = format!(
+                    "--machdiveframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                    img.bytes.len()
+                )
+                .into_bytes();
+                part.extend_from_slice(&img.bytes);
+                part.extend_from_slice(b"\r\n");
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part))
+            } else {
+                Ok(axum::body::Bytes::new())
+            }
         } else {
             Ok(axum::body::Bytes::new())
         };
@@ -1623,71 +1909,79 @@ async fn ws_live_loop(
             }
         }
 
-        if let Some((slot, metrics)) = state.ring.latest() {
-            if slot.seq != last_seq {
-                if send_frames && last_seq > 0 && slot.seq > last_seq + 1 {
-                    dropped_frames += slot.seq - last_seq - 1;
-                }
-                last_seq = slot.seq;
-
-                let cached_opt = if send_frames {
-                    let fc = state.frame_cache.read();
-                    if delta_mode {
-                        fc.delta_patch.clone()
-                    } else {
-                        fc.stream.clone()
+        let cur_epoch = state.safety.policy_epoch();
+        let privacy_ok = state.privacy_healthy.load(Ordering::Acquire)
+            && !state.privacy_publishing_paused.load(Ordering::Acquire);
+        if privacy_ok {
+            if let Some((slot, metrics)) = state.ring.latest_for_epoch(cur_epoch) {
+                if slot.seq != last_seq {
+                    if send_frames && last_seq > 0 && slot.seq > last_seq + 1 {
+                        dropped_frames += slot.seq - last_seq - 1;
                     }
-                } else {
-                    None
-                };
+                    last_seq = slot.seq;
 
-                let (frame_seq, frame_age_ms, enc_ms) = match &cached_opt {
-                    Some(img) => (
-                        img.seq,
-                        state.ring.frame_age_ms(img.timestamp_us),
-                        img.encode_ms,
-                    ),
-                    None => (slot.seq, state.ring.frame_age_ms(slot.timestamp_us), 0.0),
-                };
+                    let cached_opt = if send_frames {
+                        let fc = state.frame_cache.read();
+                        if delta_mode {
+                            fc.delta_patch.clone()
+                        } else {
+                            fc.stream.clone()
+                        }
+                        .filter(|i| i.policy_epoch == cur_epoch)
+                    } else {
+                        None
+                    };
 
-                let new_events = state.events.since(last_ev_id, 16);
-                if let Some(last) = new_events.last() {
-                    last_ev_id = last.id;
-                }
+                    let (frame_seq, frame_age_ms, enc_ms) = match &cached_opt {
+                        Some(img) => (
+                            img.seq,
+                            state.ring.frame_age_ms(img.timestamp_us),
+                            img.encode_ms,
+                        ),
+                        None => (slot.seq, state.ring.frame_age_ms(slot.timestamp_us), 0.0),
+                    };
 
-                let payload = json!({
-                    "type": "telemetry",
-                    "motion": metrics,
-                    "cursor": state.input.get_cursor_pos(),
-                    "events": new_events,
-                    "frame_seq": frame_seq,
-                    "latest_seq": slot.seq,
-                    "frame_age_ms": frame_age_ms,
-                    "encode_ms": enc_ms,
-                    "stale": frame_age_ms > STALE_FRAME_MS,
-                    "dropped_frames": dropped_frames,
-                    "capture_healthy": state.capture_healthy.load(Ordering::Acquire),
-                });
+                    let new_events = state.events.since(last_ev_id, 16);
+                    if let Some(last) = new_events.last() {
+                        last_ev_id = last.id;
+                    }
 
-                let sent_text = tokio::time::timeout(
-                    WS_SEND_TIMEOUT,
-                    socket.send(Message::Text(payload.to_string())),
-                )
-                .await;
-                if sent_text.map(|r| r.is_err()).unwrap_or(true) {
-                    break;
-                }
+                    let payload = json!({
+                        "type": "telemetry",
+                        "motion": metrics,
+                        "cursor": state.input.get_cursor_pos(),
+                        "events": new_events,
+                        "frame_seq": frame_seq,
+                        "latest_seq": slot.seq,
+                        "policy_epoch": cur_epoch,
+                        "privacy_healthy": true,
+                        "frame_age_ms": frame_age_ms,
+                        "encode_ms": enc_ms,
+                        "stale": frame_age_ms > STALE_FRAME_MS,
+                        "dropped_frames": dropped_frames,
+                        "capture_healthy": state.capture_healthy.load(Ordering::Acquire),
+                    });
 
-                if let Some(img) = cached_opt {
-                    if img.seq != last_frame_seq {
-                        last_frame_seq = img.seq;
-                        let sent_bin = tokio::time::timeout(
-                            WS_SEND_TIMEOUT,
-                            socket.send(Message::Binary((*img.bytes).clone())),
-                        )
-                        .await;
-                        if sent_bin.map(|r| r.is_err()).unwrap_or(true) {
-                            break;
+                    let sent_text = tokio::time::timeout(
+                        WS_SEND_TIMEOUT,
+                        socket.send(Message::Text(payload.to_string())),
+                    )
+                    .await;
+                    if sent_text.map(|r| r.is_err()).unwrap_or(true) {
+                        break;
+                    }
+
+                    if let Some(img) = cached_opt {
+                        if img.seq != last_frame_seq {
+                            last_frame_seq = img.seq;
+                            let sent_bin = tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                socket.send(Message::Binary((*img.bytes).clone())),
+                            )
+                            .await;
+                            if sent_bin.map(|r| r.is_err()).unwrap_or(true) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1797,6 +2091,386 @@ pub async fn handle_voice_config(
         req.speech_rate,
     );
     Ok(Json(json!({ "ok": true, "config": cfg })))
+}
+
+#[derive(Deserialize)]
+pub struct VoiceTurnReq {
+    speaker: String,
+    #[serde(default)]
+    mode: machdive_core::voice::InteractionMode,
+    text: String,
+    #[serde(default)]
+    intent: Option<String>,
+    #[serde(default)]
+    requires_approval: bool,
+    #[serde(default)]
+    approval_request_id: Option<String>,
+    #[serde(default)]
+    executed_steps: Option<usize>,
+}
+
+pub async fn handle_voice_turn(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceTurnReq>,
+) -> Response {
+    if let Err(s) = check_auth(&state, &headers, Role::Operator) {
+        return (
+            s,
+            Json(json!({ "ok": false, "error": "Operator role required" })),
+        )
+            .into_response();
+    }
+    let clean = req.text.trim();
+    if clean.is_empty() || clean.len() > 4096 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Turn text must be 1..=4096 bytes" })),
+        )
+            .into_response();
+    }
+    let turn = crate::daemon::voice::record_provider_turn(
+        &state,
+        &req.speaker,
+        req.mode,
+        clean,
+        req.intent,
+        req.requires_approval,
+        req.approval_request_id,
+        req.executed_steps,
+    );
+    Json(json!({ "ok": true, "turn": turn })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VoiceToolCallReq {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+pub async fn handle_voice_tool_call(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceToolCallReq>,
+) -> Response {
+    let role = match check_auth(&state, &headers, Role::Observer) {
+        Ok(r) => r,
+        Err(s) => {
+            return (
+                s,
+                Json(json!({ "ok": false, "error": "Unauthorized or forbidden" })),
+            )
+                .into_response()
+        }
+    };
+    let rkey = client_rate_key(&headers, role, "/voice/tool-call");
+    if let Err(resp) = check_rate_limit(&state, &rkey, 15.0, 30.0) {
+        return resp;
+    }
+    match crate::daemon::voice::execute_voice_tool_call(&state, &req.name, req.arguments, role)
+        .await
+    {
+        Ok(result) => {
+            Json(json!({ "ok": true, "tool": req.name, "result": result })).into_response()
+        }
+        Err((code, msg)) => (code, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ProviderEphemeralReq {
+    provider: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    voice: Option<String>,
+}
+
+fn validate_provider_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lc = trimmed.to_ascii_lowercase();
+    if lc.starts_with("https://")
+        || lc.starts_with("http://127.0.0.1:")
+        || lc == "http://127.0.0.1"
+        || lc.starts_with("http://localhost:")
+        || lc == "http://localhost"
+    {
+        Ok(trimmed.to_string())
+    } else {
+        Err(
+            "Provider base URL must use https:// (or loopback http://127.0.0.1 for local testing)"
+                .to_string(),
+        )
+    }
+}
+
+fn scrub_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
+fn mint_ephemeral_via_curl(
+    url: &str,
+    auth_header_name: &str,
+    auth_header_value: &str,
+    secret_to_scrub: &str,
+    body_json: &str,
+) -> Result<Value, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Pass URL, header (containing API key), and JSON body strictly over curl's stdin `--config -`
+    // so permanent credentials NEVER appear in process command-line arguments or URLs.
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = \"{url}\"\n"));
+    cfg.push_str("request = \"POST\"\n");
+    cfg.push_str("header = \"Content-Type: application/json\"\n");
+    cfg.push_str(&format!(
+        "header = \"{auth_header_name}: {auth_header_value}\"\n"
+    ));
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--fail-with-body",
+        "--max-time",
+        "15",
+        "--config",
+        "-",
+        "--data-binary",
+        body_json,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to invoke curl for ephemeral token exchange: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .map_err(|e| format!("Failed to write curl config over stdin: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait failed: {e}"))?;
+    let stdout = scrub_secret(&String::from_utf8_lossy(&out.stdout), secret_to_scrub);
+    let stderr = scrub_secret(&String::from_utf8_lossy(&out.stderr), secret_to_scrub);
+    if !out.status.success() {
+        return Err(format!(
+            "Provider ephemeral token request failed: {}",
+            if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            }
+        ));
+    }
+    serde_json::from_str::<Value>(&stdout)
+        .map_err(|e| format!("Invalid JSON returned by provider token endpoint: {e}"))
+}
+
+/// Mints a short-lived ephemeral browser credential for OpenAI Realtime GA (WebRTC)
+/// or Gemini Live (WebSocket). Permanent API keys stay strictly inside daemon env and
+/// are NEVER returned to browser JavaScript, URLs, logs, or `session.json`.
+pub async fn handle_voice_provider_ephemeral(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ProviderEphemeralReq>,
+) -> Response {
+    let role = match check_auth(&state, &headers, Role::Operator) {
+        Ok(r) => r,
+        Err(s) => {
+            return (
+                s,
+                Json(json!({ "ok": false, "error": "Operator role required" })),
+            )
+                .into_response()
+        }
+    };
+    let rkey = client_rate_key(&headers, role, "/voice/provider/ephemeral");
+    if let Err(resp) = check_rate_limit(&state, &rkey, 0.5, 3.0) {
+        return resp;
+    }
+
+    let provider = req.provider.trim().to_ascii_lowercase();
+    match provider.as_str() {
+        "openai" => {
+            let api_key = match std::env::var("OPENAI_API_KEY") {
+                Ok(v) if !v.trim().is_empty() => zeroize::Zeroizing::new(v.trim().to_string()),
+                _ => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "ok": false, "error": "OPENAI_API_KEY is not configured in daemon environment" })),
+                    )
+                        .into_response();
+                }
+            };
+            let base_raw = std::env::var("MACHDIVE_OPENAI_API_BASE")
+                .unwrap_or_else(|_| "https://api.openai.com".to_string());
+            let base = match validate_provider_base_url(&base_raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        .into_response()
+                }
+            };
+            let model = req
+                .model
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "gpt-realtime".to_string());
+            let voice = req
+                .voice
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "alloy".to_string());
+            let url = format!("{base}/v1/realtime/client_secrets");
+            let body = json!({
+                "session": {
+                    "type": "realtime",
+                    "model": model,
+                    "audio": {
+                        "output": { "voice": voice }
+                    }
+                }
+            })
+            .to_string();
+            let auth_hdr = zeroize::Zeroizing::new(format!("Bearer {}", *api_key));
+            let res = tokio::task::spawn_blocking(move || {
+                mint_ephemeral_via_curl(&url, "Authorization", &auth_hdr, &api_key, &body)
+            })
+            .await;
+            match res {
+                Ok(Ok(val)) => {
+                    let client_secret = val
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| val.get("client_secret").and_then(|c| c.get("value")).and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    if client_secret.is_empty() {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({ "ok": false, "error": "OpenAI response did not include an ephemeral client secret value" })),
+                        )
+                            .into_response();
+                    }
+                    state.audit.record(
+                        AuditCategory::Voice,
+                        role.as_str(),
+                        "ephemeral_minted:openai",
+                        format!("model={model}"),
+                    );
+                    Json(json!({
+                        "ok": true,
+                        "provider": "openai",
+                        "transport": "webrtc",
+                        "model": model,
+                        "ephemeral_token": client_secret,
+                        "calls_url": format!("{base}/v1/realtime/calls"),
+                        "ws_url": format!("wss://api.openai.com/v1/realtime?model={model}")
+                    }))
+                    .into_response()
+                }
+                Ok(Err(e)) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Token task error: {e}") })),
+                )
+                    .into_response(),
+            }
+        }
+        "gemini" => {
+            let api_key = match std::env::var("GEMINI_API_KEY") {
+                Ok(v) if !v.trim().is_empty() => zeroize::Zeroizing::new(v.trim().to_string()),
+                _ => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "ok": false, "error": "GEMINI_API_KEY is not configured in daemon environment" })),
+                    )
+                        .into_response();
+                }
+            };
+            let base_raw = std::env::var("MACHDIVE_GEMINI_API_BASE")
+                .unwrap_or_else(|_| "https://generativelanguage.googleapis.com".to_string());
+            let base = match validate_provider_base_url(&base_raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        .into_response()
+                }
+            };
+            let model = req
+                .model
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string());
+            let url = format!("{base}/v1alpha/auth_tokens");
+            let body = json!({ "uses": 1 }).to_string();
+            let key_hdr = zeroize::Zeroizing::new((*api_key).clone());
+            let res = tokio::task::spawn_blocking(move || {
+                mint_ephemeral_via_curl(&url, "x-goog-api-key", &key_hdr, &api_key, &body)
+            })
+            .await;
+            match res {
+                Ok(Ok(val)) => {
+                    let token = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| val.get("token").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    if token.is_empty() {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({ "ok": false, "error": "Gemini response did not include an ephemeral auth token" })),
+                        )
+                            .into_response();
+                    }
+                    state.audit.record(
+                        AuditCategory::Voice,
+                        role.as_str(),
+                        "ephemeral_minted:gemini",
+                        format!("model={model}"),
+                    );
+                    Json(json!({
+                        "ok": true,
+                        "provider": "gemini",
+                        "transport": "websocket",
+                        "model": model,
+                        "ephemeral_token": token,
+                        "ws_url": "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
+                    }))
+                    .into_response()
+                }
+                Ok(Err(e)) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Token task error: {e}") })),
+                )
+                    .into_response(),
+            }
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("Unsupported voice provider '{other}': expected 'openai' or 'gemini'") })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn handle_ws_voice(

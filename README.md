@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.2.0 Sentinel Live — Live-Video Desktop Vision, WAL Strict Audit & Experimental Provider-Agnostic Voice Layer" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.2.1 Sentinel Live — WAL Recovery, Atomic Privacy & Modernized OpenAI GA / Gemini Live Voice Layer" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-Sentinel%20Live%20v3.2.0-f59e0b?style=for-the-badge" alt="Sentinel Live v3.2.0" />
+  <img src="https://img.shields.io/badge/security-Sentinel%20Live%20v3.2.1-f59e0b?style=for-the-badge" alt="Sentinel Live v3.2.1" />
   <img src="https://img.shields.io/badge/interaction-Voice%20%2B%20Typed-a855f7?style=for-the-badge" alt="Voice + Typed" />
   <img src="https://img.shields.io/badge/releases-SLSA%20Immutable-10b981?style=for-the-badge" alt="SLSA Immutable Releases" />
 </p>
 
-**MachDive v3.2.0 ("Sentinel Live")** is an open-source, **security-hardened live-video desktop vision, durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK with capability negotiation, a clearly restricted experimental Python fallback, live binary WebSocket video & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.2.1 ("Sentinel Live")** is an open-source, **security-hardened live-video desktop vision, durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **experimental real-time voice layer, provider-agnostic by design** (now modernized for **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live `BidiGenerateContent`** bidirectional audio) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, a persistent HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK with capability negotiation, a clearly restricted experimental Python fallback, live binary WebSocket video & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
 
-> **Note:** `v3.0.0` is a **Pre-Release**; `v3.1.0`/`v3.1.1` resolved the earlier audit findings; and **`v3.2.0`** introduces **durable write-ahead strict audit (two-phase `INTENT -> COMMITTED|FAILED` + `sync_data()` + crash recovery)**, **fail-closed privacy redaction**, **restricted Python fallback remediation (zero false success)**, and the **first experimental real-time voice layer, provider-agnostic by design** — sharing the exact same session, RBAC, approval, and safety engine as typed interaction.
+> **Note:** `v3.2.1` resolves the `v3.2.0` audit findings: full WAL recovery & Admin reconciliation (`POST /audit/reconcile`), atomic `policy_epoch` privacy transitions & frame invalidation, unified HTTP/MCP `execute_safety_action()` WAL gates, TTS stdin hardening (zero PowerShell interpolation), Push-to-Talk default + Observer conversation secret redaction, Unicode-safe parser, and modernized OpenAI Realtime GA + Gemini Live bridges (permanent API keys never exposed to browser JS, URLs, or argv).
 
 ---
 
@@ -57,6 +57,13 @@ Measured by `python benchmarks/bench_suite.py` (self-measured, not an independen
   <img src="assets/architecture-diagram.png" alt="MachDive v3.2.0 Sentinel Live Architecture" width="96%" />
 </p>
 
+## What Changed in v3.2.1 ("Sentinel Live")
+- **Full Strict-Audit WAL Recovery & Reconciliation (P0):** `reconstruct_wal_state()` fails closed on read errors, marks malformed/truncated JSONL records `integrity_degraded: true`, restores monotonic `id`/`tx_seq` across restarts, blocks ALL sensitive ops whenever any recovered or runtime unresolved `INTENT` exists, and exposes Admin-only `POST /audit/reconcile` (`AuditTxPhase::Reconciled`). Pre-existing audit parent directories are NEVER modified (roots/OS system dirs rejected outright).
+- **Atomic Privacy Policy Transitions & Frame Invalidation (P0):** Monotonic `policy_epoch` stamped on every `FrameSlot` and `CachedImage`; `transition_privacy_policy()` pauses publishing, zeroizes/purges the ring & caches, and refreshes masks synchronously across `/observe`, `/ws/live`, `/stream/mjpeg`, `/clip`, and `machdive_clip` (plus monitor topology shifts).
+- **Unified HTTP/MCP Safety Gates & Rate-Limit Hardening (P0):** Shared `execute_safety_action()` puts `add_blocklist`, `set_blocklist`, `set_allowlist`, `set_privacy_mode`, and `resume` under the exact same WAL strict-audit transaction gate on HTTP, MCP, and voice tool calls. Rate-limit keys hash `Authorization` rather than trusting `x-machdive-client`.
+- **Voice Safety, TTS Hardening & Observer Redaction (P1):** Fixed Windows SAPI TTS command injection via constant UTF-16LE `-EncodedCommand` reading UTF-8 strictly from `stdin`; fixed UTF-8/punctuation parser slicing (`strip_ascii_prefix_ci`); redacted `type`/`write`/`paste` text from `ConversationStore` & `/ws/voice`; capped voice execution at `Role::Operator`; routed voice `type`/`paste`/`press` to human approval; required multi-word emergency pause phrases in voice mode; and defaulted Cockpit to Push-to-Talk with browser Web Speech cloud STT disclosure.
+- **OpenAI Realtime GA & Gemini Live Modernization:** Removed legacy `OpenAI-Beta` header and `?key=` URL query strings; added bidirectional PCM16 audio, `speech_started`/`response.cancel` & `interrupted` barge-in, validated `/voice/tool-call` dispatch, `/voice/turn` transcript sync, and server-side ephemeral token minting (`POST /voice/provider/ephemeral` using `curl --config -` over stdin).
+
 ## What Changed in v3.2.0 ("Sentinel Live")
 - **Durable Write-Ahead Strict Audit (P0/P1):** Two-phase `INTENT -> mutate -> COMMITTED|FAILED` WAL transactions with `flush()` + `sync_data()`, serialized under `strict_tx_mutex`, shared owner-only ACL enforcement/verification on every write (failing closed on insecure pre-existing files), startup crash recovery exposing unresolved `INTENT` records, and full coverage across `approval_grant`, `session_rotate`, `session_refresh`, `safety_resume`, `set_blocklist`, and destructive/`launch`/approval-consuming `/act` batches. Defensive `pause`, `deny`, `revoke`, and `stop` remain available.
 - **Fail-Closed Privacy Redaction (P1):** Checked `try_list_windows()` (`EnumWindows`) suppresses and zeroizes frames on enumeration failure or stale masks (`> 250 ms`), returning HTTP `503` on `/observe` and exposing `privacy_healthy`, `privacy_errors`, `privacy_suppressed_frames`, and `privacy_mask_age_ms`.
@@ -89,7 +96,7 @@ Measured by `python benchmarks/bench_suite.py` (self-measured, not an independen
 
 ## Security Posture & Release Integrity Summary
 
-| Layer | Status in `v3.2.0` |
+| Layer | Status in `v3.2.1` |
 | :--- | :--- |
 | **Out-of-Band Admin Isolation** | `admin_token` is never stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` or `--print-admin-token`); owner-only ACLs verified before write and after atomic replace. |
 | **Durable WAL Strict Audit** | Two-phase `INTENT -> COMMITTED|FAILED` with `sync_data()`, owner-only ACL re-verification, crash recovery (`unresolved_audit_transactions`), and defensive bypass for `pause`/`deny`/`revoke`/`stop`. |

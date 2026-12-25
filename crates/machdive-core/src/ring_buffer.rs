@@ -76,6 +76,8 @@ pub struct FrameSlot {
     pub diff_ms: f32,
     pub processing_ms: f32,
     pub redacted_windows: usize,
+    /// Privacy policy epoch active when this frame was captured & redacted.
+    pub policy_epoch: u64,
     pub backend: String,
 }
 
@@ -222,6 +224,36 @@ impl VideoRingBuffer {
         redacted_windows: usize,
         backend: impl Into<String>,
     ) -> FrameSlot {
+        self.push_redacted_frame_with_epoch(
+            bgra,
+            width,
+            height,
+            origin_x,
+            origin_y,
+            capture_ms,
+            redact_ms,
+            redacted_windows,
+            0,
+            backend,
+        )
+    }
+
+    /// Pushes an already privacy-redacted BGRA frame tagged with its monitor origin and
+    /// active `policy_epoch`, enforcing the RAM budget and zeroizing evicted buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_redacted_frame_with_epoch(
+        &self,
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        capture_ms: f32,
+        redact_ms: f32,
+        redacted_windows: usize,
+        policy_epoch: u64,
+        backend: impl Into<String>,
+    ) -> FrameSlot {
         let t_diff = Instant::now();
         let grid = TileGrid::from_bgra(&bgra, width, height);
 
@@ -288,6 +320,7 @@ impl VideoRingBuffer {
                 diff_ms,
                 processing_ms: redact_ms + diff_ms,
                 redacted_windows,
+                policy_epoch,
                 backend: backend.into(),
             };
 
@@ -338,6 +371,18 @@ impl VideoRingBuffer {
         Some((slot, metrics))
     }
 
+    /// Returns the latest frame ONLY if it was captured under `expected_epoch`.
+    pub fn latest_for_epoch(&self, expected_epoch: u64) -> Option<(FrameSlot, MotionMetrics)> {
+        let inner = self.inner.read();
+        let slot = inner.frames.back()?.clone();
+        if slot.policy_epoch != expected_epoch {
+            return None;
+        }
+        let quiet_ms = inner.last_change_instant.elapsed().as_millis() as u64;
+        let metrics = self.build_metrics(&slot, quiet_ms, inner.fps_ema);
+        Some((slot, metrics))
+    }
+
     pub fn metrics_only(&self) -> Option<MotionMetrics> {
         self.latest().map(|(_, m)| m)
     }
@@ -358,6 +403,22 @@ impl VideoRingBuffer {
             .frames
             .iter()
             .filter(|f| f.timestamp_us >= cutoff)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns frames from the last `seconds` captured strictly under `expected_epoch`.
+    pub fn window_seconds_for_epoch(&self, seconds: f32, expected_epoch: u64) -> Vec<FrameSlot> {
+        let inner = self.inner.read();
+        let Some(latest) = inner.frames.back() else {
+            return Vec::new();
+        };
+        let span_us = (seconds.max(0.1) * 1_000_000.0) as u64;
+        let cutoff = latest.timestamp_us.saturating_sub(span_us);
+        inner
+            .frames
+            .iter()
+            .filter(|f| f.timestamp_us >= cutoff && f.policy_epoch == expected_epoch)
             .cloned()
             .collect()
     }

@@ -1,12 +1,14 @@
 ---
 name: machdive
 description: >
-  Operate any desktop application in real time with MachDive v3.0 Sentinel: a lazy, on-demand
+  Operate any desktop application in real time with MachDive v3.2.1 ("Sentinel Live"): a lazy, on-demand
   60 FPS Windows.Graphics.Capture (WGC) GPU video ring buffer with auto-idle stop (0% idle GPU &
   automatic border dismissal), low-level hardware ESC/mouse hooks, out-of-band human approvals,
-  ingress RAM privacy redaction (blocklist or allowlist mode), DeltaPatch & Foveal Delta Vision,
-  optical event timeline, single-shot visual reflexes (`machdive_reflex`), security audit log
-  (`machdive_audit`), live binary WebSocket video streaming, and atomic `ReflexBus` batches.
+  WAL strict-audit recovery & reconciliation, atomic `policy_epoch` privacy redaction (blocklist or
+  allowlist mode), DeltaPatch & Foveal Delta Vision, optical event timeline, single-shot visual
+  reflexes (`machdive_reflex`), security audit log (`machdive_audit`), unified typed/voice interaction
+  (`machdive_interact` with OpenAI Realtime GA & Gemini Live bridges), live binary WebSocket video
+  streaming, and atomic `ReflexBus` batches.
   Use whenever an AI agent needs to see, watch, stream, or control the desktop: click, drag,
   scroll, type/paste, react instantly to popups/animations, export fast H.264 MP4 clips, or manage
   windows. Triggers on: "control mouse", "control keyboard", "desktop automation", "computer use",
@@ -14,9 +16,9 @@ description: >
   "machdive", "visual reflex", "record screen clip", or any GUI task.
 ---
 
-# MachDive v3.0 ("Sentinel") — Hardened Live-Video Desktop Control
+# MachDive v3.2.1 ("Sentinel Live") — Hardened Live-Video & Voice Desktop Control
 
-MachDive v3.0 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback) with **experimental non-60-FPS capture on Linux (RAM stdout pipes) and macOS (private `0600` zero-wiped temp files)**. It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation, and provides **11 universal MCP tools**.
+MachDive v3.2.1 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback) with **experimental non-60-FPS capture on Linux (RAM stdout pipes) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (OpenAI Realtime GA & Gemini Live bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation, and provides **12 universal MCP tools**.
 
 ## Core Mental Model: The Live-Video Reactive Loop
 
@@ -46,8 +48,8 @@ MachDive v3.0 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Wind
 4. **Stream True Live Video (`/ws/live?frames=1` or `machdive_clip`)**
    - Connect to `ws://127.0.0.1:17420/ws/live?frames=1&fps=30&mode=delta` using `Authorization: Bearer <token>` or a single-use 30s ticket from `POST /auth/ws-ticket` (query-string `?token=` is rejected).
 
-## MCP Tools (11 Total — `stdio` & HTTP `/mcp`)
-- `machdive_status` — Capture state (`active`/`idle`), backend, FPS, ring depth/memory, `last_wake_ms`, `hardware_hooks_active`, `workstation_locked`, `privacy_mode`, role, TTL & safety state.
+## MCP Tools (12 Total — `stdio` & HTTP `/mcp`)
+- `machdive_status` — Capture state (`active`/`idle`), backend, FPS, ring depth/memory, `last_wake_ms`, `hardware_hooks_active`, `workstation_locked`, `privacy_mode`, `audit_degraded`, `unresolved_audit_transactions`, role, TTL & safety state.
 - `machdive_observe` — `delta_patch` | `foveal` | `filmstrip` | `annotated` | `full` | `telemetry_only`.
 - `machdive_events` — Live optical event timeline (`since_id`, `limit`).
 - `machdive_audit` — Structured security & control audit log (`since_id`, `limit`).
@@ -57,13 +59,15 @@ MachDive v3.0 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Wind
 - `machdive_clip` — Fast H.264 MP4 micro-clip from ingress-redacted RAM ring buffer.
 - `machdive_windows` — Cached displays, redacted windows, and optional UIA elements.
 - `machdive_hud` — Transparent click-through desktop overlay (`MachHUD`, excluded from capture via `WDA_EXCLUDEFROMCAPTURE`).
-- `machdive_safety` — Pause/status/add_blocklist (`resume` & `set_blocklist` require out-of-band `admin` or physical `Ctrl+Alt+Shift+R`).
+- `machdive_safety` — Pause/status/add_blocklist (`resume`, `set_blocklist`, `set_allowlist`, & `set_privacy_mode` require out-of-band `admin` or physical `Ctrl+Alt+Shift+R`; all policy mutations bump `policy_epoch` and atomically invalidate stale frames).
+- `machdive_interact` — Unified typed or voice conversational turn on the same session, RBAC (capped at `Operator` for voice), approval store (metadata-only responses; raw `type`/`paste` payloads redacted from `Observer`), and strict-audit engine.
 
 ## Security & Privacy Rules
 - `admin_token` is **never** stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` env var or `--print-admin-token`).
 - `allow_destructive` is removed from MCP schemas; `Operator` self-approval is rejected with `403`. Use out-of-band approval (`POST /approval/request` -> human `POST /approval/decide` or `machdive approve <id>`).
+- Strict Audit (`--strict-audit`) uses serialized write-ahead WAL transactions (`INTENT -> mutate -> COMMITTED|FAILED`), full startup recovery with monotonic IDs, and Admin-only reconciliation (`POST /audit/reconcile`).
 - Windows low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) distinguish physical `ESC` and `Ctrl+Alt+Shift+R` from synthetic `SendInput` (`MACHDIVE_INPUT_MAGIC`). Locked desktops fail closed.
-- Privacy masking supports expanded default blocklist (`27` keywords) and opt-in `--privacy-mode allowlist --privacy-allowlist "..."`, with `16 px` drag-safe padding.
+- Privacy masking supports expanded default blocklist (`27` keywords) and opt-in `--privacy-mode allowlist --privacy-allowlist "..."`, with `16 px` drag-safe padding and atomic `policy_epoch` invalidation across HTTP, WS, MJPEG, and clip endpoints.
 
 ## References
 - [references/architecture.md](references/architecture.md)

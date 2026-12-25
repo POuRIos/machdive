@@ -72,6 +72,7 @@ pub struct CachedImage {
     pub redacted_windows: usize,
     pub encode_ms: f32,
     pub processing_ms: f32,
+    pub policy_epoch: u64,
 }
 
 #[derive(Default)]
@@ -164,6 +165,8 @@ pub struct AppState {
     pub privacy_suppressed_frames: Arc<AtomicU64>,
     pub privacy_last_error: Arc<RwLock<Option<String>>>,
     pub privacy_mask_updated_ms: Arc<AtomicU64>,
+    pub privacy_transition_lock: Arc<parking_lot::Mutex<()>>,
+    pub privacy_publishing_paused: Arc<AtomicBool>,
     pub capture_active: Arc<AtomicBool>,
     pub capture_wanted: Arc<AtomicBool>,
     pub capture_state: Arc<RwLock<String>>,
@@ -403,6 +406,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         privacy_suppressed_frames: Arc::new(AtomicU64::new(0)),
         privacy_last_error: Arc::new(RwLock::new(None)),
         privacy_mask_updated_ms: Arc::new(AtomicU64::new(session::now_epoch_ms())),
+        privacy_transition_lock: Arc::new(parking_lot::Mutex::new(())),
+        privacy_publishing_paused: Arc::new(AtomicBool::new(false)),
         capture_active: Arc::new(AtomicBool::new(has_initial_cap)),
         capture_wanted: Arc::new(AtomicBool::new(has_initial_cap)),
         capture_state: Arc::new(RwLock::new(
@@ -450,7 +455,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                     origin_y,
                     &windows_init,
                 );
-                state.ring.push_redacted_frame_at(
+                state.ring.push_redacted_frame_with_epoch(
                     bgra,
                     width,
                     height,
@@ -459,6 +464,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                     cap_ms,
                     t_red.elapsed().as_secs_f32() * 1000.0,
                     rc,
+                    state.safety.policy_epoch(),
                     backend,
                 );
                 break;
@@ -478,6 +484,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .route("/session/revoke", post(handlers::handle_session_revoke))
         .route("/status", get(handlers::handle_status))
         .route("/audit", get(handlers::handle_audit))
+        .route("/audit/reconcile", post(handlers::handle_audit_reconcile))
         .route("/approval/request", post(handlers::handle_approval_request))
         .route("/approval/pending", get(handlers::handle_approval_pending))
         .route("/approval/decide", post(handlers::handle_approval_decide))
@@ -500,6 +507,12 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .route("/conversation", get(handlers::handle_conversation))
         .route("/voice/status", get(handlers::handle_voice_status))
         .route("/voice/config", post(handlers::handle_voice_config))
+        .route("/voice/turn", post(handlers::handle_voice_turn))
+        .route("/voice/tool-call", post(handlers::handle_voice_tool_call))
+        .route(
+            "/voice/provider/ephemeral",
+            post(handlers::handle_voice_provider_ephemeral),
+        )
         .route("/mcp", post(handlers::handle_http_mcp))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(

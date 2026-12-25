@@ -60,12 +60,12 @@ jobs:
         env:
           MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
         run: python -m unittest tests/test_security_and_reliability.py -v
-      - name: Run native Windows SDK, WebSocket, MCP, and clip tests
+      - name: Run native Windows SDK, WebSocket, MCP, voice provider, and clip tests
         if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
           MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
-        run: python -m unittest tests/test_python_sdk.py -v
+        run: python -m unittest tests/test_python_sdk.py tests/test_voice_providers.py -v
 
   python-and-integrity:
     strategy:

@@ -491,11 +491,81 @@ class MachDiveClient:
     def hud(self, action: str, **kwargs: Any) -> Dict[str, Any]:
         return self._request("POST", "/hud", {"action": action, **kwargs})
 
-    def safety(self, action: str, blocklist: Optional[List[str]] = None) -> Dict[str, Any]:
+    def safety(
+        self,
+        action: str = "status",
+        blocklist: Optional[List[str]] = None,
+        allowlist: Optional[List[str]] = None,
+        privacy_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"action": action}
         if blocklist is not None:
             payload["blocklist"] = blocklist
+        if allowlist is not None:
+            payload["allowlist"] = allowlist
+        if privacy_mode is not None:
+            payload["privacy_mode"] = privacy_mode
         return self._request("POST", "/safety", payload)
+
+    def reconcile_audit(
+        self,
+        tx_id: str,
+        confirmed_outcome: str,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Admin-only explicit reconciliation of an unresolved strict-audit WAL transaction."""
+        return self._request(
+            "POST",
+            "/audit/reconcile",
+            {"tx_id": tx_id, "confirmed_outcome": confirmed_outcome, "note": note},
+        )
+
+    def voice_tool_call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Executes a validated voice provider tool call through MachDive's Operator-capped router."""
+        return self._request(
+            "POST",
+            "/voice/tool-call",
+            {"name": name, "arguments": arguments or {}},
+        )
+
+    def record_voice_turn(
+        self,
+        speaker: str,
+        text: str,
+        mode: str = "voice",
+        intent: Optional[str] = None,
+        requires_approval: bool = False,
+        approval_request_id: Optional[str] = None,
+        executed_steps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Records a provider-transcribed turn into MachDive's unified ConversationStore."""
+        payload: Dict[str, Any] = {
+            "speaker": speaker,
+            "mode": mode,
+            "text": text,
+            "requires_approval": requires_approval,
+        }
+        if intent is not None:
+            payload["intent"] = intent
+        if approval_request_id is not None:
+            payload["approval_request_id"] = approval_request_id
+        if executed_steps is not None:
+            payload["executed_steps"] = executed_steps
+        return self._request("POST", "/voice/turn", payload)
+
+    def create_provider_ephemeral(
+        self,
+        provider: str,
+        model: Optional[str] = None,
+        voice: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mints a short-lived ephemeral token for OpenAI Realtime GA or Gemini Live."""
+        payload: Dict[str, Any] = {"provider": provider}
+        if model is not None:
+            payload["model"] = model
+        if voice is not None:
+            payload["voice"] = voice
+        return self._request("POST", "/voice/provider/ephemeral", payload)
 
     def interact(
         self,

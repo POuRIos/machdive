@@ -7,6 +7,7 @@ fail-closed privacy redaction, strict audit WAL, and instant barge-in safety con
 
 from __future__ import annotations
 
+import base64
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from .client import MachDiveClient
+
+# Fixed PowerShell script passed via -EncodedCommand; untrusted speech text is fed strictly
+# over UTF-8 stdin so quotes, smart quotes, semicolons, and subexpressions can never execute.
+_PS_SPEAK_SCRIPT = (
+    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+    "$t = [Console]::In.ReadToEnd(); "
+    "if ($t) { Add-Type -AssemblyName System.Speech; "
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    "$s.Speak($t) }"
+)
+_PS_SPEAK_ENCODED = base64.b64encode(_PS_SPEAK_SCRIPT.encode("utf-16le")).decode("ascii")
 
 
 class TTSBackend:
@@ -37,21 +49,27 @@ class TTSBackend:
             return True
         if not self.available:
             return False
-        escaped = clean.replace("'", "''")
-        ps_cmd = (
-            "Add-Type -AssemblyName System.Speech; "
-            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            f"$s.Speak('{escaped}')"
-        )
         creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with self._lock:
-            self._proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", _PS_SPEAK_ENCODED],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=creation,
             )
-            proc = self._proc
+            self._proc = proc
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(clean.encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
         if not async_play and proc is not None:
             proc.wait(timeout=30)
         return True

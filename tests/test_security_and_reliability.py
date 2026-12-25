@@ -684,16 +684,41 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 st = obs_client.status()
                 self.assertTrue(st["strict_audit"])
                 self.assertTrue(st["audit_wal_active"])
-                self.assertFalse(st["audit_degraded"])
+                # v3.2.1 P0: recovered unresolved INTENT MUST immediately set audit_degraded=True
+                self.assertTrue(st["audit_degraded"])
                 self.assertTrue(
                     any(u["tx_id"] == "tx-crash-recovery-001" for u in st["unresolved_audit_transactions"]),
                     "Expected startup crash recovery to expose unresolved INTENT transaction",
                 )
 
-                # Healthy strict WAL write succeeds & persists INTENT + COMMITTED
+                # Sensitive operations (HTTP AND MCP) MUST be blocked until unresolved tx is reconciled!
+                code, _ = req_port("POST", "/safety", adm_tok, {"action": "set_blocklist", "blocklist": ["1password"]})
+                self.assertEqual(code, 503)
+                code, mcp_res = req_port(
+                    "POST",
+                    "/mcp",
+                    op_tok,
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "machdive_safety", "arguments": {"action": "add_blocklist", "blocklist": ["secretapp"]}}},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(mcp_res["result"].get("isError"), "MCP add_blocklist must fail closed while WAL degraded")
+
+                # Admin explicitly reconciles the recovered transaction -> WAL becomes healthy
+                code, rec_res = req_port(
+                    "POST",
+                    "/audit/reconcile",
+                    adm_tok,
+                    {"tx_id": "tx-crash-recovery-001", "confirmed_outcome": "unknown_acknowledged", "note": "reviewed in test_18"},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(rec_res["ok"])
+                self.assertFalse(obs_client.status()["audit_degraded"])
+
+                # Healthy strict WAL write now succeeds & persists INTENT + COMMITTED
                 code, _ = req_port("POST", "/safety", adm_tok, {"action": "set_blocklist", "blocklist": ["1password"]})
                 self.assertEqual(code, 200)
                 wal_lines = [json.loads(line) for line in wal_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertTrue(any(e.get("tx_phase") == "reconciled" and e.get("tx_id") == "tx-crash-recovery-001" for e in wal_lines))
                 self.assertTrue(any(e.get("outcome") == "set_blocklist" and e.get("tx_phase") == "intent" for e in wal_lines))
                 self.assertTrue(any(e.get("outcome") == "set_blocklist:committed" and e.get("tx_phase") == "committed" for e in wal_lines))
 
@@ -797,8 +822,25 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         # Clean up pending approval request
         self.admin.decide_approval(req_id, approve=False)
 
-        # Voice emergency pause engages pause immediately & admin resumes
-        r_pause = self.op.interact("pause", mode="voice")
+        # v3.2.1: Voice input-injecting commands (type/paste/press) MUST route to human approval
+        r_type = self.op.interact("type supersecret123", mode="voice")
+        self.assertTrue(r_type["ok"])
+        self.assertTrue(r_type["requires_approval"])
+        self.assertNotIn("supersecret123", json.dumps(r_type))
+        self.admin.decide_approval(r_type["approval_request"]["request_id"], approve=False)
+
+        # v3.2.1: Observer GET /conversation MUST NEVER see raw typed/pasted secrets
+        conv_after = self.obs.conversation(since_id=0, limit=50)
+        self.assertNotIn("supersecret123", json.dumps(conv_after))
+
+        # v3.2.1: Bare "stop" in voice mode must NOT pause (prevents ambient-audio DoS)
+        r_bare_stop = self.op.interact("stop", mode="voice")
+        self.assertTrue(r_bare_stop["ok"])
+        self.assertNotEqual(r_bare_stop["voice_state"], "paused")
+        self.assertFalse(self.obs.status()["safety"]["manual_pause"])
+
+        # Explicit multi-word emergency pause in voice mode engages pause immediately & admin resumes
+        r_pause = self.op.interact("emergency stop", mode="voice")
         self.assertTrue(r_pause["ok"])
         self.assertEqual(r_pause["voice_state"], "paused")
         self.assertTrue(self.obs.status()["safety"]["manual_pause"])
@@ -832,6 +874,43 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 self.assertEqual(barge.get("type"), "barge_in")
 
         asyncio.run(_check_ws_voice())
+
+    def test_20_atomic_privacy_policy_transition_invalidates_frames(self) -> None:
+        # Capture an initial frame so ring & caches are warm
+        obs1 = self.obs.observe(mode="delta_patch")
+        self.assertTrue(obs1["ok"])
+        seq_before = obs1["frame_seq"]
+
+        # Transition privacy policy via add_blocklist -> bumps policy_epoch and purges ring/cache immediately
+        res_add = self.op.safety("add_blocklist", blocklist=["machdive_ephemeral_test_kw"])
+        self.assertTrue(res_add["ok"])
+        ep1 = res_add["policy_epoch"]
+        self.assertGreaterEqual(ep1, 2)
+
+        # Subsequent observation MUST be captured under the new policy epoch (newer seq than purged frame)
+        deadline = time.monotonic() + 4.0
+        obs2 = None
+        while time.monotonic() < deadline:
+            try:
+                obs2 = self.obs.observe(mode="telemetry_only")
+                if obs2.get("ok"):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.05)
+        self.assertIsNotNone(obs2, "Capture did not recover after atomic privacy policy transition")
+        assert obs2 is not None
+        self.assertGreater(obs2["frame_seq"], seq_before)
+
+        # Switch privacy mode to allowlist and back via Admin
+        res_mode = self.admin.safety("set_privacy_mode", privacy_mode="allowlist")
+        self.assertTrue(res_mode["ok"])
+        ep2 = res_mode["policy_epoch"]
+        self.assertGreater(ep2, ep1)
+
+        res_back = self.admin.safety("set_privacy_mode", privacy_mode="blocklist")
+        self.assertTrue(res_back["ok"])
+        self.assertGreater(res_back["policy_epoch"], ep2)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ use crate::security::Role;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const PRIVACY_MASK_PAD_PX: i32 = 16;
@@ -78,6 +78,7 @@ pub struct SafetyGuard {
     hardware_hooks_degraded: AtomicBool,
     workstation_locked: AtomicBool,
     audit_degraded: AtomicBool,
+    policy_epoch: AtomicU64,
     inner: RwLock<SafetyInner>,
 }
 
@@ -136,6 +137,7 @@ impl SafetyGuard {
             hardware_hooks_degraded: AtomicBool::new(false),
             workstation_locked: AtomicBool::new(false),
             audit_degraded: AtomicBool::new(false),
+            policy_epoch: AtomicU64::new(1),
             inner: RwLock::new(SafetyInner {
                 paused_by_human: false,
                 manual_pause: false,
@@ -156,6 +158,16 @@ impl SafetyGuard {
 
     pub fn privacy_mode(&self) -> PrivacyMode {
         self.inner.read().privacy_mode
+    }
+
+    /// Monotonically increasing epoch bumped on every privacy policy transition.
+    /// Consumers reject frames stamped with any older epoch.
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_policy_epoch(&self) -> u64 {
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn set_hardware_hooks_active(&self, active: bool) {
@@ -268,11 +280,17 @@ impl SafetyGuard {
     /// Append-only privacy blocklist update (safe for Operator and Admin).
     pub fn add_blocklist(&self, extra: Vec<String>) {
         let mut inner = self.inner.write();
+        let mut changed = false;
         for kw in extra {
             let norm = kw.trim().to_lowercase();
             if !norm.is_empty() && !inner.privacy_blocklist.contains(&norm) {
                 inner.privacy_blocklist.push(norm);
+                changed = true;
             }
+        }
+        if changed {
+            inner.recent_masks.clear();
+            self.policy_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -289,11 +307,42 @@ impl SafetyGuard {
     }
 
     pub fn update_blocklist(&self, list: Vec<String>) {
-        self.inner.write().privacy_blocklist = list
+        let mut inner = self.inner.write();
+        inner.privacy_blocklist = list
             .into_iter()
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        inner.recent_masks.clear();
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Replaces the privacy allowlist and bumps `policy_epoch` — restricted to `Role::Admin`.
+    pub fn set_allowlist_with_role(&self, list: Vec<String>, role: Role) -> Result<(), String> {
+        if !role.satisfies(Role::Admin) {
+            return Err("Replacing privacy_allowlist requires admin role".to_string());
+        }
+        let mut inner = self.inner.write();
+        inner.privacy_allowlist = list
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        inner.recent_masks.clear();
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Switches privacy mode (`blocklist` / `allowlist`) and bumps `policy_epoch` — restricted to `Role::Admin`.
+    pub fn set_privacy_mode_with_role(&self, mode: PrivacyMode, role: Role) -> Result<(), String> {
+        if !role.satisfies(Role::Admin) {
+            return Err("Changing privacy_mode requires admin role".to_string());
+        }
+        let mut inner = self.inner.write();
+        inner.privacy_mode = mode;
+        inner.recent_masks.clear();
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     pub fn state(&self) -> SafetyState {

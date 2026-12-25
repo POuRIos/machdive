@@ -188,18 +188,26 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "machdive_safety",
-                "description": "Inspect, pause, or resume MachDive human-takeover safety state (resume and full set_blocklist require admin role; operators may pause or use add_blocklist).",
+                "description": "Inspect, pause, resume, or update MachDive privacy policy atomically under WAL strict audit (resume, set_blocklist, set_allowlist, and set_privacy_mode require admin role; operators may pause or add_blocklist).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["status", "pause", "resume", "add_blocklist", "set_blocklist"]
+                            "enum": ["status", "pause", "resume", "add_blocklist", "set_blocklist", "set_allowlist", "set_privacy_mode"]
                         },
                         "blocklist": {
                             "type": "array",
                             "items": { "type": "string" }
+                        },
+                        "allowlist": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "privacy_mode": {
+                            "type": "string",
+                            "enum": ["blocklist", "allowlist"]
                         }
                     }
                 }
