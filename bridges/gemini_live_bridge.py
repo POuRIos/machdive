@@ -1,18 +1,16 @@
-"""Google Gemini Live (`BidiGenerateContent`) bidirectional audio & vision bridge for MachDive v3.2.1.
+"""Google Gemini Live (`BidiGenerateContent`) bidirectional audio & vision bridge for MachDive v3.2.2.
 
 Protocol summary:
 - Endpoint: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
 - Auth: `x-goog-api-key: <GEMINI_API_KEY>` WebSocket header (NEVER `?key=...` in the URL!)
-  For browser clients, Sentinel Cockpit mints short-lived ephemeral tokens via
-  `POST /voice/provider/ephemeral` and connects with the ephemeral token endpoint.
-- Default model: `models/gemini-2.5-flash-native-audio-preview-12-2025`
-- Audio & video streaming: `realtimeInput.audio` (`audio/pcm;rate=16000`) &
-  `realtimeInput.video` (`image/jpeg`) — replacing deprecated `mediaChunks`.
-- Output audio: `serverContent.modelTurn.parts[].inlineData` (`audio/pcm;rate=24000`)
-- Barge-in: immediately flushes output audio on `serverContent.interrupted === true`
-- Tool calls: `toolCall.functionCalls[]` -> MachDive `/voice/tool-call` ->
-  `toolResponse.functionResponses[]` (`{ id, name, response }`)
-- Unified history: syncs `inputTranscription` & `outputTranscription` via `POST /voice/turn`.
+- Input audio: `realtimeInput.audio` (`audio/pcm;rate=16000`) — never deprecated `mediaChunks`
+- Output audio: `serverContent.modelTurn.parts[].inlineData` (parses actual `rate=` from `mimeType`
+  and routes/resamples to real speaker playback!)
+- Barge-in: immediately flushes output playback on `serverContent.interrupted === true`
+- Non-blocking tool calls: `AsyncToolDispatcher` (dedup via `call_id`, bounded concurrency, deadline)
+- Tool cancellation: `toolCallCancellation` cancels in-flight dispatch & checks committed state
+- Non-blocking transcript persistence: `AsyncTranscriptWriter` with redacted error telemetry
+- Stream staleness safeguard: rejects stale / privacy-suppressed `/ws/live` binary frames
 """
 
 from __future__ import annotations
@@ -21,6 +19,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -30,9 +29,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from machdive import MachDiveClient  # noqa: E402
 from provider_common import (  # noqa: E402
+    AsyncToolDispatcher,
+    AsyncTranscriptWriter,
     AudioBridgeIO,
+    BridgeHealth,
     FFmpegAudioIO,
-    dispatch_validated_tool_call,
     get_gemini_live_function_declarations,
     redact_secrets,
 )
@@ -43,9 +44,22 @@ GEMINI_LIVE_WS = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
+_RATE_RE = re.compile(r"rate\s*=\s*(\d+)", re.IGNORECASE)
+
+
+def _parse_audio_rate(mime_type: str, default_rate: int = 24000) -> int:
+    m = _RATE_RE.search(mime_type or "")
+    if not m:
+        return default_rate
+    try:
+        rate = int(m.group(1))
+        return rate if 8000 <= rate <= 96000 else default_rate
+    except ValueError:
+        return default_rate
+
 
 class GeminiLiveBridge:
-    """Modern Gemini Live bidirectional native-audio & vision bridge with validated tools."""
+    """Modern Gemini Live bidirectional native-audio & vision bridge with real speaker playback."""
 
     def __init__(
         self,
@@ -57,23 +71,41 @@ class GeminiLiveBridge:
         audio_io: Optional[AudioBridgeIO] = None,
         fps: int = 4,
         mode: str = "delta",
+        transcript_policy: str = "best_effort",
     ) -> None:
         if not api_key or not api_key.strip():
             raise ValueError("GEMINI_API_KEY must be provided")
         self._api_key = api_key.strip()
-        self.model = model.strip() or DEFAULT_GEMINI_LIVE_MODEL
-        self.voice_name = voice_name.strip() or "Aoede"
+        self.model = model.strip() if model else ""
+        if not self.model:
+            raise ValueError("Gemini Live model name must be non-empty")
+        self.voice_name = voice_name.strip() if voice_name else ""
+        if not self.voice_name:
+            raise ValueError("Gemini Live voice name must be non-empty")
         # NEVER append ?key=... to ws_url! Credentials travel strictly in request headers.
         self.ws_url = (ws_url or os.environ.get("GEMINI_LIVE_URL") or GEMINI_LIVE_WS).strip()
         self.client = client or MachDiveClient(role="operator")
-        self.audio_io = audio_io or FFmpegAudioIO(input_rate=16000, chunk_bytes=3200)
+        self.audio_io = audio_io or FFmpegAudioIO(input_rate=16000, output_rate=24000, chunk_bytes=3200)
         self.fps = max(1, min(10, fps))
         self.mode = mode
+        self.health = BridgeHealth(provider="gemini_live", secrets=(self._api_key,))
+        self.dispatcher = AsyncToolDispatcher(self.client, self.health)
+        self.transcripts = AsyncTranscriptWriter(self.client, self.health, policy=transcript_policy)
         self._ws: Any = None
+        self._ws_send_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._stopped = False
+
+    def health_snapshot(self) -> Dict[str, Any]:
+        return self.health.snapshot(self.audio_io.health())
 
     def auth_headers(self) -> Dict[str, str]:
         return {"x-goog-api-key": self._api_key}
+
+    async def _ws_send_json(self, ws: Any, payload: Dict[str, Any]) -> None:
+        raw = json.dumps(payload)
+        async with self._ws_send_lock:
+            await ws.send(raw)
 
     def build_setup_payload(self, instruction: Optional[str] = None) -> Dict[str, Any]:
         return {
@@ -101,7 +133,7 @@ class GeminiLiveBridge:
                         {
                             "text": instruction
                             or (
-                                "You are MachDive Sentinel Live, a real-time desktop voice assistant. "
+                                "You are MachDive Sentinel Velocity, a real-time desktop voice assistant. "
                                 "Use the declared MachDive tools to observe and interact with the desktop. "
                                 "Never attempt to bypass human approvals or safety controls."
                             )
@@ -114,25 +146,36 @@ class GeminiLiveBridge:
     async def interrupt(self) -> None:
         self.audio_io.flush_output()
 
-    def _safe_record_turn(self, speaker: str, text: str, intent: Optional[str] = None) -> None:
-        if not text or not text.strip():
-            return
-        try:
-            self.client.record_voice_turn(speaker=speaker, text=text.strip(), mode="voice", intent=intent)
-        except Exception:
-            pass
+    async def _dispatch_batch_and_reply(self, ws: Any, function_calls: List[Dict[str, Any]]) -> None:
+        async def _one(fc: Dict[str, Any]) -> Dict[str, Any]:
+            call_id = str(fc.get("id", ""))
+            name = str(fc.get("name", ""))
+            args = fc.get("args", {})
+            result = await self.dispatcher.dispatch(name, args, call_id=call_id)
+            return {"id": call_id, "name": name, "response": result}
+
+        responses = list(await asyncio.gather(*(_one(fc) for fc in function_calls)))
+        if responses:
+            try:
+                await self._ws_send_json(ws, {"toolResponse": {"functionResponses": responses}})
+            except Exception as exc:
+                self.health.set_error(exc)
 
     async def _handle_server_message(self, ws: Any, data: Dict[str, Any]) -> None:
+        if "setupComplete" in data:
+            self.health.provider_ready = True
+            self.health.provider_state = "ready"
+
         sc = data.get("serverContent")
         if isinstance(sc, dict):
             if sc.get("interrupted"):
                 self.audio_io.flush_output()
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
-                self._safe_record_turn("user", str(in_tr["text"]), intent="provider_transcription")
+                self.transcripts.enqueue("user", str(in_tr["text"]), intent="provider_transcription")
             out_tr = sc.get("outputTranscription")
             if isinstance(out_tr, dict) and out_tr.get("text"):
-                self._safe_record_turn("assistant", str(out_tr["text"]), intent="provider_reply")
+                self.transcripts.enqueue("assistant", str(out_tr["text"]), intent="provider_reply")
             model_turn = sc.get("modelTurn")
             if isinstance(model_turn, dict):
                 for part in model_turn.get("parts", []):
@@ -140,35 +183,36 @@ class GeminiLiveBridge:
                     if isinstance(inline, dict) and inline.get("data"):
                         mime = str(inline.get("mimeType", "")).lower()
                         if mime.startswith("audio/"):
-                            await self.audio_io.write_output_chunk(base64.b64decode(inline["data"]))
+                            rate = _parse_audio_rate(mime, default_rate=24000)
+                            await self.audio_io.write_output_chunk(
+                                base64.b64decode(inline["data"]),
+                                sample_rate=rate,
+                            )
 
         tool_call = data.get("toolCall")
         if isinstance(tool_call, dict):
-            responses: List[Dict[str, Any]] = []
-            for fc in tool_call.get("functionCalls", []):
-                call_id = str(fc.get("id", ""))
-                name = str(fc.get("name", ""))
-                args = fc.get("args", {})
-                result = dispatch_validated_tool_call(
-                    self.client,
-                    name,
-                    args if isinstance(args, dict) else {},
-                )
-                responses.append(
-                    {
-                        "id": call_id,
-                        "name": name,
-                        "response": result,
-                    }
-                )
-            if responses:
-                await ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
+            fcs = tool_call.get("functionCalls", [])
+            if isinstance(fcs, list) and fcs:
+                task = asyncio.create_task(self._dispatch_batch_and_reply(ws, fcs))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
 
-        if "toolCallCancellation" in data:
+        cancel_ev = data.get("toolCallCancellation")
+        if isinstance(cancel_ev, dict):
+            self.audio_io.flush_output()
+            ids = cancel_ev.get("ids", [])
+            if isinstance(ids, list):
+                for cid in ids:
+                    if isinstance(cid, str) and cid:
+                        t = asyncio.create_task(self.dispatcher.cancel_call(cid))
+                        self._bg_tasks.add(t)
+                        t.add_done_callback(self._bg_tasks.discard)
+        elif "toolCallCancellation" in data:
             self.audio_io.flush_output()
 
         if "error" in data:
             safe_err = redact_secrets(json.dumps(data["error"]), [self._api_key])
+            self.health.set_error(safe_err, cls_name="ProviderError")
             print(json.dumps({"bridge": "gemini_live", "event": "error", "detail": safe_err}))
 
     async def run(self, goal: Optional[str] = None, enable_video: bool = True) -> None:
@@ -177,10 +221,13 @@ class GeminiLiveBridge:
         frame_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
         tasks: list[asyncio.Task[Any]] = []
         self._stopped = False
+        self.health.provider_state = "connecting"
+        self.transcripts.start()
 
         async def local_video_reader() -> None:
             delay = 1.0
             local_ws_url = self.client.ws_live_url(frames=True, fps=self.fps, mode=self.mode)
+            last_tel: Dict[str, Any] = {}
             while not self._stopped:
                 try:
                     async with websockets.connect(
@@ -192,7 +239,26 @@ class GeminiLiveBridge:
                         async for msg in md_ws:
                             if self._stopped:
                                 break
+                            if isinstance(msg, str):
+                                try:
+                                    tel = json.loads(msg)
+                                except Exception:
+                                    continue
+                                if tel.get("type") == "telemetry":
+                                    last_tel = tel
+                                    self.health.video_last_epoch = tel.get("policy_epoch")
+                                    self.health.video_privacy_healthy = bool(tel.get("privacy_healthy", True))
+                                continue
                             if isinstance(msg, bytes):
+                                # Safeguard (F-12): never forward stale or privacy-suppressed pixels.
+                                if last_tel and (
+                                    last_tel.get("stale")
+                                    or not last_tel.get("privacy_healthy", True)
+                                    or not last_tel.get("frame_available", True)
+                                ):
+                                    self.health.video_stale_rejected += 1
+                                    continue
+                                self.health.video_frames_accepted += 1
                                 if frame_queue.full():
                                     try:
                                         frame_queue.get_nowait()
@@ -202,7 +268,9 @@ class GeminiLiveBridge:
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
+                    self.health.reconnect_count += 1
                     safe_err = redact_secrets(str(exc), [self._api_key])
+                    self.health.set_error(safe_err)
                     print(json.dumps({"bridge": "gemini_live", "event": "video_reconnect", "error": safe_err}))
                     await asyncio.sleep(delay)
                     delay = min(delay * 2.0, 10.0)
@@ -214,19 +282,19 @@ class GeminiLiveBridge:
                 max_size=8 * 1024 * 1024,
             ) as gem_ws:
                 self._ws = gem_ws
-                await gem_ws.send(json.dumps(self.build_setup_payload()))
+                self.health.provider_state = "connected"
+                await self._ws_send_json(gem_ws, self.build_setup_payload())
 
                 if goal and goal.strip():
-                    self._safe_record_turn("user", goal.strip(), intent="goal")
-                    await gem_ws.send(
-                        json.dumps(
-                            {
-                                "clientContent": {
-                                    "turns": [{"role": "user", "parts": [{"text": goal.strip()}]}],
-                                    "turnComplete": True,
-                                }
+                    self.transcripts.enqueue("user", goal.strip(), intent="goal")
+                    await self._ws_send_json(
+                        gem_ws,
+                        {
+                            "clientContent": {
+                                "turns": [{"role": "user", "parts": [{"text": goal.strip()}]}],
+                                "turnComplete": True,
                             }
-                        )
+                        },
                     )
 
                 async def pump_audio() -> None:
@@ -238,33 +306,31 @@ class GeminiLiveBridge:
                             await asyncio.sleep(0.02)
                             continue
                         if chunk:
-                            await gem_ws.send(
-                                json.dumps(
-                                    {
-                                        "realtimeInput": {
-                                            "audio": {
-                                                "mimeType": "audio/pcm;rate=16000",
-                                                "data": base64.b64encode(chunk).decode("ascii"),
-                                            }
+                            await self._ws_send_json(
+                                gem_ws,
+                                {
+                                    "realtimeInput": {
+                                        "audio": {
+                                            "mimeType": "audio/pcm;rate=16000",
+                                            "data": base64.b64encode(chunk).decode("ascii"),
                                         }
                                     }
-                                )
+                                },
                             )
 
                 async def pump_video() -> None:
                     while not self._stopped:
                         msg = await frame_queue.get()
-                        await gem_ws.send(
-                            json.dumps(
-                                {
-                                    "realtimeInput": {
-                                        "video": {
-                                            "mimeType": "image/jpeg",
-                                            "data": base64.b64encode(msg).decode("ascii"),
-                                        }
+                        await self._ws_send_json(
+                            gem_ws,
+                            {
+                                "realtimeInput": {
+                                    "video": {
+                                        "mimeType": "image/jpeg",
+                                        "data": base64.b64encode(msg).decode("ascii"),
                                     }
                                 }
-                            )
+                            },
                         )
 
                 async def recv_loop() -> None:
@@ -292,9 +358,15 @@ class GeminiLiveBridge:
         finally:
             self._stopped = True
             self._ws = None
+            self.health.provider_state = "closed"
+            self.health.provider_ready = False
             for t in tasks:
                 if not t.done():
                     t.cancel()
+            if self._bg_tasks:
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            await self.dispatcher.close()
+            await self.transcripts.flush_and_close()
             await self.audio_io.close()
 
 

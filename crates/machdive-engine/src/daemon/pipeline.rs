@@ -3,7 +3,8 @@ use crate::daemon::AppState;
 use crate::platform::{create_capture_backend_with_options, CaptureBackend, CaptureOutcome};
 use machdive_core::audit::AuditCategory;
 use machdive_core::compositor::{
-    apply_allowlist_mask_in_frame, apply_privacy_masks_in_frame, render_observation,
+    apply_allowlist_mask_in_frame, apply_privacy_masks_in_frame, encode_bgra_scaled_jpeg_parallel,
+    render_observation,
 };
 use machdive_core::events::VisualEventKind;
 use machdive_core::protocol::{DisplayInfo, ImageFormat, MotionState, ObserveMode, WindowInfo};
@@ -12,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const OBSERVE_WARM_WINDOW_MS: u64 = 5000;
+pub const OBSERVE_WARM_WINDOW_MS: u64 = 30_000;
 
 /// Applies active privacy policy (`blocklist` drag-padded masks or `allowlist` outside mask)
 /// directly to captured BGRA pixels in RAM BEFORE ring-buffer insertion, translating global
@@ -54,6 +55,40 @@ pub fn get_cached_windows(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo
         let fresh = cache
             .updated_at
             .map(|t| t.elapsed() < Duration::from_millis(33))
+            .unwrap_or(false);
+        if fresh && cache.fg_hwnd == fg_now && !cache.displays.is_empty() {
+            return (cache.displays.clone(), cache.windows.clone());
+        }
+    }
+    refresh_window_cache(state)
+}
+
+/// Fast metadata-only foreground window lookup (avoids cloning all displays/windows on `/observe`).
+/// Does NOT relax ingress pixel redaction's strict 60 ms / 250 ms fail-closed window cache boundary.
+pub fn get_cached_foreground_window(state: &AppState) -> Option<WindowInfo> {
+    let fg_now = state.a11y.foreground_hwnd_id();
+    {
+        let cache = state.window_cache.read();
+        let fresh = cache
+            .updated_at
+            .map(|t| t.elapsed() < Duration::from_millis(120))
+            .unwrap_or(false);
+        if fresh && cache.fg_hwnd == fg_now && !cache.windows.is_empty() {
+            return cache.windows.iter().find(|w| w.is_foreground).cloned();
+        }
+    }
+    let (_, wins) = refresh_window_cache(state);
+    wins.into_iter().find(|w| w.is_foreground)
+}
+
+/// Fast metadata-only window list for conversational/UI endpoints (150 ms TTL when focus unchanged).
+pub fn get_cached_windows_for_metadata(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
+    let fg_now = state.a11y.foreground_hwnd_id();
+    {
+        let cache = state.window_cache.read();
+        let fresh = cache
+            .updated_at
+            .map(|t| t.elapsed() < Duration::from_millis(150))
             .unwrap_or(false);
         if fresh && cache.fg_hwnd == fg_now && !cache.displays.is_empty() {
             return (cache.displays.clone(), cache.windows.clone());
@@ -159,6 +194,8 @@ where
                 .store(false, Ordering::Release);
             state.frame_notify.notify_waiters();
             state.stream_notify.notify_waiters();
+            state.observe_wake.1.notify_all();
+            state.stream_wake.1.notify_all();
             Ok(new_epoch)
         }
         Err(err) => {
@@ -195,7 +232,7 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
             return;
         }
     };
-    for _ in 0..8 {
+    for _ in 0..16 {
         let t0 = Instant::now();
         if let Ok(CaptureOutcome::Frame {
             width,
@@ -232,9 +269,11 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
                 backend,
             );
             state.frame_notify.notify_waiters();
+            state.observe_wake.1.notify_all();
+            state.stream_wake.1.notify_all();
             return;
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -423,14 +462,14 @@ pub fn spawn_background_threads(
                             .wgc_border_hidden
                             .store(cap.wgc_border_hidden(), Ordering::Release);
 
-                        // Refresh window cache synchronously if focus changed, topology shifted, or > 33 ms stale.
+                        // Refresh window cache synchronously if focus changed, topology shifted, or > 60 ms stale.
                         let fg_now = st_cap.a11y.foreground_hwnd_id();
                         let cache_stale = topo_changed || {
                             let wc = st_cap.window_cache.read();
                             wc.fg_hwnd != fg_now
                                 || wc
                                     .updated_at
-                                    .map(|u| u.elapsed() > Duration::from_millis(33))
+                                    .map(|u| u.elapsed() > Duration::from_millis(60))
                                     .unwrap_or(true)
                         };
                         let windows = if cache_stale {
@@ -555,6 +594,17 @@ pub fn spawn_background_threads(
                         }
 
                         st_cap.frame_notify.notify_waiters();
+                        if st_cap.ws_stream_subscribers.load(Ordering::Relaxed) > 0
+                            || st_cap.ws_delta_subscribers.load(Ordering::Relaxed) > 0
+                        {
+                            st_cap.stream_wake.1.notify_all();
+                        }
+                        let obs_hot = now_epoch_ms()
+                            .saturating_sub(st_cap.last_observe_ms.load(Ordering::Relaxed))
+                            <= OBSERVE_WARM_WINDOW_MS;
+                        if obs_hot {
+                            st_cap.observe_wake.1.notify_all();
+                        }
                     }
                     Ok(CaptureOutcome::Unchanged) => {
                         st_cap.capture_healthy.store(true, Ordering::Release);
@@ -600,7 +650,7 @@ pub fn spawn_background_threads(
                     last_cleanup = Instant::now();
                 }
                 let sleep_ms = if st_win.capture_active.load(Ordering::Acquire) {
-                    50
+                    25
                 } else {
                     250
                 };
@@ -609,71 +659,91 @@ pub fn spawn_background_threads(
         })
         .map_err(|e| format!("failed to spawn wincache thread: {e}"))?;
 
-    // Thread 3A: Dedicated WS/MJPEG live video stream encoder
+    // Thread 3A: Event-driven WS/MJPEG live video stream encoder (direct SIMD BGRA->JPEG)
     let st_stream = state.clone();
     std::thread::Builder::new()
         .name("machdive-stream-enc".to_string())
         .spawn(move || {
             let mut last_seq = 0u64;
+            let mut last_epoch = u64::MAX;
             while !st_stream.shutdown.load(Ordering::Relaxed) {
                 if !st_stream.capture_active.load(Ordering::Acquire) {
                     last_seq = 0;
-                    std::thread::sleep(Duration::from_millis(100));
+                    last_epoch = u64::MAX;
+                    let mut lk = st_stream.stream_wake.0.lock();
+                    st_stream
+                        .stream_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(100));
                     continue;
                 }
                 let has_stream_sub = st_stream.ws_stream_subscribers.load(Ordering::Relaxed) > 0;
                 let has_delta_sub = st_stream.ws_delta_subscribers.load(Ordering::Relaxed) > 0;
                 if !has_stream_sub && !has_delta_sub {
-                    std::thread::sleep(Duration::from_millis(15));
+                    let mut lk = st_stream.stream_wake.0.lock();
+                    st_stream
+                        .stream_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(100));
                     continue;
                 }
                 let cur_epoch = st_stream.safety.policy_epoch();
                 if st_stream.privacy_publishing_paused.load(Ordering::Acquire)
                     || !st_stream.privacy_healthy.load(Ordering::Acquire)
                 {
-                    std::thread::sleep(Duration::from_millis(8));
+                    let mut lk = st_stream.stream_wake.0.lock();
+                    st_stream
+                        .stream_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(16));
                     continue;
                 }
                 let Some((latest, _)) = st_stream.ring.latest_for_epoch(cur_epoch) else {
-                    std::thread::sleep(Duration::from_millis(8));
+                    let mut lk = st_stream.stream_wake.0.lock();
+                    st_stream
+                        .stream_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(16));
                     continue;
                 };
-                if latest.seq == last_seq {
-                    std::thread::sleep(Duration::from_millis(4));
+                if latest.seq == last_seq && cur_epoch == last_epoch {
+                    let mut lk = st_stream.stream_wake.0.lock();
+                    st_stream
+                        .stream_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(25));
                     continue;
                 }
                 last_seq = latest.seq;
+                last_epoch = cur_epoch;
                 let cursor = st_stream.input.get_cursor_pos();
 
                 let mut stream_img = None;
                 if has_stream_sub {
                     let t_s = Instant::now();
-                    stream_img = render_observation(
-                        &latest,
-                        &[],
-                        ObserveMode::Full,
+                    stream_img = encode_bgra_scaled_jpeg_parallel(
+                        Arc::clone(&latest.bgra),
+                        latest.width,
+                        latest.height,
                         0.5,
                         68,
-                        ImageFormat::Jpeg,
-                        cursor,
-                        &[],
-                        false,
-                        &[],
                     )
                     .ok()
-                    .map(|r| crate::daemon::CachedImage {
-                        seq: latest.seq,
-                        timestamp_us: latest.timestamp_us,
-                        width: r.width,
-                        height: r.height,
-                        mime_type: r.mime_type,
-                        bytes: Arc::new(r.bytes),
-                        base64: Arc::new(String::new()),
-                        foveal_crop_rect: None,
-                        redacted_windows: latest.redacted_windows,
-                        encode_ms: t_s.elapsed().as_secs_f32() * 1000.0,
-                        processing_ms: latest.processing_ms,
-                        policy_epoch: cur_epoch,
+                    .map(|(bytes, mime_type, sw, sh)| {
+                        crate::daemon::CachedImage {
+                            seq: latest.seq,
+                            timestamp_us: latest.timestamp_us,
+                            width: sw,
+                            height: sh,
+                            mime_type,
+                            bytes: Arc::new(bytes),
+                            base64: Arc::new(String::new()),
+                            foveal_crop_rect: None,
+                            redacted_windows: latest.redacted_windows,
+                            encode_ms: t_s.elapsed().as_secs_f32() * 1000.0,
+                            processing_ms: latest.processing_ms,
+                            policy_epoch: cur_epoch,
+                        }
                     });
                 }
 
@@ -734,18 +804,26 @@ pub fn spawn_background_threads(
         })
         .map_err(|e| format!("failed to spawn stream encoder thread: {e}"))?;
 
-    // Thread 3B: On-demand Foveal / DeltaPatch pre-encoder
+    // Thread 3B: Event-driven Foveal / DeltaPatch pre-encoder with staged publish
     let st_obs = state.clone();
     std::thread::Builder::new()
         .name("machdive-observe-enc".to_string())
         .spawn(move || {
             let mut last_seq = 0u64;
+            let mut last_encoded_dirty_seq = 0u64;
+            let mut last_encoded_epoch = u64::MAX;
             let mut warmed = false;
             while !st_obs.shutdown.load(Ordering::Relaxed) {
                 if !st_obs.capture_active.load(Ordering::Acquire) {
                     last_seq = 0;
+                    last_encoded_dirty_seq = 0;
+                    last_encoded_epoch = u64::MAX;
                     warmed = false;
-                    std::thread::sleep(Duration::from_millis(100));
+                    let mut lk = st_obs.observe_wake.0.lock();
+                    st_obs
+                        .observe_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(100));
                     continue;
                 }
                 let last_obs = st_obs.last_observe_ms.load(Ordering::Relaxed);
@@ -753,28 +831,57 @@ pub fn spawn_background_threads(
                 let obs_active =
                     !warmed || now_ms.saturating_sub(last_obs) <= OBSERVE_WARM_WINDOW_MS;
                 if !obs_active {
-                    std::thread::sleep(Duration::from_millis(25));
+                    let mut lk = st_obs.observe_wake.0.lock();
+                    st_obs
+                        .observe_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(100));
                     continue;
                 }
                 let cur_epoch = st_obs.safety.policy_epoch();
                 if st_obs.privacy_publishing_paused.load(Ordering::Acquire)
                     || !st_obs.privacy_healthy.load(Ordering::Acquire)
                 {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(8));
                     continue;
                 }
                 let Some((latest, _)) = st_obs.ring.latest_for_epoch(cur_epoch) else {
-                    std::thread::sleep(Duration::from_millis(10));
+                    let mut lk = st_obs.observe_wake.0.lock();
+                    st_obs
+                        .observe_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(25));
                     continue;
                 };
-                if latest.seq == last_seq {
-                    std::thread::sleep(Duration::from_millis(8));
+                let dirty_seq = st_obs.ring.last_dirty_seq();
+                let cache_ready = {
+                    let fc = st_obs.frame_cache.read();
+                    fc.delta_patch
+                        .as_ref()
+                        .map(|c| c.policy_epoch == cur_epoch)
+                        .unwrap_or(false)
+                        && fc
+                            .foveal
+                            .as_ref()
+                            .map(|c| c.policy_epoch == cur_epoch)
+                            .unwrap_or(false)
+                };
+                if (latest.seq == last_seq
+                    || (dirty_seq == last_encoded_dirty_seq && cur_epoch == last_encoded_epoch))
+                    && cache_ready
+                {
+                    let mut lk = st_obs.observe_wake.0.lock();
+                    st_obs
+                        .observe_wake
+                        .1
+                        .wait_for(&mut lk, Duration::from_millis(25));
                     continue;
                 }
                 last_seq = latest.seq;
                 warmed = true;
                 let cursor = st_obs.input.get_cursor_pos();
 
+                // Stage 1: encode and immediately publish compact delta_patch (~1-3 ms)
                 let t_d = Instant::now();
                 let delta_img = render_observation(
                     &latest,
@@ -807,7 +914,19 @@ pub fn spawn_background_threads(
                         policy_epoch: cur_epoch,
                     }
                 });
+                if let Some(d_img) = delta_img {
+                    let _tx = st_obs.privacy_transition_lock.lock();
+                    if st_obs.safety.policy_epoch() == cur_epoch
+                        && !st_obs.privacy_publishing_paused.load(Ordering::Acquire)
+                        && st_obs.privacy_healthy.load(Ordering::Acquire)
+                    {
+                        st_obs.frame_cache.write().delta_patch = Some(d_img);
+                    } else {
+                        continue;
+                    }
+                }
 
+                // Stage 2: encode and publish foveal overview + 1:1 crop
                 let t_f = Instant::now();
                 let foveal_img = render_observation(
                     &latest,
@@ -840,21 +959,15 @@ pub fn spawn_background_threads(
                         policy_epoch: cur_epoch,
                     }
                 });
-
-                {
+                if let Some(f_img) = foveal_img {
                     let _tx = st_obs.privacy_transition_lock.lock();
-                    if st_obs.safety.policy_epoch() != cur_epoch
-                        || st_obs.privacy_publishing_paused.load(Ordering::Acquire)
-                        || !st_obs.privacy_healthy.load(Ordering::Acquire)
+                    if st_obs.safety.policy_epoch() == cur_epoch
+                        && !st_obs.privacy_publishing_paused.load(Ordering::Acquire)
+                        && st_obs.privacy_healthy.load(Ordering::Acquire)
                     {
-                        continue;
-                    }
-                    let mut fc = st_obs.frame_cache.write();
-                    if delta_img.is_some() {
-                        fc.delta_patch = delta_img;
-                    }
-                    if foveal_img.is_some() {
-                        fc.foveal = foveal_img;
+                        st_obs.frame_cache.write().foveal = Some(f_img);
+                        last_encoded_dirty_seq = dirty_seq;
+                        last_encoded_epoch = cur_epoch;
                     }
                 }
             }
@@ -955,4 +1068,177 @@ pub fn spawn_background_threads(
         .map_err(|e| format!("failed to spawn safety watchdog thread: {e}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod privacy_race_tests {
+    use super::*;
+    use machdive_core::ring_buffer::VideoRingBuffer;
+    use machdive_core::safety::SafetyGuard;
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    #[test]
+    fn privacy_epoch_monotonicity_under_2000_concurrent_transitions() {
+        let ring = Arc::new(VideoRingBuffer::new(16));
+        let safety = Arc::new(SafetyGuard::new());
+        let transition_lock = Arc::new(Mutex::new(()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let leaked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Writer thread: simulates capture -> redact -> locked publish
+        let r_w = ring.clone();
+        let s_w = safety.clone();
+        let l_w = transition_lock.clone();
+        let p_w = paused.clone();
+        let h_w = healthy.clone();
+        let st_w = stop.clone();
+        let writer = std::thread::spawn(move || {
+            let mut seq = 0u64;
+            while !st_w.load(Ordering::Acquire) {
+                seq += 1;
+                let epoch_before = s_w.policy_epoch();
+                let mut frame = vec![(seq & 0xFF) as u8; 64 * 64 * 4];
+                let _guard = l_w.lock();
+                if p_w.load(Ordering::Acquire)
+                    || s_w.policy_epoch() != epoch_before
+                    || !h_w.load(Ordering::Acquire)
+                {
+                    machdive_core::security::zeroize_bytes(&mut frame);
+                    assert!(frame.iter().all(|&b| b == 0));
+                    continue;
+                }
+                r_w.push_redacted_frame_with_epoch(
+                    frame,
+                    64,
+                    64,
+                    0,
+                    0,
+                    0.1,
+                    0.1,
+                    0,
+                    epoch_before,
+                    "race_test",
+                );
+            }
+        });
+
+        // Reader thread: simulates /observe & /ws/live verifying epoch monotonicity
+        let r_r = ring.clone();
+        let s_r = safety.clone();
+        let p_r = paused.clone();
+        let h_r = healthy.clone();
+        let st_r = stop.clone();
+        let lk_r = leaked.clone();
+        let reader = std::thread::spawn(move || {
+            while !st_r.load(Ordering::Acquire) {
+                let ep = s_r.policy_epoch();
+                if p_r.load(Ordering::Acquire) || !h_r.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Some((slot, _)) = r_r.latest_for_epoch(ep) {
+                    if slot.policy_epoch != ep {
+                        lk_r.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        // Policy transitioner: 2,000 atomic policy epoch bumps + ring zeroize
+        for i in 0..2_000usize {
+            let _guard = transition_lock.lock();
+            paused.store(true, Ordering::Release);
+            ring.clear_and_zeroize();
+            let before = safety.policy_epoch();
+            safety.add_blocklist(vec![format!("secret_app_{i}")]);
+            let after = safety.policy_epoch();
+            assert!(after > before, "policy_epoch must strictly increase");
+            // Simulate intermittent mask refresh failure (every 50th iteration)
+            let fail = i % 50 == 49;
+            healthy.store(!fail, Ordering::Release);
+            paused.store(false, Ordering::Release);
+            drop(_guard);
+            if fail {
+                assert!(
+                    ring.is_empty(),
+                    "ring must stay empty during failed mask refresh"
+                );
+            }
+            if i % 250 == 0 {
+                std::thread::yield_now();
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(leaked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn barrier_forced_stale_epoch_frame_is_zeroized_and_suppressed() {
+        let ring = Arc::new(VideoRingBuffer::new(8));
+        let safety = Arc::new(SafetyGuard::new());
+        let transition_lock = Arc::new(Mutex::new(()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let captured_barrier = Arc::new(Barrier::new(2));
+        let transitioned_barrier = Arc::new(Barrier::new(2));
+
+        let epoch_start = safety.policy_epoch();
+        let r_w = ring.clone();
+        let s_w = safety.clone();
+        let l_w = transition_lock.clone();
+        let p_w = paused.clone();
+        let h_w = healthy.clone();
+        let cb_w = captured_barrier.clone();
+        let tb_w = transitioned_barrier.clone();
+
+        let t_cap = std::thread::spawn(move || {
+            let epoch_before = s_w.policy_epoch();
+            let mut raw = vec![0xABu8; 32 * 32 * 4];
+            cb_w.wait();
+            tb_w.wait();
+            let _tx = l_w.lock();
+            if p_w.load(Ordering::Acquire)
+                || s_w.policy_epoch() != epoch_before
+                || !h_w.load(Ordering::Acquire)
+            {
+                machdive_core::security::zeroize_bytes(&mut raw);
+                assert!(raw.iter().all(|&b| b == 0));
+                return false;
+            }
+            r_w.push_redacted_frame_with_epoch(
+                raw,
+                32,
+                32,
+                0,
+                0,
+                0.1,
+                0.1,
+                0,
+                epoch_before,
+                "barrier_test",
+            );
+            true
+        });
+
+        captured_barrier.wait();
+        {
+            let _tx = transition_lock.lock();
+            paused.store(true, Ordering::Release);
+            ring.clear_and_zeroize();
+            safety.add_blocklist(vec!["password_vault".to_string()]);
+            paused.store(false, Ordering::Release);
+        }
+        transitioned_barrier.wait();
+
+        let published = t_cap.join().unwrap();
+        assert!(!published, "stale pre-transition frame must never publish");
+        assert!(ring.latest_for_epoch(epoch_start).is_none());
+        assert!(ring.latest_for_epoch(safety.policy_epoch()).is_none());
+    }
 }

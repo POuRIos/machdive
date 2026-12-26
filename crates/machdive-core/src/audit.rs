@@ -116,6 +116,7 @@ struct WalReconstruction {
     max_tx_seq: u64,
     entries: VecDeque<AuditEntry>,
     unresolved: Vec<UnresolvedAuditTx>,
+    recovered_idempotency: Vec<(String, String, String, AuditTxPhase)>,
     corrupt_records: u64,
     last_corrupt_error: Option<String>,
 }
@@ -134,6 +135,7 @@ struct AuditInner {
     write_errors: u64,
     last_error: Option<String>,
     unresolved_transactions: Vec<UnresolvedAuditTx>,
+    recovered_idempotency: Vec<(String, String, String, AuditTxPhase)>,
     fault_mode: AuditFaultMode,
 }
 
@@ -157,6 +159,17 @@ fn sanitize_detail(raw: &str) -> String {
 
 fn extract_tx_seq(tx_id: &str) -> Option<u64> {
     tx_id.rsplit('-').next()?.parse::<u64>().ok()
+}
+
+fn extract_idem_tag(detail: &str) -> Option<String> {
+    for tok in detail.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("idem=") {
+            if !val.is_empty() && val.len() <= 128 {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Validates and prepares the audit sink path WITHOUT modifying ACLs on pre-existing
@@ -273,6 +286,7 @@ fn reconstruct_wal_state(
         .map_err(|e| format!("Failed to read WAL {}: {e}", path.display()))?;
 
     let mut open: BTreeMap<String, UnresolvedAuditTx> = BTreeMap::new();
+    let mut idem_by_tx: BTreeMap<String, (String, String, AuditTxPhase)> = BTreeMap::new();
     let mut entries: VecDeque<AuditEntry> = VecDeque::with_capacity(capacity.min(512));
     let mut max_id = 0u64;
     let mut max_tx_seq = 0u64;
@@ -292,8 +306,15 @@ fn reconstruct_wal_state(
                         max_tx_seq = max_tx_seq.max(seq);
                     }
                     if let Some(phase) = entry.tx_phase {
+                        let idem_opt = extract_idem_tag(&entry.detail);
                         match phase {
                             AuditTxPhase::Intent => {
+                                if let Some(k) = idem_opt {
+                                    idem_by_tx.insert(
+                                        tx_id.clone(),
+                                        (entry.role.clone(), k, AuditTxPhase::Intent),
+                                    );
+                                }
                                 open.insert(
                                     tx_id.clone(),
                                     UnresolvedAuditTx {
@@ -311,6 +332,12 @@ fn reconstruct_wal_state(
                             AuditTxPhase::Committed
                             | AuditTxPhase::Failed
                             | AuditTxPhase::Reconciled => {
+                                if let Some(slot) = idem_by_tx.get_mut(tx_id) {
+                                    slot.2 = phase;
+                                } else if let Some(k) = idem_opt {
+                                    idem_by_tx
+                                        .insert(tx_id.clone(), (entry.role.clone(), k, phase));
+                                }
                                 open.remove(tx_id);
                             }
                         }
@@ -331,11 +358,17 @@ fn reconstruct_wal_state(
         }
     }
 
+    let recovered_idempotency = idem_by_tx
+        .into_iter()
+        .map(|(tx_id, (role, key, phase))| (role, key, tx_id, phase))
+        .collect();
+
     Ok(WalReconstruction {
         max_id,
         max_tx_seq,
         entries,
         unresolved: open.into_values().collect(),
+        recovered_idempotency,
         corrupt_records,
         last_corrupt_error,
     })
@@ -408,6 +441,7 @@ impl AuditLog {
         let mut next_tx_seq = 1u64;
         let mut entries = VecDeque::with_capacity(cap.min(512));
         let mut recovered = Vec::new();
+        let mut recovered_idempotency = Vec::new();
 
         if let Some(ref p) = file_path {
             if let Err(e) = ensure_secure_sink_path(p, false) {
@@ -420,6 +454,7 @@ impl AuditLog {
                         next_tx_seq = recon.max_tx_seq.saturating_add(1);
                         entries = recon.entries;
                         recovered = recon.unresolved;
+                        recovered_idempotency = recon.recovered_idempotency;
                         corrupt_records = recon.corrupt_records;
                         if corrupt_records > 0 {
                             integrity_degraded = true;
@@ -453,6 +488,7 @@ impl AuditLog {
                 write_errors,
                 last_error: init_err,
                 unresolved_transactions: recovered,
+                recovered_idempotency,
                 fault_mode: AuditFaultMode::None,
             }),
         }
@@ -509,6 +545,7 @@ impl AuditLog {
                 write_errors: recon.corrupt_records,
                 last_error,
                 unresolved_transactions: recon.unresolved,
+                recovered_idempotency: recon.recovered_idempotency,
                 fault_mode: AuditFaultMode::None,
             }),
         })
@@ -900,6 +937,11 @@ impl AuditLog {
             last_error: inner.last_error.clone(),
             unresolved_transactions: inner.unresolved_transactions.clone(),
         }
+    }
+
+    /// Returns `(role, idempotency_key, wal_tx_id, last_phase)` recovered from the WAL at startup.
+    pub fn recovered_idempotency_keys(&self) -> Vec<(String, String, String, AuditTxPhase)> {
+        self.inner.read().recovered_idempotency.clone()
     }
 
     pub fn is_degraded(&self) -> bool {

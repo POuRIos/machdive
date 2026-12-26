@@ -42,6 +42,8 @@ pub struct SessionInfo {
     #[serde(default)]
     pub privacy_mode: String,
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_path: Option<String>,
 }
 
 pub fn machdive_home_dir() -> PathBuf {
@@ -60,10 +62,38 @@ pub fn managed_clips_dir() -> PathBuf {
     machdive_home_dir().join("clips")
 }
 
-pub fn read_session_file() -> Option<SessionInfo> {
-    let txt = std::fs::read_to_string(session_file_path()).ok()?;
+pub fn read_session_file_from(path: &Path) -> Option<SessionInfo> {
+    let txt = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&txt).ok()
 }
+
+pub fn read_session_file() -> Option<SessionInfo> {
+    read_session_file_from(&session_file_path())
+}
+
+/// Deterministic fault injection modes for atomic session persistence tests (F-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionFaultMode {
+    #[default]
+    None,
+    FailCreateTmp,
+    FailAcl,
+    FailWrite,
+    FailSync,
+    FailRename,
+    FailDiskFull,
+    FailPostRenameAcl,
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path) {}
 
 pub fn new_random_token() -> String {
     format!(
@@ -149,16 +179,22 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-/// Atomically writes a session JSON file with strictly fail-closed owner-only ACL enforcement.
-pub fn write_session_file_secure_to(
+/// Atomically writes a session JSON file with strictly fail-closed owner-only ACL enforcement
+/// and optional deterministic fault injection for failure-atomicity verification.
+pub fn write_session_file_secure_to_with_fault(
     s_path: &Path,
     session: &SessionInfo,
+    fault: SessionFaultMode,
 ) -> Result<PathBuf, String> {
     let dir = s_path
         .parent()
         .ok_or_else(|| "Invalid session file path".to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create session dir failed: {e}"))?;
     restrict_owner_only(dir, true)?;
+
+    if fault == SessionFaultMode::FailCreateTmp {
+        return Err("Injected session temp file creation failure".to_string());
+    }
 
     let tmp_path = dir.join(format!(
         "session.json.tmp.{}.{}",
@@ -173,8 +209,11 @@ pub fn write_session_file_secure_to(
         .open(&tmp_path)
         .map_err(|e| format!("create session tmp failed: {e}"))?;
 
-    let prep_res =
-        restrict_owner_only(&tmp_path, false).and_then(|()| verify_owner_only_acl(&tmp_path));
+    let prep_res = if fault == SessionFaultMode::FailAcl {
+        Err("Injected ACL enforcement failure on session tmp".to_string())
+    } else {
+        restrict_owner_only(&tmp_path, false).and_then(|()| verify_owner_only_acl(&tmp_path))
+    };
     if let Err(e) = prep_res {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
@@ -185,23 +224,49 @@ pub fn write_session_file_secure_to(
         let _ = std::fs::remove_file(&tmp_path);
         e.to_string()
     })?);
-    let write_res = file
-        .write_all(body.as_bytes())
-        .and_then(|()| file.sync_all());
+    let write_res = if fault == SessionFaultMode::FailDiskFull {
+        Err(std::io::Error::other("Injected ENOSPC disk full"))
+    } else if fault == SessionFaultMode::FailWrite {
+        Err(std::io::Error::other("Injected partial write failure"))
+    } else {
+        file.write_all(body.as_bytes()).and_then(|()| {
+            if fault == SessionFaultMode::FailSync {
+                Err(std::io::Error::other("Injected sync_all failure"))
+            } else {
+                file.sync_all()
+            }
+        })
+    };
     drop(file);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("write session tmp failed: {e}"));
     }
 
+    if fault == SessionFaultMode::FailRename {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Injected atomic rename failure".to_string());
+    }
     if let Err(e) = atomic_replace_file(&tmp_path, s_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    sync_parent_dir(dir);
 
+    if fault == SessionFaultMode::FailPostRenameAcl {
+        return Err("Injected post-rename ACL verification failure".to_string());
+    }
     restrict_owner_only(s_path, false)?;
     verify_owner_only_acl(s_path)?;
     Ok(s_path.to_path_buf())
+}
+
+/// Atomically writes a session JSON file with strictly fail-closed owner-only ACL enforcement.
+pub fn write_session_file_secure_to(
+    s_path: &Path,
+    session: &SessionInfo,
+) -> Result<PathBuf, String> {
+    write_session_file_secure_to_with_fault(s_path, session, SessionFaultMode::None)
 }
 
 /// Atomically writes `~/.machdive/session.json` with verified owner-only permissions (never includes admin).
@@ -250,6 +315,7 @@ mod tests {
             ttl_seconds: 3600,
             privacy_mode: "blocklist".into(),
             backend: "test".into(),
+            ipc_path: None,
         };
 
         let written = write_session_file_secure_to(&path, &sess).unwrap();
@@ -273,6 +339,80 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(verify_owner_only_acl(&path).is_err());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_write_faults_preserve_previous_valid_file_with_no_tmp_leak() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_sess_fault_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("session.json");
+        let original = SessionInfo {
+            pid: std::process::id(),
+            port: 17499,
+            session_id: "sid".into(),
+            token: "op_orig".into(),
+            tokens: SessionTokens {
+                observer: "obs_orig".into(),
+                operator: "op_orig".into(),
+            },
+            refresh_token: "ref_orig".into(),
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            expires_at: "2026-01-01T01:00:00+00:00".into(),
+            max_session_expires_at: "2026-01-02T00:00:00+00:00".into(),
+            ttl_seconds: 3600,
+            privacy_mode: "blocklist".into(),
+            backend: "test".into(),
+            ipc_path: None,
+        };
+        write_session_file_secure_to(&path, &original).unwrap();
+
+        let mut replacement = original.clone();
+        replacement.token = "op_new".into();
+        replacement.tokens.operator = "op_new".into();
+        replacement.refresh_token = "ref_new".into();
+
+        // Pre-rename faults MUST leave original session.json untouched and remove any .tmp files.
+        for fault in [
+            SessionFaultMode::FailCreateTmp,
+            SessionFaultMode::FailAcl,
+            SessionFaultMode::FailWrite,
+            SessionFaultMode::FailSync,
+            SessionFaultMode::FailRename,
+            SessionFaultMode::FailDiskFull,
+        ] {
+            assert!(
+                write_session_file_secure_to_with_fault(&path, &replacement, fault).is_err(),
+                "expected failure for {fault:?}"
+            );
+            let loaded = read_session_file_from(&path).expect("original session must stay valid");
+            assert_eq!(loaded.token, "op_orig", "fault {fault:?} mutated token");
+            assert_eq!(
+                loaded.refresh_token, "ref_orig",
+                "fault {fault:?} mutated refresh_token"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "leftover temp file after {fault:?}: {leftovers:?}"
+            );
+        }
+
+        // Post-rename ACL fault returns Err (caller triggers rollback).
+        assert!(write_session_file_secure_to_with_fault(
+            &path,
+            &replacement,
+            SessionFaultMode::FailPostRenameAcl
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

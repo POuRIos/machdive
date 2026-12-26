@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.2.1 — Sentinel Live Cockpit (Voice + Typed)</title>
+  <title>MachDive v3.2.2 — Sentinel Velocity Cockpit (Voice + Typed)</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,7 +58,7 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v3.2.1 Session Sign-In</h2>
+      <h2>MachDive v3.2.2 Session Sign-In</h2>
       <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v3.2.1 SENTINEL LIVE</span>
+      <span>MACHDIVE v3.2.2 SENTINEL VELOCITY</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -124,6 +124,7 @@
         </div>
         <audio id="providerAudio" autoplay style="display:none;"></audio>
         <div id="voiceStateLine" style="font-size:11px;color:#64748b;margin-bottom:6px;font-family:ui-monospace,monospace;">voice: idle | mode: local_ptt | ws: disconnected</div>
+        <div id="bridgeHealthLine" style="font-size:10px;color:#64748b;margin-bottom:6px;font-family:ui-monospace,monospace;"></div>
         <div id="interimLine" style="font-size:11px;color:#00e5ff;min-height:14px;margin-bottom:6px;"></div>
         <div style="display:flex;gap:6px;margin-bottom:8px;">
           <input id="typedInput" type="text" placeholder="Type command (e.g. status, focus Notepad)..." style="flex:1;padding:6px 8px;background:#080c14;border:1px solid #1d2a40;border-radius:6px;color:#e2e8f0;font-size:12px;" onkeydown="if(event.key==='Enter')sendTyped();" />
@@ -273,7 +274,7 @@
       const res = await fetch("/audit/reconcile", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ tx_id: txId, confirmed_outcome: outcome, note: "Reconciled via Sentinel Live Cockpit" })
+        body: JSON.stringify({ tx_id: txId, confirmed_outcome: outcome, note: "Reconciled via Sentinel Velocity Cockpit" })
       });
       log(`audit:reconcile ${txId} -> HTTP ${res.status}`);
       refreshStatus();
@@ -536,14 +537,25 @@
           if (typeof ev.data === "string") {
             try {
               const m = JSON.parse(ev.data);
+              if (m.type === "protocol_error") {
+                log(`ws:protocol_error ${m.code}: ${m.detail || ""}`);
+                return;
+              }
+              if (m.privacy_healthy === false) {
+                badge.className = "badge disconnected";
+                badge.textContent = `PRIVACY FAIL-CLOSED • ${m.frame_missing_reason || "suppressed"}`;
+                return;
+              }
               if (m.motion) {
                 lastBbox = m.motion.dirty_bbox;
                 const age = m.frame_age_ms ?? 0;
                 const stale = Boolean(m.stale);
+                const avail = m.frame_available !== false;
                 document.getElementById("mAge").textContent = age;
                 document.getElementById("mDrop").textContent = m.dropped_frames ?? 0;
-                badge.className = stale ? "badge stale" : "badge";
-                badge.textContent = `${stale ? "STALE" : "LIVE"} • SEQ #${m.frame_seq ?? m.motion.seq} • AGE ${age}ms`;
+                badge.className = (stale || !avail) ? "badge stale" : "badge";
+                const reasonTag = avail ? "" : ` • ${m.frame_missing_reason || "no_frame"}`;
+                badge.textContent = `${stale ? "STALE" : "LIVE"} v${m.protocol_version || 1} • SEQ #${m.frame_seq ?? m.motion.seq} • AGE ${age}ms${reasonTag}`;
               }
               if (Array.isArray(m.events)) {
                 m.events.forEach(e => log(`${e.kind} #${e.seq} (${(e.changed_ratio * 100).toFixed(1)}%)`));
@@ -926,6 +938,11 @@
             const m = JSON.parse(ev.data);
             if (m.type === "voice_hello") {
               (m.recent_turns || []).forEach(appendConvTurn);
+              const bh = m.status?.bridge_health;
+              const bhEl = document.getElementById("bridgeHealthLine");
+              if (bhEl && bh) {
+                bhEl.textContent = `bridge: ${bh.provider || "?"} | ${bh.degraded ? "DEGRADED" : "OK"} | tools_fail=${bh.tools?.failed || 0} | tr_fail=${bh.transcript?.failed || 0}`;
+              }
             } else if (m.type === "voice_state") {
               if (m.user_turn) appendConvTurn(m.user_turn);
               document.getElementById("voiceStateLine").textContent = `voice: ${m.state} | ws: connected`;

@@ -1,4 +1,4 @@
-"""Universal MCP stdio server for MachDive v3.2.1 (12 tools, RBAC & no agent allow_destructive)."""
+"""Universal MCP stdio server for MachDive v3.2.2 (12 tools, RBAC & no agent allow_destructive)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,16 @@ TOOLS = [
                 "filmstrip_frames": {"type": "integer", "default": 4},
                 "filmstrip_seconds": {"type": "number", "default": 1.5},
                 "draw_grid": {"type": "boolean", "default": True},
+                "region": {
+                    "type": "object",
+                    "description": "Optional screen-coordinate Region of Interest (ROI) for ultra-fast 1:1 chart/orderbook scanning.",
+                    "properties": {
+                        "x": {"type": "integer"},
+                        "y": {"type": "integer"},
+                        "w": {"type": "integer"},
+                        "h": {"type": "integer"},
+                    },
+                },
             },
         },
     },
@@ -61,6 +71,7 @@ TOOLS = [
                 "settle_after": {"type": "boolean", "default": False},
                 "settle_quiet_ms": {"type": "integer", "default": 90},
                 "return_observation": {"type": "boolean", "default": False},
+                "idempotency_key": {"type": "string", "maxLength": 128},
             },
         },
     },
@@ -300,7 +311,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "3.2.0"},
+                "serverInfo": {"name": "machdive", "version": "3.2.2"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

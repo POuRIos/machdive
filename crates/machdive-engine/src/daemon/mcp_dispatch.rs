@@ -56,7 +56,10 @@ async fn execute_mcp_tool(
         "machdive_observe" => {
             let _lease = ensure_capture_active(state, 4000).await?;
             let req: ObserveRequest = serde_json::from_value(args).unwrap_or_default();
-            let resp = observe_internal(state, req)?;
+            let st_obs = state.clone();
+            let resp = tokio::task::spawn_blocking(move || observe_internal(&st_obs, req))
+                .await
+                .map_err(|e| format!("observe task join error: {e}"))??;
             let mut content = Vec::new();
             if let Some(b64) = &resp.image_base64 {
                 content.push(json!({

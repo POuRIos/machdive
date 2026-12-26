@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod handlers;
+pub mod ipc;
 pub mod mcp_dispatch;
 pub mod pipeline;
 pub mod reflex;
@@ -134,6 +135,9 @@ pub struct AppState {
     pub port: u16,
     pub tokens: Arc<SessionTokenStore>,
     pub approvals: Arc<ApprovalStore>,
+    pub idempotency: Arc<machdive_core::idempotency::IdempotencyStore>,
+    pub idempotency_waiters:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, Arc<Notify>>>>,
     pub audit: Arc<AuditLog>,
     pub strict_audit: bool,
     pub strict_tx_mutex: Arc<AsyncMutex<()>>,
@@ -154,6 +158,8 @@ pub struct AppState {
     pub window_cache: Arc<RwLock<CachedWindows>>,
     pub frame_cache: Arc<RwLock<PreEncodedCache>>,
     pub frame_notify: Arc<Notify>,
+    pub observe_wake: Arc<(parking_lot::Mutex<()>, parking_lot::Condvar)>,
+    pub stream_wake: Arc<(parking_lot::Mutex<()>, parking_lot::Condvar)>,
     pub stream_notify: Arc<Notify>,
     pub ws_stream_subscribers: Arc<AtomicUsize>,
     pub ws_delta_subscribers: Arc<AtomicUsize>,
@@ -186,6 +192,7 @@ pub struct AppState {
     pub shutdown_notify: Arc<Notify>,
     pub backend_name: String,
     pub session_path: PathBuf,
+    pub ipc_path: RwLock<Option<String>>,
 }
 
 /// RAII lease keeping lazy/on-demand capture alive while a tool call or reflex is running.
@@ -228,6 +235,9 @@ pub async fn ensure_capture_active(
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(200, 15_000));
     loop {
+        let notified = state.frame_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if state.capture_active.load(Ordering::Acquire) && !state.ring.is_empty() {
             return Ok(lease);
         }
@@ -245,8 +255,7 @@ pub async fn ensure_capture_active(
         if Instant::now() >= deadline {
             return Err("Timed out waiting for on-demand capture session to start".to_string());
         }
-        let _ =
-            tokio::time::timeout(Duration::from_millis(25), state.frame_notify.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(25), notified).await;
     }
 }
 
@@ -296,6 +305,24 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     };
     let init_sink = audit.sink_status();
     safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
+    let idempotency = Arc::new(machdive_core::idempotency::IdempotencyStore::default());
+    for (rec_role, rec_key, rec_wal_id, rec_phase) in audit.recovered_idempotency_keys() {
+        let lc_state = match rec_phase {
+            machdive_core::audit::AuditTxPhase::Intent => {
+                machdive_core::idempotency::ActionTxLifecycle::FinalizationFailed
+            }
+            machdive_core::audit::AuditTxPhase::Committed => {
+                machdive_core::idempotency::ActionTxLifecycle::Committed
+            }
+            machdive_core::audit::AuditTxPhase::Failed => {
+                machdive_core::idempotency::ActionTxLifecycle::Failed
+            }
+            machdive_core::audit::AuditTxPhase::Reconciled => {
+                machdive_core::idempotency::ActionTxLifecycle::ResultDelivered
+            }
+        };
+        idempotency.seed_recovered_key(&rec_role, &rec_key, &rec_wal_id, lc_state);
+    }
     let approvals = Arc::new(ApprovalStore::new());
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
     let (voice_tx, _) = broadcast::channel(64);
@@ -363,8 +390,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         ttl_seconds: ttl_secs,
         privacy_mode: cfg.privacy_mode.as_str().to_string(),
         backend: backend_name.clone(),
+        ipc_path: None,
     };
-    let s_path = session::write_session_file_secure(&session_info)?;
+    let s_path = session::session_file_path();
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(Notify::new());
@@ -375,6 +403,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         port: actual_port,
         tokens: token_store,
         approvals,
+        idempotency,
+        idempotency_waiters: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         audit,
         strict_audit: cfg.strict_audit,
         strict_tx_mutex: Arc::new(AsyncMutex::new(())),
@@ -395,6 +425,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         window_cache,
         frame_cache: Arc::new(RwLock::new(PreEncodedCache::default())),
         frame_notify: Arc::new(Notify::new()),
+        observe_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
+        stream_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
         stream_notify: Arc::new(Notify::new()),
         ws_stream_subscribers: Arc::new(AtomicUsize::new(0)),
         ws_delta_subscribers: Arc::new(AtomicUsize::new(0)),
@@ -429,6 +461,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         shutdown_notify: shutdown_notify.clone(),
         backend_name,
         session_path: s_path.clone(),
+        ipc_path: RwLock::new(None),
     });
 
     // Prime first ingress-redacted frame synchronously when eager.
@@ -485,6 +518,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .route("/status", get(handlers::handle_status))
         .route("/audit", get(handlers::handle_audit))
         .route("/audit/reconcile", post(handlers::handle_audit_reconcile))
+        .route("/tx/status", get(handlers::handle_tx_status))
         .route("/approval/request", post(handlers::handle_approval_request))
         .route("/approval/pending", get(handlers::handle_approval_pending))
         .route("/approval/decide", post(handlers::handle_approval_decide))
@@ -507,6 +541,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .route("/conversation", get(handlers::handle_conversation))
         .route("/voice/status", get(handlers::handle_voice_status))
         .route("/voice/config", post(handlers::handle_voice_config))
+        .route("/voice/health", post(handlers::handle_voice_health))
         .route("/voice/turn", post(handlers::handle_voice_turn))
         .route("/voice/tool-call", post(handlers::handle_voice_tool_call))
         .route(
@@ -521,6 +556,12 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         ))
         .with_state(state.clone());
 
+    let ipc_path = ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone());
+    *state.ipc_path.write() = ipc_path.clone();
+    let mut final_session_info = session_info;
+    final_session_info.ipc_path = ipc_path;
+    session::write_session_file_secure(&final_session_info)?;
+
     let shutdown_wait = async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -531,12 +572,17 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             let _lk = state.capture_wake.0.lock();
             state.capture_wake.1.notify_all();
         }
+        state.observe_wake.1.notify_all();
+        state.stream_wake.1.notify_all();
         state.tokens.revoke_all();
         state.input.release_all_held();
         let _ = std::fs::remove_file(&s_path);
+        // Re-notify after setting `shutdown` so background IPC accept loops exit immediately.
+        shutdown_notify.notify_waiters();
     };
 
     axum::serve(listener, app)
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown_wait)
         .await
         .map_err(|e| format!("axum serve error: {e}"))?;

@@ -82,7 +82,17 @@ pub fn mcp_tools_list() -> Value {
                         "app_filter": { "type": "string" },
                         "filmstrip_frames": { "type": "integer", "default": 4 },
                         "filmstrip_seconds": { "type": "number", "default": 1.5 },
-                        "draw_grid": { "type": "boolean", "default": true }
+                        "draw_grid": { "type": "boolean", "default": true },
+                        "region": {
+                            "type": "object",
+                            "description": "Optional screen-coordinate Region of Interest (ROI) for ultra-fast 1:1 chart/orderbook scanning.",
+                            "properties": {
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "w": { "type": "integer" },
+                                "h": { "type": "integer" }
+                            }
+                        }
                     }
                 }
             },
@@ -133,7 +143,8 @@ pub fn mcp_tools_list() -> Value {
                         "approval_token": { "type": "string" },
                         "settle_after": { "type": "boolean", "default": true },
                         "settle_quiet_ms": { "type": "integer", "default": 90 },
-                        "return_observation": { "type": "boolean", "default": true }
+                        "return_observation": { "type": "boolean", "default": true },
+                        "idempotency_key": { "type": "string", "maxLength": 128 }
                     }
                 }
             },

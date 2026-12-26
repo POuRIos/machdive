@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "bridges"))
 
 from gemini_live_bridge import GeminiLiveBridge  # noqa: E402
 from openai_realtime_bridge import OpenAIRealtimeBridge  # noqa: E402
-from provider_common import AsyncQueueAudioIO, redact_secrets  # noqa: E402
+from provider_common import AsyncQueueAudioIO, FakeAudioOutSink, redact_secrets  # noqa: E402
 
 
 class _MockDaemonClient:
@@ -90,6 +90,12 @@ class TestVoiceProviders(unittest.TestCase):
                     "type": "response.function_call_arguments.done",
                     "call_id": "call_oai_1",
                     "name": "machdive_status",
+                    "arguments": json.dumps({}),
+                }))
+                await ws.send(json.dumps({
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "call_oai_blocked",
+                    "name": "machdive_status",
                     "arguments": json.dumps({"allow_destructive": True}),
                 }))
                 # Collect tool output + response.create + audio append
@@ -100,7 +106,7 @@ class TestVoiceProviders(unittest.TestCase):
                 while time.monotonic() < deadline and not (got_tool_out and got_audio_in and got_response_create):
                     m = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
                     seen_client_msgs.append(m)
-                    if m.get("type") == "conversation.item.create" and m.get("item", {}).get("type") == "function_call_output":
+                    if m.get("type") == "conversation.item.create" and m.get("item", {}).get("call_id") == "call_oai_1":
                         got_tool_out = True
                     if m.get("type") == "input_audio_buffer.append":
                         got_audio_in = True
@@ -111,7 +117,8 @@ class TestVoiceProviders(unittest.TestCase):
             async with websockets.serve(server_handler, "127.0.0.1", 0) as srv:
                 port = srv.sockets[0].getsockname()[1]
                 client = _MockDaemonClient()
-                audio_io = AsyncQueueAudioIO()
+                sink = FakeAudioOutSink()
+                audio_io = AsyncQueueAudioIO(output_sink=sink)
                 await audio_io.input_queue.put(pcm_in)
                 bridge = OpenAIRealtimeBridge(
                     api_key=fake_key,
@@ -129,11 +136,13 @@ class TestVoiceProviders(unittest.TestCase):
                 self.assertEqual(sess_upd["session"]["type"], "realtime")
                 self.assertEqual(sess_upd["session"]["audio"]["input"]["format"]["type"], "audio/pcm")
                 self.assertEqual(sess_upd["session"]["audio"]["output"]["format"]["type"], "audio/pcm")
-                # Bidirectional audio + barge-in
-                self.assertEqual(audio_io.output_chunks, [pcm_out])
+                # Bidirectional audio delivered to output sink + flushed on barge-in
+                self.assertEqual(sink.chunks, [pcm_out])
+                self.assertGreaterEqual(sink.reset_count, 1)
+                self.assertEqual(audio_io.output_chunks, [])
                 self.assertGreaterEqual(audio_io.flushes, 1)
                 self.assertTrue(audio_io.closed)
-                # Tool call validated & stripped allow_destructive
+                # Valid tool call dispatched; allow_destructive call rejected by strict validator
                 self.assertEqual(len(client.tool_calls), 1)
                 self.assertEqual(client.tool_calls[0]["name"], "machdive_status")
                 self.assertNotIn("allow_destructive", client.tool_calls[0]["arguments"])
@@ -182,11 +191,18 @@ class TestVoiceProviders(unittest.TestCase):
                 }))
                 await ws.send(json.dumps({
                     "toolCall": {
-                        "functionCalls": [{
-                            "id": "fc_gem_1",
-                            "name": "machdive_windows",
-                            "args": {"include_elements": False, "allow_destructive": True},
-                        }]
+                        "functionCalls": [
+                            {
+                                "id": "fc_gem_1",
+                                "name": "machdive_windows",
+                                "args": {"include_elements": False},
+                            },
+                            {
+                                "id": "fc_gem_blocked",
+                                "name": "machdive_windows",
+                                "args": {"include_elements": False, "allow_destructive": True},
+                            },
+                        ]
                     }
                 }))
                 deadline = time.monotonic() + 3.0
@@ -204,7 +220,8 @@ class TestVoiceProviders(unittest.TestCase):
             async with websockets.serve(server_handler, "127.0.0.1", 0) as srv:
                 port = srv.sockets[0].getsockname()[1]
                 client = _MockDaemonClient()
-                audio_io = AsyncQueueAudioIO()
+                sink = FakeAudioOutSink()
+                audio_io = AsyncQueueAudioIO(output_sink=sink)
                 await audio_io.input_queue.put(pcm_in)
                 bridge = GeminiLiveBridge(
                     api_key=fake_key,
@@ -224,11 +241,12 @@ class TestVoiceProviders(unittest.TestCase):
                 audio_msgs = [m for m in seen_client_msgs if "realtimeInput" in m]
                 self.assertTrue(any("audio" in m["realtimeInput"] for m in audio_msgs))
                 self.assertTrue(all("mediaChunks" not in m["realtimeInput"] for m in audio_msgs))
-                # Bidirectional audio + interrupted barge-in + cleanup
-                self.assertEqual(audio_io.output_chunks, [pcm_out])
+                # Bidirectional audio delivered to output sink + flushed on interrupted
+                self.assertEqual(sink.chunks, [pcm_out])
+                self.assertGreaterEqual(sink.reset_count, 1)
                 self.assertGreaterEqual(audio_io.flushes, 1)
                 self.assertTrue(audio_io.closed)
-                # Tool call validated & toolResponse sent
+                # Valid tool call dispatched; allow_destructive rejected by strict validator
                 self.assertEqual(len(client.tool_calls), 1)
                 self.assertNotIn("allow_destructive", client.tool_calls[0]["arguments"])
                 self.assertTrue(any("toolResponse" in m for m in seen_client_msgs))

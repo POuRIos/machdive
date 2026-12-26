@@ -46,6 +46,18 @@ impl TileGrid {
         let sample_step_x = (tile_w / 12).max(2);
         let sample_step_y = (tile_h / 12).max(2);
 
+        let mut col_x0 = [0usize; GRID_COLS];
+        let mut col_x1 = [0usize; GRID_COLS];
+        for tx in 0..GRID_COLS {
+            col_x0[tx] = tx * tile_w;
+            col_x1[tx] = if tx + 1 == GRID_COLS {
+                width as usize
+            } else {
+                ((tx + 1) * tile_w).min(width as usize)
+            };
+        }
+
+        // Row-major band scan keeps memory reads strictly sequential across CPU cache lines.
         for ty in 0..GRID_ROWS {
             let y0 = ty * tile_h;
             let y1 = if ty + 1 == GRID_ROWS {
@@ -54,22 +66,19 @@ impl TileGrid {
                 ((ty + 1) * tile_h).min(height as usize)
             };
 
-            for tx in 0..GRID_COLS {
-                let x0 = tx * tile_w;
-                let x1 = if tx + 1 == GRID_COLS {
-                    width as usize
-                } else {
-                    ((tx + 1) * tile_w).min(width as usize)
-                };
+            let mut sums = [0u32; GRID_COLS];
+            let mut counts = [0u32; GRID_COLS];
+            let mut hashes = [2166136261u32; GRID_COLS];
 
-                let mut sum: u32 = 0;
-                let mut count: u32 = 0;
-                let mut hash: u32 = 2166136261;
-
-                let mut y = y0;
-                while y < y1 {
-                    let row_off = y * stride_bytes;
-                    let mut x = x0;
+            let mut y = y0;
+            while y < y1 {
+                let row_off = y * stride_bytes;
+                for tx in 0..GRID_COLS {
+                    let mut x = col_x0[tx];
+                    let x1 = col_x1[tx];
+                    let mut sum = sums[tx];
+                    let mut count = counts[tx];
+                    let mut hash = hashes[tx];
                     while x < x1 {
                         let idx = row_off + x * 4;
                         let b = bgra[idx] as u32;
@@ -82,12 +91,19 @@ impl TileGrid {
                         hash = (hash ^ (luma >> 2)).wrapping_mul(16777619);
                         x += sample_step_x;
                     }
-                    y += sample_step_y;
+                    sums[tx] = sum;
+                    counts[tx] = count;
+                    hashes[tx] = hash;
                 }
+                y += sample_step_y;
+            }
 
-                let tile_idx = ty * GRID_COLS + tx;
-                mean_luma[tile_idx] = sum.checked_div(count).unwrap_or(0) as u8;
-                edge_hash[tile_idx] = ((hash >> 16) ^ hash) as u16;
+            let row_base = ty * GRID_COLS;
+            for tx in 0..GRID_COLS {
+                let tile_idx = row_base + tx;
+                mean_luma[tile_idx] = sums[tx].checked_div(counts[tx]).unwrap_or(0) as u8;
+                let h = hashes[tx];
+                edge_hash[tile_idx] = ((h >> 16) ^ h) as u16;
             }
         }
 

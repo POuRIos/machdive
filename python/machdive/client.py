@@ -1,10 +1,13 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive v3.2.0."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.2."""
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
 import http.client
 import json
 import os
+import queue
 import secrets
 import shutil
 import socket
@@ -13,11 +16,254 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
+
+
+class _LocalIpcUnavailable(OSError):
+    """Raised when the local owner-only IPC endpoint does not exist (triggers TCP fallback)."""
+
+
+class _LocalIpcHttpConn:
+    """Persistent pure-stdlib HTTP/1.1 keep-alive connection over Windows Named Pipe or AF_UNIX."""
+
+    def __init__(self, ipc_path: str, port: int, timeout: float = 15.0) -> None:
+        self.ipc_path = ipc_path
+        self.port = port
+        self.timeout = timeout
+        self._buf = bytearray()
+        self._closed = False
+        self._handle: Any = None
+        self._sock: Optional[socket.socket] = None
+        self._k32: Any = None
+        if os.name == "nt":
+            self._connect_win_pipe(timeout)
+        else:
+            self._connect_unix_sock(timeout)
+
+    def _connect_win_pipe(self, timeout: float) -> None:
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        k32.ReadFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        k32.WriteFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+        self._k32 = k32
+
+        generic_rw = 0xC0000000
+        open_existing = 3
+        invalid = ctypes.c_void_p(-1).value
+        error_file_not_found = 2
+        error_pipe_busy = 231
+        deadline = time.monotonic() + max(0.5, min(timeout, 5.0))
+        while True:
+            handle = k32.CreateFileW(self.ipc_path, generic_rw, 0, None, open_existing, 0, None)
+            if handle and handle != invalid:
+                self._handle = handle
+                return
+            err = ctypes.GetLastError()
+            if err == error_file_not_found:
+                raise _LocalIpcUnavailable(f"Named pipe not found: {self.ipc_path}")
+            if err == error_pipe_busy and time.monotonic() < deadline:
+                k32.WaitNamedPipeW(self.ipc_path, 100)
+                continue
+            raise OSError(f"CreateFileW failed for {self.ipc_path}: WinError {err}")
+
+    def _connect_unix_sock(self, timeout: float) -> None:
+        if not hasattr(socket, "AF_UNIX") or not os.path.exists(self.ipc_path):
+            raise _LocalIpcUnavailable(f"Unix socket not found: {self.ipc_path}")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(self.ipc_path)
+        except OSError as exc:
+            sock.close()
+            raise _LocalIpcUnavailable(f"Unix socket connect failed: {exc}") from exc
+        self._sock = sock
+
+    def _write_all(self, data: bytes) -> None:
+        if self._closed:
+            raise ConnectionError("IPC connection closed")
+        if self._k32 is not None:
+            view = memoryview(data)
+            sent = 0
+            nwrit = ctypes.c_uint32(0)
+            total = len(data)
+            while sent < total:
+                chunk = bytes(view[sent:])
+                ok = self._k32.WriteFile(
+                    ctypes.c_void_p(self._handle),
+                    chunk,
+                    len(chunk),
+                    ctypes.byref(nwrit),
+                    None,
+                )
+                if not ok or nwrit.value == 0:
+                    raise ConnectionError(f"Pipe write failed: WinError {ctypes.GetLastError()}")
+                sent += nwrit.value
+        elif self._sock is not None:
+            self._sock.sendall(data)
+
+    def _read_some(self, n: int = 65536) -> bytes:
+        if self._closed:
+            return b""
+        if self._k32 is not None:
+            buf = ctypes.create_string_buffer(n)
+            nread = ctypes.c_uint32(0)
+            ok = self._k32.ReadFile(
+                ctypes.c_void_p(self._handle),
+                buf,
+                n,
+                ctypes.byref(nread),
+                None,
+            )
+            if not ok or nread.value == 0:
+                return b""
+            return buf.raw[: nread.value]
+        if self._sock is not None:
+            return self._sock.recv(n)
+        return b""
+
+    def _read_until(self, sep: bytes) -> bytes:
+        while True:
+            idx = self._buf.find(sep)
+            if idx != -1:
+                end = idx + len(sep)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            chunk = self._read_some(65536)
+            if not chunk:
+                raise ConnectionError("EOF reading IPC HTTP header")
+            self._buf.extend(chunk)
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._read_some(max(65536, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("EOF reading IPC HTTP body")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _read_line(self) -> bytes:
+        return self._read_until(b"\n")
+
+    def _read_chunked(self) -> bytes:
+        parts: List[bytes] = []
+        while True:
+            line = self._read_line()
+            size = int(line.split(b";", 1)[0].strip(), 16)
+            if size == 0:
+                self._read_line()
+                break
+            parts.append(self._read_exact(size))
+            self._read_exact(2)
+        return b"".join(parts)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+    ) -> Tuple[int, Dict[str, str], bytes, bool]:
+        lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{self.port}"]
+        for k, v in headers.items():
+            if k.lower() == "host":
+                continue
+            lines.append(f"{k}: {v}")
+        if body is not None:
+            lines.append(f"Content-Length: {len(body)}")
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+        if body:
+            raw_req += body
+        self._write_all(raw_req)
+
+        header_block = self._read_until(b"\r\n\r\n").decode("latin-1")
+        h_lines = header_block.split("\r\n")
+        status_parts = h_lines[0].split(" ", 2)
+        status = int(status_parts[1]) if len(status_parts) >= 2 else 500
+        resp_headers: Dict[str, str] = {}
+        for hl in h_lines[1:]:
+            if ":" in hl:
+                k, v = hl.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+
+        if resp_headers.get("transfer-encoding", "").lower() == "chunked":
+            raw_body = self._read_chunked()
+        elif "content-length" in resp_headers:
+            cl = int(resp_headers["content-length"])
+            raw_body = self._read_exact(cl) if cl > 0 else b""
+        else:
+            chunks: List[bytes] = [bytes(self._buf)]
+            self._buf.clear()
+            while True:
+                c = self._read_some(65536)
+                if not c:
+                    break
+                chunks.append(c)
+            raw_body = b"".join(chunks)
+            return status, resp_headers, raw_body, False
+
+        conn_hdr = resp_headers.get("connection", "").lower()
+        keep = "close" not in conn_hdr and status < 500
+        return status, resp_headers, raw_body, keep
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._k32 is not None and self._handle:
+            try:
+                self._k32.CloseHandle(ctypes.c_void_p(self._handle))
+            except Exception:
+                pass
+            self._handle = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
 
 
 class MachDiveError(RuntimeError):
     """Raised when the MachDive daemon or binary returns an error."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        retry_after: Optional[float] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.payload = payload
 
 
 def session_file_path() -> Path:
@@ -50,7 +296,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive client for MachDive v3.2.0 (Sentinel Live).
+    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.2 (Sentinel Velocity).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
@@ -88,33 +334,97 @@ class MachDiveClient:
         self._port: Optional[int] = None
         self._token: Optional[str] = token
         self._refresh_token: Optional[str] = None
-        self._conn: Optional[http.client.HTTPConnection] = None
+        self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(maxsize=8)
+        self._ipc_pool: queue.LifoQueue[_LocalIpcHttpConn] = queue.LifoQueue(maxsize=8)
+        self._ipc_disabled_port: Optional[int] = None
         self._lock = threading.Lock()
 
+    def _ipc_endpoint_for_port(self, port: int) -> str:
+        if os.name == "nt":
+            return rf"\\.\pipe\machdive-{port}"
+        return str(session_file_path().parent / f"machdive-{port}.sock")
+
     def _close_conn(self) -> None:
-        if self._conn is not None:
+        while True:
             try:
-                self._conn.close()
+                conn = self._conn_pool.get_nowait()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            except queue.Empty:
+                break
+        while True:
+            try:
+                ipc = self._ipc_pool.get_nowait()
+                ipc.close()
+            except queue.Empty:
+                break
+
+    def _checkout_ipc_conn(self, timeout: float = 15.0) -> _LocalIpcHttpConn:
+        while True:
+            try:
+                ipc = self._ipc_pool.get_nowait()
+            except queue.Empty:
+                break
+            if ipc.port == self._port and not ipc._closed:
+                return ipc
+            ipc.close()
+        return _LocalIpcHttpConn(self._ipc_endpoint_for_port(self._port), self._port, timeout=timeout)
+
+    def _checkin_ipc_conn(self, ipc: _LocalIpcHttpConn) -> None:
+        if ipc.port != self._port or ipc._closed:
+            ipc.close()
+            return
+        try:
+            self._ipc_pool.put_nowait(ipc)
+        except queue.Full:
+            ipc.close()
+
+    def _checkout_conn(self, timeout: float = 15.0) -> http.client.HTTPConnection:
+        while True:
+            try:
+                conn = self._conn_pool.get_nowait()
+            except queue.Empty:
+                break
+            if conn.port == self._port and conn.sock is not None:
+                conn.timeout = timeout
+                try:
+                    conn.sock.settimeout(timeout)
+                    return conn
+                except OSError:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return conn
+
+    def _checkin_conn(self, conn: http.client.HTTPConnection) -> None:
+        if conn.port != self._port or conn.sock is None:
+            try:
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
-
-    def _get_conn(self, timeout: float = 15.0) -> http.client.HTTPConnection:
-        if self._conn is None or self._conn.port != self._port:
-            self._close_conn()
-            conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
-            conn.connect()
-            if conn.sock is not None:
-                try:
-                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-            self._conn = conn
-        else:
-            self._conn.timeout = timeout
-            if self._conn.sock is not None:
-                self._conn.sock.settimeout(timeout)
-        return self._conn
+            return
+        try:
+            self._conn_pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _load_session(self) -> bool:
         path = session_file_path()
@@ -172,7 +482,7 @@ class MachDiveClient:
             )
 
     def ensure_running(self) -> None:
-        if self._port and self._token and self._conn is not None:
+        if self._port and self._token:
             return
         if self._load_session() and self._health_ok():
             self._verify_capabilities()
@@ -274,59 +584,186 @@ class MachDiveClient:
         with self._lock:
             self.ensure_running()
             use_token = token_override if token_override is not None else self._token
-            if not use_token:
-                raise MachDiveError(
-                    f"Missing bearer token for role='{self.role}'"
-                    + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
-                )
-            body: Optional[bytes] = None
-            headers = {
-                "Authorization": f"Bearer {use_token}",
-                "Connection": "keep-alive",
-            }
-            if payload is not None:
-                body = json.dumps(payload).encode("utf-8")
-                headers["Content-Type"] = "application/json"
+        if not use_token:
+            raise MachDiveError(
+                f"Missing bearer token for role='{self.role}'"
+                + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
+            )
+        body: Optional[bytes] = None
+        headers = {
+            "Authorization": f"Bearer {use_token}",
+            "Connection": "keep-alive",
+        }
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
 
-            last_err: Optional[Exception] = None
-            refreshed = False
-            for attempt in range(2):
+        last_err: Optional[Exception] = None
+        refreshed = False
+        for attempt in range(2):
+            # Fast path: owner-only local IPC (Named Pipe on Windows / Unix domain socket on POSIX).
+            if self._port and self._ipc_disabled_port != self._port:
+                ipc: Optional[_LocalIpcHttpConn] = None
+                ipc_keep = False
                 try:
-                    conn = self._get_conn(timeout=timeout)
-                    conn.request(method, path, body=body, headers=headers)
-                    resp = conn.getresponse()
-                    raw = resp.read()
-                    if resp.status == 401 and not refreshed and self.role != "admin" and token_override is None:
+                    ipc = self._checkout_ipc_conn(timeout=timeout)
+                    status, resp_headers, raw, ipc_keep = ipc.request(method, path, body=body, headers=headers)
+                    retry_hdr = resp_headers.get("retry-after")
+                    if status == 401 and not refreshed and self.role != "admin" and token_override is None:
                         refreshed = True
                         try:
-                            self.refresh_session()
-                            use_token = self._token
+                            with self._lock:
+                                self.refresh_session()
+                                use_token = self._token
                             headers["Authorization"] = f"Bearer {use_token}"
+                            if ipc_keep:
+                                self._checkin_ipc_conn(ipc)
+                                ipc = None
                             continue
                         except Exception:
                             pass
-                    if resp.status >= 400:
+                    if status >= 400:
                         msg = raw.decode("utf-8", errors="replace")
                         if use_token and use_token in msg:
                             msg = msg.replace(use_token, "[REDACTED]")
-                        raise MachDiveError(f"HTTP {resp.status} on {path}: {msg}")
+                        parsed_payload: Optional[Dict[str, Any]] = None
+                        try:
+                            p = json.loads(msg)
+                            if isinstance(p, dict):
+                                parsed_payload = p
+                        except Exception:
+                            pass
+                        retry_after: Optional[float] = None
+                        if retry_hdr:
+                            try:
+                                retry_after = float(retry_hdr)
+                            except ValueError:
+                                retry_after = None
+                        elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
+                            try:
+                                retry_after = float(parsed_payload["retry_after_secs"])
+                            except (TypeError, ValueError):
+                                retry_after = None
+                        if ipc_keep:
+                            self._checkin_ipc_conn(ipc)
+                            ipc = None
+                        raise MachDiveError(
+                            f"HTTP {status} on {path}: {msg}",
+                            status_code=status,
+                            retry_after=retry_after,
+                            payload=parsed_payload,
+                        )
+                    if ipc_keep:
+                        self._checkin_ipc_conn(ipc)
+                        ipc = None
                     return json.loads(raw.decode("utf-8"))
+                except _LocalIpcUnavailable:
+                    self._ipc_disabled_port = self._port
+                    if ipc is not None:
+                        ipc.close()
                 except MachDiveError:
                     raise
                 except Exception as exc:
                     last_err = exc
-                    self._close_conn()
+                    if ipc is not None:
+                        ipc.close()
                     if attempt == 0:
+                        with self._lock:
+                            if not (self._load_session() and self._health_ok()):
+                                break
+                            if token_override is None:
+                                use_token = self._token
+                        headers["Authorization"] = f"Bearer {use_token}"
+                        continue
+                finally:
+                    if ipc is not None and not ipc_keep:
+                        ipc.close()
+
+            conn: Optional[http.client.HTTPConnection] = None
+            keep = False
+            try:
+                conn = self._checkout_conn(timeout=timeout)
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                retry_hdr = resp.getheader("Retry-After")
+                keep = resp.status < 500 and not resp.will_close
+                if resp.status == 401 and not refreshed and self.role != "admin" and token_override is None:
+                    refreshed = True
+                    try:
+                        with self._lock:
+                            self.refresh_session()
+                            use_token = self._token
+                        headers["Authorization"] = f"Bearer {use_token}"
+                        if keep:
+                            self._checkin_conn(conn)
+                            conn = None
+                        continue
+                    except Exception:
+                        pass
+                if resp.status >= 400:
+                    msg = raw.decode("utf-8", errors="replace")
+                    if use_token and use_token in msg:
+                        msg = msg.replace(use_token, "[REDACTED]")
+                    parsed_payload: Optional[Dict[str, Any]] = None
+                    try:
+                        p = json.loads(msg)
+                        if isinstance(p, dict):
+                            parsed_payload = p
+                    except Exception:
+                        pass
+                    retry_after: Optional[float] = None
+                    if retry_hdr:
+                        try:
+                            retry_after = float(retry_hdr)
+                        except ValueError:
+                            retry_after = None
+                    elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
+                        try:
+                            retry_after = float(parsed_payload["retry_after_secs"])
+                        except (TypeError, ValueError):
+                            retry_after = None
+                    if keep:
+                        self._checkin_conn(conn)
+                        conn = None
+                    raise MachDiveError(
+                        f"HTTP {resp.status} on {path}: {msg}",
+                        status_code=resp.status,
+                        retry_after=retry_after,
+                        payload=parsed_payload,
+                    )
+                if keep:
+                    self._checkin_conn(conn)
+                    conn = None
+                return json.loads(raw.decode("utf-8"))
+            except MachDiveError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                if attempt == 0:
+                    with self._lock:
                         if not (self._load_session() and self._health_ok()):
                             break
                         if token_override is None:
                             use_token = self._token
-                            headers["Authorization"] = f"Bearer {use_token}"
-                        continue
-            err_text = str(last_err)
-            if use_token and use_token in err_text:
-                err_text = err_text.replace(use_token, "[REDACTED]")
-            raise MachDiveError(f"Request {path} failed: {err_text}") from None
+                    headers["Authorization"] = f"Bearer {use_token}"
+                    continue
+            finally:
+                if conn is not None and not keep:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        err_text = str(last_err)
+        if use_token and use_token in err_text:
+            err_text = err_text.replace(use_token, "[REDACTED]")
+        raise MachDiveError(f"Request {path} failed: {err_text}") from None
 
     def ws_live_url(self, frames: bool = True, fps: int = 30, mode: str = "stream") -> str:
         self.ensure_running()
@@ -385,21 +822,21 @@ class MachDiveClient:
         filmstrip_frames: int = 4,
         filmstrip_seconds: float = 1.5,
         draw_grid: bool = True,
+        region: Optional[Dict[str, int]] = None,
     ) -> Dict[str, Any]:
-        return self._request(
-            "POST",
-            "/observe",
-            {
-                "mode": mode,
-                "scale": scale,
-                "quality": quality,
-                "include_elements": include_elements,
-                "app_filter": app_filter,
-                "filmstrip_frames": filmstrip_frames,
-                "filmstrip_seconds": filmstrip_seconds,
-                "draw_grid": draw_grid,
-            },
-        )
+        payload: Dict[str, Any] = {
+            "mode": mode,
+            "scale": scale,
+            "quality": quality,
+            "include_elements": include_elements,
+            "app_filter": app_filter,
+            "filmstrip_frames": filmstrip_frames,
+            "filmstrip_seconds": filmstrip_seconds,
+            "draw_grid": draw_grid,
+        }
+        if region is not None:
+            payload["region"] = region
+        return self._request("POST", "/observe", payload)
 
     def watch(
         self,
@@ -455,6 +892,7 @@ class MachDiveClient:
         settle_after: bool = False,
         settle_quiet_ms: int = 90,
         return_observation: bool = False,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "steps": steps,
@@ -466,6 +904,8 @@ class MachDiveClient:
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
         return self._request("POST", "/act", payload, timeout=30.0)
 
     def clip(
@@ -520,13 +960,40 @@ class MachDiveClient:
             {"tx_id": tx_id, "confirmed_outcome": confirmed_outcome, "note": note},
         )
 
-    def voice_tool_call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def voice_tool_call(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        call_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: float = 15.0,
+    ) -> Dict[str, Any]:
         """Executes a validated voice provider tool call through MachDive's Operator-capped router."""
-        return self._request(
-            "POST",
-            "/voice/tool-call",
-            {"name": name, "arguments": arguments or {}},
-        )
+        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        if call_id is not None:
+            payload["call_id"] = call_id
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        return self._request("POST", "/voice/tool-call", payload, timeout=timeout)
+
+    def tx_status(
+        self,
+        tx_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """Queries explicit action/tool transaction lifecycle state (F-07, F-13)."""
+        params: Dict[str, str] = {}
+        if tx_id is not None:
+            params["tx_id"] = tx_id
+        if idempotency_key is not None:
+            params["idempotency_key"] = idempotency_key
+        qs = urlencode(params)
+        return self._request("GET", f"/tx/status?{qs}", timeout=timeout)
+
+    def report_voice_health(self, health: Dict[str, Any], timeout: float = 5.0) -> Dict[str, Any]:
+        """Posts sanitized bridge/audio/provider health telemetry to MachDive status (F-15)."""
+        return self._request("POST", "/voice/health", health, timeout=timeout)
 
     def record_voice_turn(
         self,
@@ -574,6 +1041,7 @@ class MachDiveClient:
         execute: bool = True,
         observe_context: bool = True,
         approval_token: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Unified typed or voice conversational turn sharing the same session and safety engine."""
         payload: Dict[str, Any] = {
@@ -584,6 +1052,8 @@ class MachDiveClient:
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
         return self._request("POST", "/interact", payload)
 
     def conversation(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
@@ -634,3 +1104,240 @@ class MachDiveClient:
                     self._proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     self._proc.terminate()
+
+
+class AsyncMachDiveClient:
+    """Zero-dependency asyncio HTTP/1.1 keep-alive (TCP_NODELAY) client for MachDive voice bridges.
+
+    Avoids blocking the asyncio event loop on tool dispatch or transcript writes (F-03, F-06).
+    Wraps a `MachDiveClient` to reuse session discovery, role tokens, and startup logic.
+    """
+
+    def __init__(self, sync_client: MachDiveClient, max_pool: int = 8) -> None:
+        self._sync = sync_client
+        self._max_pool = max(1, max_pool)
+        self._pool: asyncio.Queue[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = asyncio.Queue(
+            maxsize=self._max_pool
+        )
+        self._closed = False
+
+    async def _acquire(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, int]:
+        port = self._sync._port
+        if not port:
+            await asyncio.to_thread(self._sync.ensure_running)
+            port = self._sync._port
+        if not port:
+            raise MachDiveError("MachDive daemon port is unavailable")
+        while not self._pool.empty():
+            reader, writer = self._pool.get_nowait()
+            if not writer.is_closing() and not reader.at_eof():
+                return reader, writer, port
+            try:
+                writer.close()
+            except Exception:
+                pass
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return reader, writer, port
+
+    def _release(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, keep: bool) -> None:
+        if keep and not self._closed and not writer.is_closing() and not reader.at_eof():
+            try:
+                self._pool.put_nowait((reader, writer))
+                return
+            except asyncio.QueueFull:
+                pass
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+    async def _read_chunked(self, reader: asyncio.StreamReader) -> bytes:
+        chunks: List[bytes] = []
+        while True:
+            size_line = await reader.readline()
+            if not size_line:
+                break
+            size_str = size_line.split(b";", 1)[0].strip()
+            size = int(size_str, 16)
+            if size == 0:
+                await reader.readline()
+                break
+            chunks.append(await reader.readexactly(size))
+            await reader.readexactly(2)
+        return b"".join(chunks)
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        if os.name == "nt" and self._sync._port and self._sync._ipc_disabled_port != self._sync._port:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._sync._request, method, path, payload, timeout),
+                timeout=timeout,
+            )
+        if not self._sync._port or not self._sync._token:
+            await asyncio.to_thread(self._sync.ensure_running)
+        if os.name == "nt" and self._sync._port and self._sync._ipc_disabled_port != self._sync._port:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._sync._request, method, path, payload, timeout),
+                timeout=timeout,
+            )
+        token = self._sync._token
+        if not token:
+            raise MachDiveError(f"Missing bearer token for role='{self._sync.role}'")
+
+        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
+
+        async def _do_once(use_tok: str) -> tuple[int, Dict[str, str], bytes]:
+            reader, writer, port = await self._acquire()
+            keep = False
+            try:
+                hdr_lines = [
+                    f"{method} {path} HTTP/1.1",
+                    f"Host: 127.0.0.1:{port}",
+                    f"Authorization: Bearer {use_tok}",
+                    "Connection: keep-alive",
+                ]
+                if payload is not None:
+                    hdr_lines.append("Content-Type: application/json")
+                    hdr_lines.append(f"Content-Length: {len(body_bytes)}")
+                raw_req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii") + body_bytes
+                writer.write(raw_req)
+                await writer.drain()
+
+                status_line = await reader.readline()
+                if not status_line:
+                    raise MachDiveError(f"Empty HTTP response on {path}")
+                parts = status_line.decode("ascii", "replace").strip().split(" ", 2)
+                status = int(parts[1]) if len(parts) >= 2 else 500
+                resp_headers: Dict[str, str] = {}
+                while True:
+                    line = await reader.readline()
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+                    decoded = line.decode("latin-1").strip()
+                    if ":" in decoded:
+                        k, v = decoded.split(":", 1)
+                        resp_headers[k.strip().lower()] = v.strip()
+
+                if resp_headers.get("transfer-encoding", "").lower() == "chunked":
+                    raw_body = await self._read_chunked(reader)
+                elif "content-length" in resp_headers:
+                    cl = int(resp_headers["content-length"])
+                    raw_body = await reader.readexactly(cl) if cl > 0 else b""
+                else:
+                    raw_body = await reader.read()
+                    keep = False
+
+                conn_hdr = resp_headers.get("connection", "").lower()
+                keep = "close" not in conn_hdr and status < 500 and "content-length" in resp_headers
+                return status, resp_headers, raw_body
+            finally:
+                self._release(reader, writer, keep)
+
+        status, resp_headers, raw_body = await asyncio.wait_for(_do_once(token), timeout=timeout)
+        if status == 401 and self._sync.role != "admin":
+            try:
+                await asyncio.to_thread(self._sync.refresh_session)
+                token = self._sync._token or token
+                status, resp_headers, raw_body = await asyncio.wait_for(_do_once(token), timeout=timeout)
+            except Exception:
+                pass
+
+        if status >= 400:
+            msg = raw_body.decode("utf-8", errors="replace")
+            if token and token in msg:
+                msg = msg.replace(token, "[REDACTED]")
+            parsed_payload: Optional[Dict[str, Any]] = None
+            try:
+                p = json.loads(msg)
+                if isinstance(p, dict):
+                    parsed_payload = p
+            except Exception:
+                pass
+            retry_after: Optional[float] = None
+            ra = resp_headers.get("retry-after")
+            if ra:
+                try:
+                    retry_after = float(ra)
+                except ValueError:
+                    retry_after = None
+            elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
+                try:
+                    retry_after = float(parsed_payload["retry_after_secs"])
+                except (TypeError, ValueError):
+                    retry_after = None
+            raise MachDiveError(
+                f"HTTP {status} on {path}: {msg}",
+                status_code=status,
+                retry_after=retry_after,
+                payload=parsed_payload,
+            )
+        return json.loads(raw_body.decode("utf-8"))
+
+    async def voice_tool_call(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        call_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        if call_id is not None:
+            payload["call_id"] = call_id
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        return await self.request("POST", "/voice/tool-call", payload, timeout=timeout)
+
+    async def record_voice_turn(
+        self,
+        speaker: str,
+        text: str,
+        mode: str = "voice",
+        intent: Optional[str] = None,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "speaker": speaker,
+            "mode": mode,
+            "text": text,
+            "requires_approval": False,
+        }
+        if intent is not None:
+            payload["intent"] = intent
+        return await self.request("POST", "/voice/turn", payload, timeout=timeout)
+
+    async def tx_status(
+        self,
+        tx_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: float = 3.0,
+    ) -> Dict[str, Any]:
+        params: Dict[str, str] = {}
+        if tx_id is not None:
+            params["tx_id"] = tx_id
+        if idempotency_key is not None:
+            params["idempotency_key"] = idempotency_key
+        return await self.request("GET", f"/tx/status?{urlencode(params)}", timeout=timeout)
+
+    async def report_voice_health(self, health: Dict[str, Any], timeout: float = 3.0) -> Dict[str, Any]:
+        return await self.request("POST", "/voice/health", health, timeout=timeout)
+
+    async def close(self) -> None:
+        self._closed = True
+        while not self._pool.empty():
+            try:
+                _, writer = self._pool.get_nowait()
+                writer.close()
+            except Exception:
+                pass

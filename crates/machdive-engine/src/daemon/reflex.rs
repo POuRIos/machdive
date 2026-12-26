@@ -122,6 +122,9 @@ pub async fn reflex_internal(
     let mut t_trigger = Instant::now();
 
     loop {
+        let notified = state.frame_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if state.safety.is_stopped() || state.input.is_escape_pressed() {
             if state.input.is_escape_pressed() {
                 state
@@ -199,8 +202,7 @@ pub async fn reflex_internal(
         if t0.elapsed() >= timeout {
             break;
         }
-        let _ =
-            tokio::time::timeout(Duration::from_millis(15), state.frame_notify.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(15), notified).await;
     }
 
     let wait_ms = t_trigger.duration_since(t0).as_secs_f32() * 1000.0;
@@ -234,6 +236,7 @@ pub async fn reflex_internal(
             settle_after: false,
             settle_quiet_ms: 60,
             return_observation: false,
+            idempotency_key: None,
         },
         role,
     )

@@ -1,9 +1,10 @@
 use crate::protocol::{ImageFormat, ObserveMode, Rect, UiElement};
 use crate::ring_buffer::FrameSlot;
-use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder, Rgb, RgbImage};
+use parking_lot::{Condvar, Mutex};
 use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 
 /// Result of compositing and encoding an observation image.
 pub struct RenderedObservation {
@@ -56,6 +57,20 @@ pub fn apply_allowlist_mask_in_frame(
     apply_allowlist_mask(bgra, width, height, &local);
 }
 
+const MASK_PIXEL: [u8; 4] = [12, 14, 18, 255];
+
+#[inline]
+fn fill_mask_span(bgra: &mut [u8], row: usize, x0: usize, x1: usize) {
+    let start = row + x0 * 4;
+    let end = (row + x1 * 4).min(bgra.len());
+    if start >= end {
+        return;
+    }
+    for px in bgra[start..end].as_chunks_mut::<4>().0 {
+        *px = MASK_PIXEL;
+    }
+}
+
 /// Zeroes out pixels in `bgra` inside any privacy-masked rectangle (in-place in RAM).
 pub fn apply_privacy_masks(bgra: &mut [u8], width: u32, height: u32, masks: &[Rect]) {
     if masks.is_empty() || width == 0 || height == 0 {
@@ -72,16 +87,7 @@ pub fn apply_privacy_masks(bgra: &mut [u8], width: u32, height: u32, masks: &[Re
         let y0 = r.y as usize;
         let y1 = y0 + r.h as usize;
         for y in y0..y1 {
-            let row = y * stride;
-            for x in x0..x1 {
-                let idx = row + x * 4;
-                if idx + 3 < bgra.len() {
-                    bgra[idx] = 12;
-                    bgra[idx + 1] = 14;
-                    bgra[idx + 2] = 18;
-                    bgra[idx + 3] = 255;
-                }
-            }
+            fill_mask_span(bgra, y * stride, x0, x1);
         }
     }
 }
@@ -108,17 +114,9 @@ pub fn apply_allowlist_mask(bgra: &mut [u8], width: u32, height: u32, allowed_re
 
     // Fast path when nothing is allowlisted: mask the entire frame.
     if clamped.is_empty() {
-        for y in 0..h_usize {
-            let row = y * stride;
-            for x in 0..w_usize {
-                let idx = row + x * 4;
-                if idx + 3 < bgra.len() {
-                    bgra[idx] = 12;
-                    bgra[idx + 1] = 14;
-                    bgra[idx + 2] = 18;
-                    bgra[idx + 3] = 255;
-                }
-            }
+        let end = (h_usize * stride).min(bgra.len());
+        for px in bgra[..end].as_chunks_mut::<4>().0 {
+            *px = MASK_PIXEL;
         }
         return;
     }
@@ -133,45 +131,21 @@ pub fn apply_allowlist_mask(bgra: &mut [u8], width: u32, height: u32, allowed_re
         }
         let row = y * stride;
         if spans.is_empty() {
-            for x in 0..w_usize {
-                let idx = row + x * 4;
-                if idx + 3 < bgra.len() {
-                    bgra[idx] = 12;
-                    bgra[idx + 1] = 14;
-                    bgra[idx + 2] = 18;
-                    bgra[idx + 3] = 255;
-                }
-            }
+            fill_mask_span(bgra, row, 0, w_usize);
             continue;
         }
         spans.sort_unstable_by_key(|s| s.0);
         let mut cursor_x = 0usize;
         for (sx0, sx1) in spans.iter().copied() {
             if sx0 > cursor_x {
-                for x in cursor_x..sx0.min(w_usize) {
-                    let idx = row + x * 4;
-                    if idx + 3 < bgra.len() {
-                        bgra[idx] = 12;
-                        bgra[idx + 1] = 14;
-                        bgra[idx + 2] = 18;
-                        bgra[idx + 3] = 255;
-                    }
-                }
+                fill_mask_span(bgra, row, cursor_x, sx0.min(w_usize));
             }
             if sx1 > cursor_x {
                 cursor_x = sx1;
             }
         }
         if cursor_x < w_usize {
-            for x in cursor_x..w_usize {
-                let idx = row + x * 4;
-                if idx + 3 < bgra.len() {
-                    bgra[idx] = 12;
-                    bgra[idx + 1] = 14;
-                    bgra[idx + 2] = 18;
-                    bgra[idx + 3] = 255;
-                }
-            }
+            fill_mask_span(bgra, row, cursor_x, w_usize);
         }
     }
 }
@@ -201,50 +175,786 @@ pub fn downscale_bgra_half(bgra: &[u8], src_w: u32, src_h: u32) -> (Vec<u8>, u32
     (out, dst_w, dst_h)
 }
 
-/// Converts BGRA buffer to an `RgbImage` scaled by `scale` (using fast nearest/box sampling).
+/// Fast BGRA-to-BGRA downscaler using a precomputed x-LUT and 4-byte pixel copies.
+/// Enables direct SIMD JPEG encoding from BGRA without allocating or swizzling an `RgbImage`.
+pub fn bgra_to_bgra_scaled(bgra: &[u8], src_w: u32, src_h: u32, scale: f32) -> (Vec<u8>, u32, u32) {
+    let s = scale.clamp(0.1, 1.0);
+    let dst_w = ((src_w as f32 * s).round() as u32).max(16);
+    let dst_h = ((src_h as f32 * s).round() as u32).max(16);
+    let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
+    let mut out = vec![0u8; dst_len];
+
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return (out, dst_w, dst_h);
+    }
+
+    let src_w_u64 = src_w as u64;
+    let src_h_u64 = src_h as u64;
+    let dst_w_u64 = dst_w as u64;
+    let dst_h_u64 = dst_h as u64;
+    let max_sx = src_w_u64 - 1;
+    let max_sy = src_h_u64 - 1;
+    let stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+
+    let mut x_offsets = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let sx = ((dx as u64 * src_w_u64) / dst_w_u64).min(max_sx) as usize;
+        x_offsets.push(sx * 4);
+    }
+
+    for dy in 0..dst_h as usize {
+        let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
+        let srow = &bgra[sy * stride..];
+        let drow = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        for (dst_px, &soff) in drow.as_chunks_mut::<4>().0.iter_mut().zip(x_offsets.iter()) {
+            dst_px.copy_from_slice(&srow[soff..soff + 4]);
+        }
+    }
+    (out, dst_w, dst_h)
+}
+
+/// Encodes a BGRA buffer directly to JPEG using SIMD-accelerated `jpeg-encoder` without RGB swizzle.
+pub fn encode_bgra_jpeg_direct(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, String), String> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let q = quality.clamp(35, 95);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut buf, q);
+    encoder.set_sampling_factor(if q < 90 {
+        jpeg_encoder::SamplingFactor::F_2_2
+    } else {
+        jpeg_encoder::SamplingFactor::F_1_1
+    });
+    encoder.set_optimized_huffman_tables(false);
+    encoder
+        .encode(
+            bgra,
+            width as u16,
+            height as u16,
+            jpeg_encoder::ColorType::Bgra,
+        )
+        .map_err(|e| format!("jpeg bgra encode failed: {e}"))?;
+    Ok((buf, "image/jpeg".to_string()))
+}
+
+fn parallel_jpeg_strips() -> usize {
+    static STRIPS: OnceLock<usize> = OnceLock::new();
+    *STRIPS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+    })
+}
+
+thread_local! {
+    static STRIP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type StripJob = Box<dyn FnOnce() + Send>;
+
+struct StripPoolInner {
+    state: Mutex<std::collections::VecDeque<StripJob>>,
+    wake: Condvar,
+}
+
+fn global_strip_pool() -> &'static Arc<StripPoolInner> {
+    static POOL: OnceLock<Arc<StripPoolInner>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let inner = Arc::new(StripPoolInner {
+            state: Mutex::new(std::collections::VecDeque::with_capacity(32)),
+            wake: Condvar::new(),
+        });
+        for i in 0..parallel_jpeg_strips().saturating_sub(1) {
+            let worker = Arc::clone(&inner);
+            let _ = std::thread::Builder::new()
+                .name(format!("machdive-jpg-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut q = worker.state.lock();
+                        while q.is_empty() {
+                            worker.wake.wait(&mut q);
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(f) = job {
+                        f();
+                    }
+                });
+        }
+        inner
+    })
+}
+
+fn run_parallel_strips<T, F>(count: usize, make_job: F) -> Vec<T>
+where
+    T: Send + 'static,
+    F: Fn(usize) -> T + Send + Sync + 'static,
+{
+    let pool = global_strip_pool();
+    let results: Arc<Vec<Mutex<Option<T>>>> =
+        Arc::new((0..count).map(|_| Mutex::new(None)).collect());
+    let remaining = Arc::new((Mutex::new(count - 1), Condvar::new()));
+    let job_fn = Arc::new(make_job);
+
+    if count > 1 {
+        let mut q = pool.state.lock();
+        for idx in 1..count {
+            let res_c = Arc::clone(&results);
+            let rem_c = Arc::clone(&remaining);
+            let fn_c = Arc::clone(&job_fn);
+            q.push_back(Box::new(move || {
+                let out = fn_c(idx);
+                *res_c[idx].lock() = Some(out);
+                let mut r = rem_c.0.lock();
+                *r = r.saturating_sub(1);
+                if *r == 0 {
+                    rem_c.1.notify_one();
+                }
+            }));
+        }
+        drop(q);
+        pool.wake.notify_all();
+    }
+
+    // Main thread executes strip 0 directly (zero extra wakeup latency).
+    let out0 = job_fn(0);
+    *results[0].lock() = Some(out0);
+
+    if count > 1 {
+        let mut r = remaining.0.lock();
+        while *r > 0 {
+            remaining.1.wait(&mut r);
+        }
+    }
+
+    results
+        .iter()
+        .map(|slot| slot.lock().take().expect("strip job result missing"))
+        .collect()
+}
+
+fn find_jpeg_sos_data_start(data: &[u8]) -> Result<usize, String> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return Err("Invalid JPEG SOI header".to_string());
+    }
+    let mut i = 2usize;
+    while i + 1 < data.len() {
+        if data[i] != 0xFF {
+            return Err("Malformed JPEG marker alignment".to_string());
+        }
+        let marker = data[i + 1];
+        if marker == 0xDA {
+            if i + 4 > data.len() {
+                return Err("Truncated JPEG SOS marker".to_string());
+            }
+            let seg_len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+            let start = i + 2 + seg_len;
+            if start > data.len() {
+                return Err("Truncated JPEG SOS payload".to_string());
+            }
+            return Ok(start);
+        }
+        if marker == 0xD9 {
+            return Err("Encountered EOI before SOS".to_string());
+        }
+        if i + 4 > data.len() {
+            return Err("Truncated JPEG marker length".to_string());
+        }
+        let seg_len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        if seg_len < 2 || i + 2 + seg_len > data.len() {
+            return Err("Invalid JPEG marker length".to_string());
+        }
+        i += 2 + seg_len;
+    }
+    Err("JPEG SOS marker not found".to_string())
+}
+
+/// Stitches independent Baseline JPEG horizontal strips encoded with identical quantization,
+/// Huffman tables, and `SamplingFactor` into a single valid ITU-T T.81 JPEG using `DRI`/`RSTm`.
+fn stitch_dri_jpeg(
+    strips: &[Vec<u8>],
+    full_height: u16,
+    restart_interval: u16,
+) -> Result<Vec<u8>, String> {
+    if strips.is_empty() {
+        return Err("No JPEG strips to stitch".to_string());
+    }
+    if strips.len() == 1 {
+        return Ok(strips[0].clone());
+    }
+    let s0 = &strips[0];
+    if s0.len() < 4 || s0[0] != 0xFF || s0[1] != 0xD8 {
+        return Err("Invalid first strip SOI header".to_string());
+    }
+
+    let total_est: usize = strips.iter().map(|s| s.len()).sum::<usize>() + 64;
+    let mut out = Vec::with_capacity(total_est);
+    out.extend_from_slice(&[0xFF, 0xD8]);
+
+    let mut i = 2usize;
+    let mut patched_sof = false;
+    let mut sos_data_start0 = 0usize;
+    while i + 1 < s0.len() {
+        if s0[i] != 0xFF {
+            return Err("Malformed marker in strip 0".to_string());
+        }
+        let marker = s0[i + 1];
+        if i + 4 > s0.len() {
+            return Err("Truncated marker in strip 0".to_string());
+        }
+        let seg_len = u16::from_be_bytes([s0[i + 2], s0[i + 3]]) as usize;
+        let seg_end = i + 2 + seg_len;
+        if seg_len < 2 || seg_end > s0.len() {
+            return Err("Invalid marker length in strip 0".to_string());
+        }
+
+        if marker == 0xC0 {
+            if seg_end < i + 7 {
+                return Err("Truncated SOF0 segment".to_string());
+            }
+            let h_bytes = full_height.to_be_bytes();
+            out.extend_from_slice(&s0[i..i + 5]);
+            out.extend_from_slice(&h_bytes);
+            out.extend_from_slice(&s0[i + 7..seg_end]);
+            patched_sof = true;
+            i = seg_end;
+        } else if marker == 0xDA {
+            let ri = restart_interval.to_be_bytes();
+            out.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04, ri[0], ri[1]]);
+            out.extend_from_slice(&s0[i..seg_end]);
+            sos_data_start0 = seg_end;
+            break;
+        } else {
+            out.extend_from_slice(&s0[i..seg_end]);
+            i = seg_end;
+        }
+    }
+    if !patched_sof || sos_data_start0 == 0 {
+        return Err("Missing SOF0 or SOS marker in strip 0".to_string());
+    }
+    if s0.len() < sos_data_start0 + 2 || s0[s0.len() - 2] != 0xFF || s0[s0.len() - 1] != 0xD9 {
+        return Err("Strip 0 missing trailing EOI".to_string());
+    }
+    out.extend_from_slice(&s0[sos_data_start0..s0.len() - 2]);
+
+    for (k, strip) in strips.iter().enumerate().skip(1) {
+        let start = find_jpeg_sos_data_start(strip)?;
+        if strip.len() < start + 2
+            || strip[strip.len() - 2] != 0xFF
+            || strip[strip.len() - 1] != 0xD9
+        {
+            return Err(format!("Strip {k} missing trailing EOI"));
+        }
+        let rst = 0xD0u8 + (((k - 1) & 7) as u8);
+        out.extend_from_slice(&[0xFF, rst]);
+        out.extend_from_slice(&strip[start..strip.len() - 2]);
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    Ok(out)
+}
+
+struct StripPlan {
+    sampling: jpeg_encoder::SamplingFactor,
+    strips: Vec<(u32, u32)>,
+    restart_interval: u16,
+}
+
+fn parallel_strip_plan(width: u32, height: u32, quality: u8) -> Option<StripPlan> {
+    let q = quality.clamp(35, 95);
+    let (sampling, mcu_size) = if q < 90 {
+        (jpeg_encoder::SamplingFactor::F_2_2, 16u32)
+    } else {
+        (jpeg_encoder::SamplingFactor::F_1_1, 8u32)
+    };
+    if height < 128 || width == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return None;
+    }
+    let mcu_cols = width.div_ceil(mcu_size);
+    let mcu_rows = height.div_ceil(mcu_size);
+    if mcu_rows < 2 {
+        return None;
+    }
+    let num_strips = parallel_jpeg_strips().min(mcu_rows as usize);
+    let rows_per_strip = mcu_rows.div_ceil(num_strips as u32);
+    let restart_interval = rows_per_strip.checked_mul(mcu_cols)?;
+    if restart_interval == 0 || restart_interval > u16::MAX as u32 {
+        return None;
+    }
+    let mut strips = Vec::with_capacity(num_strips);
+    let mut mcu_y = 0u32;
+    while mcu_y < mcu_rows {
+        let y0 = mcu_y * mcu_size;
+        let y1 = ((mcu_y + rows_per_strip) * mcu_size).min(height);
+        if y0 < y1 {
+            strips.push((y0, y1));
+        }
+        mcu_y += rows_per_strip;
+    }
+    if strips.len() < 2 {
+        return None;
+    }
+    Some(StripPlan {
+        sampling,
+        strips,
+        restart_interval: restart_interval as u16,
+    })
+}
+
+fn encode_raw_strip(
+    slice: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    sampling: jpeg_encoder::SamplingFactor,
+    color_type: jpeg_encoder::ColorType,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(32 * 1024);
+    let mut enc = jpeg_encoder::Encoder::new(&mut buf, quality);
+    enc.set_sampling_factor(sampling);
+    enc.set_optimized_huffman_tables(false);
+    enc.encode(slice, width as u16, height as u16, color_type)
+        .map_err(|e| format!("jpeg strip encode failed: {e}"))?;
+    Ok(buf)
+}
+
+/// Encodes a BGRA buffer to Baseline JPEG using 4-thread parallel `DRI`/`RST` strips (AVX2).
+pub fn encode_bgra_jpeg_parallel(
+    bgra: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, String), String> {
+    let q = quality.clamp(35, 95);
+    let Some(StripPlan {
+        sampling,
+        strips,
+        restart_interval: ri,
+    }) = parallel_strip_plan(width, height, q)
+    else {
+        return encode_bgra_jpeg_direct(&bgra, width, height, q);
+    };
+    let stride = width as usize * 4;
+    let strip_ranges = Arc::new(strips);
+    let n = strip_ranges.len();
+    let results = run_parallel_strips(n, move |idx| {
+        let (y0, y1) = strip_ranges[idx];
+        let start = y0 as usize * stride;
+        let end = y1 as usize * stride;
+        encode_raw_strip(
+            &bgra[start..end],
+            width,
+            y1 - y0,
+            q,
+            sampling,
+            jpeg_encoder::ColorType::Bgra,
+        )
+    });
+    let mut encoded = Vec::with_capacity(n);
+    for r in results {
+        encoded.push(r?);
+    }
+    let stitched = stitch_dri_jpeg(&encoded, height as u16, ri)?;
+    Ok((stitched, "image/jpeg".to_string()))
+}
+
+/// Encodes an RGB buffer to Baseline JPEG using 4-thread parallel `DRI`/`RST` strips (AVX2).
+pub fn encode_rgb_jpeg_parallel(
+    rgb: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, String), String> {
+    let q = quality.clamp(35, 95);
+    let Some(StripPlan {
+        sampling,
+        strips,
+        restart_interval: ri,
+    }) = parallel_strip_plan(width, height, q)
+    else {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut enc = jpeg_encoder::Encoder::new(&mut buf, q);
+        enc.set_sampling_factor(if q < 90 {
+            jpeg_encoder::SamplingFactor::F_2_2
+        } else {
+            jpeg_encoder::SamplingFactor::F_1_1
+        });
+        enc.set_optimized_huffman_tables(false);
+        enc.encode(
+            &rgb,
+            width as u16,
+            height as u16,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .map_err(|e| format!("jpeg rgb encode failed: {e}"))?;
+        return Ok((buf, "image/jpeg".to_string()));
+    };
+    let stride = width as usize * 3;
+    let strip_ranges = Arc::new(strips);
+    let n = strip_ranges.len();
+    let results = run_parallel_strips(n, move |idx| {
+        let (y0, y1) = strip_ranges[idx];
+        let start = y0 as usize * stride;
+        let end = y1 as usize * stride;
+        encode_raw_strip(
+            &rgb[start..end],
+            width,
+            y1 - y0,
+            q,
+            sampling,
+            jpeg_encoder::ColorType::Rgb,
+        )
+    });
+    let mut encoded = Vec::with_capacity(n);
+    for r in results {
+        encoded.push(r?);
+    }
+    let stitched = stitch_dri_jpeg(&encoded, height as u16, ri)?;
+    Ok((stitched, "image/jpeg".to_string()))
+}
+
+/// Fuses BGRA downscaling and 4-thread parallel `DRI`/`RST` Baseline JPEG encoding with zero
+/// full-frame intermediate allocation. Returns `(jpeg_bytes, mime_type, dst_width, dst_height)`.
+pub fn encode_bgra_scaled_jpeg_parallel(
+    bgra: Arc<Vec<u8>>,
+    src_w: u32,
+    src_h: u32,
+    scale: f32,
+    quality: u8,
+) -> Result<(Vec<u8>, String, u32, u32), String> {
+    let s = scale.clamp(0.1, 1.0);
+    let dst_w = ((src_w as f32 * s).round() as u32).max(16);
+    let dst_h = ((src_h as f32 * s).round() as u32).max(16);
+    let q = quality.clamp(35, 95);
+    let Some(StripPlan {
+        sampling,
+        strips,
+        restart_interval: ri,
+    }) = parallel_strip_plan(dst_w, dst_h, q)
+    else {
+        let (scaled, sw, sh) = bgra_to_bgra_scaled(&bgra, src_w, src_h, s);
+        let (bytes, mime) = encode_bgra_jpeg_direct(&scaled, sw, sh, q)?;
+        return Ok((bytes, mime, sw, sh));
+    };
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        let (scaled, sw, sh) = bgra_to_bgra_scaled(&bgra, src_w, src_h, s);
+        let (bytes, mime) = encode_bgra_jpeg_direct(&scaled, sw, sh, q)?;
+        return Ok((bytes, mime, sw, sh));
+    }
+
+    let src_w_u64 = src_w as u64;
+    let src_h_u64 = src_h as u64;
+    let dst_w_u64 = dst_w as u64;
+    let dst_h_u64 = dst_h as u64;
+    let max_sx = src_w_u64 - 1;
+    let max_sy = src_h_u64 - 1;
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+
+    let fast_half = (s - 0.5).abs() < 1e-4 && src_w >= dst_w * 2 && src_h >= dst_h * 2;
+    let x_offsets = if fast_half {
+        Arc::new(Vec::new())
+    } else {
+        let mut xo = Vec::with_capacity(dst_w as usize);
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w_u64) / dst_w_u64).min(max_sx) as usize;
+            xo.push(sx * 4);
+        }
+        Arc::new(xo)
+    };
+    let strip_ranges = Arc::new(strips);
+    let n = strip_ranges.len();
+
+    let results = run_parallel_strips(n, move |idx| {
+        let (y0, y1) = strip_ranges[idx];
+        let sh = (y1 - y0) as usize;
+        let needed = sh * dst_stride;
+        STRIP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.len() < needed {
+                scratch.resize(needed, 0);
+            }
+            let buf = &mut scratch[..needed];
+            if fast_half {
+                for row in 0..sh {
+                    let dy = y0 as usize + row;
+                    let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
+                    let srow = &bgra[sy * src_stride..];
+                    let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
+                    for (dx, dst_px) in drow.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let soff = dx * 8;
+                        dst_px.copy_from_slice(&srow[soff..soff + 4]);
+                    }
+                }
+            } else {
+                for row in 0..sh {
+                    let dy = y0 as usize + row;
+                    let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
+                    let srow = &bgra[sy * src_stride..];
+                    let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
+                    for (dst_px, &soff) in
+                        drow.as_chunks_mut::<4>().0.iter_mut().zip(x_offsets.iter())
+                    {
+                        dst_px.copy_from_slice(&srow[soff..soff + 4]);
+                    }
+                }
+            }
+            encode_raw_strip(
+                buf,
+                dst_w,
+                sh as u32,
+                q,
+                sampling,
+                jpeg_encoder::ColorType::Bgra,
+            )
+        })
+    });
+
+    let mut encoded = Vec::with_capacity(n);
+    for r in results {
+        encoded.push(r?);
+    }
+    let stitched = stitch_dri_jpeg(&encoded, dst_h as u16, ri)?;
+    Ok((stitched, "image/jpeg".to_string(), dst_w, dst_h))
+}
+
+/// Converts BGRA buffer to an `RgbImage` scaled by `scale` (fast precomputed x-LUT, direct slice write).
 pub fn bgra_to_rgb_scaled(bgra: &[u8], src_w: u32, src_h: u32, scale: f32) -> RgbImage {
     let s = scale.clamp(0.1, 1.0);
     let dst_w = ((src_w as f32 * s).round() as u32).max(16);
     let dst_h = ((src_h as f32 * s).round() as u32).max(16);
-    let mut out = RgbImage::new(dst_w, dst_h);
+    let dst_len = (dst_w as usize) * (dst_h as usize) * 3;
+    let mut out = vec![0u8; dst_len];
 
     if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
-        return out;
+        return RgbImage::from_raw(dst_w, dst_h, out).unwrap();
     }
 
+    let src_w_u64 = src_w as u64;
+    let src_h_u64 = src_h as u64;
+    let dst_w_u64 = dst_w as u64;
+    let dst_h_u64 = dst_h as u64;
+    let max_sx = src_w_u64 - 1;
+    let max_sy = src_h_u64 - 1;
     let stride = src_w as usize * 4;
-    for dy in 0..dst_h {
-        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
-        let row_off = sy * stride;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
-            let idx = row_off + sx * 4;
-            out.put_pixel(dx, dy, Rgb([bgra[idx + 2], bgra[idx + 1], bgra[idx]]));
+    let dst_stride = dst_w as usize * 3;
+
+    // Precompute source byte offsets once per column to avoid per-pixel division in the inner loop.
+    let mut x_offsets = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let sx = ((dx as u64 * src_w_u64) / dst_w_u64).min(max_sx) as usize;
+        x_offsets.push(sx * 4);
+    }
+
+    for dy in 0..dst_h as usize {
+        let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
+        let srow = &bgra[sy * stride..];
+        let drow = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        for (dst_px, &soff) in drow.as_chunks_mut::<3>().0.iter_mut().zip(x_offsets.iter()) {
+            dst_px[0] = srow[soff + 2];
+            dst_px[1] = srow[soff + 1];
+            dst_px[2] = srow[soff];
         }
     }
-    out
+    RgbImage::from_raw(dst_w, dst_h, out).unwrap()
 }
 
-/// Extracts a 1:1 native-resolution RGB crop from a BGRA buffer.
+/// Extracts a 1:1 native-resolution RGB crop from a BGRA buffer using direct slice writes.
 pub fn crop_bgra_to_rgb(bgra: &[u8], src_w: u32, src_h: u32, rect: Rect) -> RgbImage {
     let r = rect.clamp_to(src_w, src_h);
-    let cw = r.w.max(1);
-    let ch = r.h.max(1);
-    let mut out = RgbImage::new(cw, ch);
-    if bgra.len() < (src_w as usize * src_h as usize * 4) {
-        return out;
+    let cw = r.w.max(1) as usize;
+    let ch = r.h.max(1) as usize;
+    let mut out = vec![0u8; cw * ch * 3];
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return RgbImage::from_raw(cw as u32, ch as u32, out).unwrap();
     }
     let stride = src_w as usize * 4;
+    let dst_stride = cw * 3;
+    let rx = r.x as usize;
+    let ry = r.y as usize;
+    let max_sx = src_w as usize - 1;
+    let max_sy = src_h as usize - 1;
     for dy in 0..ch {
-        let sy = (r.y as usize + dy as usize).min(src_h as usize - 1);
-        let row_off = sy * stride;
+        let sy = (ry + dy).min(max_sy);
+        let srow = &bgra[sy * stride..];
+        let drow = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
         for dx in 0..cw {
-            let sx = (r.x as usize + dx as usize).min(src_w as usize - 1);
-            let idx = row_off + sx * 4;
-            out.put_pixel(dx, dy, Rgb([bgra[idx + 2], bgra[idx + 1], bgra[idx]]));
+            let sx = (rx + dx).min(max_sx);
+            let si = sx * 4;
+            let di = dx * 3;
+            drow[di] = srow[si + 2];
+            drow[di + 1] = srow[si + 1];
+            drow[di + 2] = srow[si];
         }
     }
-    out
+    RgbImage::from_raw(cw as u32, ch as u32, out).unwrap()
+}
+
+/// Extracts a 1:1 native-resolution packed BGRA crop from a BGRA buffer using row `copy_from_slice`.
+pub fn crop_bgra_packed(bgra: &[u8], src_w: u32, src_h: u32, rect: Rect) -> (Vec<u8>, u32, u32) {
+    let r = rect.clamp_to(src_w, src_h);
+    let cw = r.w.max(1) as usize;
+    let ch = r.h.max(1) as usize;
+    let mut out = vec![0u8; cw * ch * 4];
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return (out, cw as u32, ch as u32);
+    }
+    let src_stride = src_w as usize * 4;
+    let dst_stride = cw * 4;
+    let rx = r.x as usize;
+    let ry = r.y as usize;
+    let max_sy = src_h as usize - 1;
+    let row_bytes = (src_w as usize - rx).min(cw) * 4;
+    for dy in 0..ch {
+        let sy = (ry + dy).min(max_sy);
+        let src_start = sy * src_stride + rx * 4;
+        let dst_start = dy * dst_stride;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&bgra[src_start..src_start + row_bytes]);
+    }
+    (out, cw as u32, ch as u32)
+}
+
+/// Extracts and nearest-neighbor downscales a region directly from a BGRA buffer into an `RgbImage`
+/// without allocating a full-resolution intermediate crop or calling `imageops::resize`.
+pub fn crop_bgra_to_rgb_scaled(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rect: Rect,
+    scale: f32,
+) -> RgbImage {
+    let r = rect.clamp_to(src_w, src_h);
+    let s = scale.clamp(0.25, 1.0);
+    let cw = r.w.max(1);
+    let ch = r.h.max(1);
+    let dst_w = ((cw as f32 * s).round() as u32).max(16).min(cw.max(16));
+    let dst_h = ((ch as f32 * s).round() as u32).max(16).min(ch.max(16));
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return RgbImage::from_raw(dst_w, dst_h, out).unwrap();
+    }
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 3;
+    let rx = r.x as usize;
+    let ry = r.y as usize;
+    let max_sx = src_w as usize - 1;
+    let max_sy = src_h as usize - 1;
+    let cw_u64 = cw as u64;
+    let ch_u64 = ch as u64;
+    let dw_u64 = dst_w as u64;
+    let dh_u64 = dst_h as u64;
+
+    let mut x_offsets = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let sx = (rx + ((dx as u64 * cw_u64) / dw_u64) as usize).min(max_sx);
+        x_offsets.push(sx * 4);
+    }
+
+    for dy in 0..dst_h as usize {
+        let sy = (ry + ((dy as u64 * ch_u64) / dh_u64) as usize).min(max_sy);
+        let srow = &bgra[sy * src_stride..];
+        let drow = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        for (dst_px, &soff) in drow.as_chunks_mut::<3>().0.iter_mut().zip(x_offsets.iter()) {
+            dst_px[0] = srow[soff + 2];
+            dst_px[1] = srow[soff + 1];
+            dst_px[2] = srow[soff];
+        }
+    }
+    RgbImage::from_raw(dst_w, dst_h, out).unwrap()
+}
+
+/// Renders a screen-coordinate Region of Interest (ROI) directly from a redacted `FrameSlot`
+/// for ultra-low-latency chart, orderbook, and DOM scanning.
+pub fn render_region_observation(
+    latest: &FrameSlot,
+    region: Rect,
+    scale: f32,
+    quality: u8,
+    format: ImageFormat,
+    cursor: (i32, i32),
+    draw_grid: bool,
+) -> Result<RenderedObservation, String> {
+    let local = region
+        .to_frame_local(latest.origin_x, latest.origin_y)
+        .clamp_to(latest.width, latest.height);
+    if local.w == 0 || local.h == 0 {
+        return Err("Requested ROI region is outside the captured display bounds".to_string());
+    }
+    let local_cursor = (
+        cursor
+            .0
+            .saturating_sub(latest.origin_x)
+            .saturating_sub(local.x),
+        cursor
+            .1
+            .saturating_sub(latest.origin_y)
+            .saturating_sub(local.y),
+    );
+    let cursor_inside = local_cursor.0 >= 0
+        && local_cursor.0 < local.w as i32
+        && local_cursor.1 >= 0
+        && local_cursor.1 < local.h as i32;
+
+    // Zero-swizzle packed BGRA + parallel SIMD JPEG fast path for clean ROI scans.
+    if format == ImageFormat::Jpeg && !draw_grid && scale >= 0.99 && !cursor_inside {
+        let (packed, width, height) =
+            crop_bgra_packed(&latest.bgra, latest.width, latest.height, local);
+        let (bytes, mime_type) =
+            encode_bgra_jpeg_parallel(Arc::new(packed), width, height, quality)?;
+        return Ok(RenderedObservation {
+            width,
+            height,
+            mime_type,
+            bytes,
+            foveal_crop_rect: Some(local),
+        });
+    }
+
+    let mut patch = if scale < 0.99 {
+        crop_bgra_to_rgb_scaled(&latest.bgra, latest.width, latest.height, local, scale)
+    } else {
+        crop_bgra_to_rgb(&latest.bgra, latest.width, latest.height, local)
+    };
+    if draw_grid {
+        let label = format!("ROI ({},{}) {}X{}", region.x, region.y, local.w, local.h);
+        draw_label_badge(
+            &mut patch,
+            4,
+            4,
+            &label,
+            Rgb([10, 14, 22]),
+            Rgb([16, 185, 129]),
+        );
+    }
+    if cursor_inside {
+        draw_cursor_crosshair(
+            &mut patch,
+            local_cursor,
+            local.w,
+            local.h,
+            Rgb([255, 214, 0]),
+        );
+    }
+    let width = patch.width();
+    let height = patch.height();
+    let (bytes, mime_type) = match format {
+        ImageFormat::Jpeg => {
+            encode_rgb_jpeg_parallel(Arc::new(patch.into_raw()), width, height, quality)?
+        }
+        ImageFormat::Png => encode_rgb(&patch, format, quality)?,
+    };
+    Ok(RenderedObservation {
+        width,
+        height,
+        mime_type,
+        bytes,
+        foveal_crop_rect: Some(local),
+    })
 }
 
 /// Renders an observation image in the requested `ObserveMode`.
@@ -288,6 +998,17 @@ pub fn render_observation(
             copy
         })
         .collect();
+
+    if mode == ObserveMode::Foveal && format == ImageFormat::Jpeg && privacy_masks.is_empty() {
+        return render_foveal_bgra_fast(
+            latest,
+            scale,
+            quality,
+            local_cursor,
+            &local_elements,
+            draw_grid,
+        );
+    }
 
     let (canvas, foveal_crop_rect) = match mode {
         ObserveMode::TelemetryOnly => {
@@ -462,13 +1183,734 @@ pub fn render_observation(
 
     let width = canvas.width();
     let height = canvas.height();
-    let (bytes, mime_type) = encode_rgb(&canvas, format, quality)?;
+    let (bytes, mime_type) = match (format, mode) {
+        (ImageFormat::Jpeg, ObserveMode::Full | ObserveMode::Annotated | ObserveMode::Foveal) => {
+            encode_rgb_jpeg_parallel(Arc::new(canvas.into_raw()), width, height, quality)?
+        }
+        _ => encode_rgb(&canvas, format, quality)?,
+    };
     Ok(RenderedObservation {
         width,
         height,
         mime_type,
         bytes,
         foveal_crop_rect,
+    })
+}
+
+#[inline]
+fn put_bgra_px(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let idx = (y as usize * w as usize + x as usize) * 4;
+    if idx + 4 <= buf.len() {
+        buf[idx..idx + 4].copy_from_slice(&color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_outline_bgra(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) {
+    let wi = w as i32;
+    let hi = h as i32;
+    for x in x0.max(0)..=x1.min(wi - 1) {
+        put_bgra_px(buf, w, h, x, y0, color);
+        put_bgra_px(buf, w, h, x, y1, color);
+    }
+    for y in y0.max(0)..=y1.min(hi - 1) {
+        put_bgra_px(buf, w, h, x0, y, color);
+        put_bgra_px(buf, w, h, x1, y, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scaled_rect_bgra(
+    buf: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    region_w: u32,
+    region_h: u32,
+    rect: Rect,
+    screen_w: u32,
+    screen_h: u32,
+    color: [u8; 4],
+    thickness: i32,
+) {
+    if screen_w == 0 || screen_h == 0 {
+        return;
+    }
+    let sx = region_w as f32 / screen_w as f32;
+    let sy = region_h as f32 / screen_h as f32;
+    let x0 = (rect.x as f32 * sx).round() as i32;
+    let y0 = (rect.y as f32 * sy).round() as i32;
+    let x1 = ((rect.x + rect.w as i32) as f32 * sx).round() as i32;
+    let y1 = ((rect.y + rect.h as i32) as f32 * sy).round() as i32;
+    for t in 0..thickness {
+        let rx0 = (x0 + t).clamp(0, region_w as i32 - 1);
+        let rx1 = (x1 - t).clamp(0, region_w as i32 - 1);
+        let ry0 = (y0 + t).clamp(0, canvas_h.min(region_h) as i32 - 1);
+        let ry1 = (y1 - t).clamp(0, canvas_h.min(region_h) as i32 - 1);
+        draw_rect_outline_bgra(buf, canvas_w, canvas_h, rx0, ry0, rx1, ry1, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label_badge_bgra(
+    buf: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    x: u32,
+    y: u32,
+    text: &str,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    let chars: Vec<char> = text.chars().take(42).collect();
+    let box_w = (chars.len() as u32 * 4) + 4;
+    let box_h = 9u32;
+    for dy in 0..box_h {
+        if y + dy >= canvas_h {
+            break;
+        }
+        for dx in 0..box_w {
+            if x + dx >= canvas_w {
+                break;
+            }
+            put_bgra_px(
+                buf,
+                canvas_w,
+                canvas_h,
+                (x + dx) as i32,
+                (y + dy) as i32,
+                bg,
+            );
+        }
+    }
+    for (ci, ch) in chars.iter().enumerate() {
+        let glyph = glyph_3x5(*ch);
+        let cx = x + 2 + ci as u32 * 4;
+        let cy = y + 2;
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..3 {
+                if (bits >> (2 - col)) & 1 == 1 {
+                    let px = cx + col;
+                    let py = cy + row as u32;
+                    if px < canvas_w && py < canvas_h {
+                        put_bgra_px(buf, canvas_w, canvas_h, px as i32, py as i32, fg);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn put_bgra_px_band(buf: &mut [u8], w: u32, y0: u32, y1: u32, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0 || x >= w as i32 || y < y0 as i32 || y >= y1 as i32 {
+        return;
+    }
+    let local_y = (y - y0 as i32) as usize;
+    let idx = (local_y * w as usize + x as usize) * 4;
+    if idx + 4 <= buf.len() {
+        buf[idx..idx + 4].copy_from_slice(&color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_outline_bgra_band(
+    buf: &mut [u8],
+    w: u32,
+    y0: u32,
+    y1: u32,
+    x0: i32,
+    ry0: i32,
+    x1: i32,
+    ry1: i32,
+    color: [u8; 4],
+) {
+    let wi = w as i32;
+    if ry0 >= y0 as i32 && ry0 < y1 as i32 {
+        for x in x0.max(0)..=x1.min(wi - 1) {
+            put_bgra_px_band(buf, w, y0, y1, x, ry0, color);
+        }
+    }
+    if ry1 >= y0 as i32 && ry1 < y1 as i32 {
+        for x in x0.max(0)..=x1.min(wi - 1) {
+            put_bgra_px_band(buf, w, y0, y1, x, ry1, color);
+        }
+    }
+    let sy0 = ry0.max(y0 as i32);
+    let sy1 = ry1.min(y1 as i32 - 1);
+    for y in sy0..=sy1 {
+        put_bgra_px_band(buf, w, y0, y1, x0, y, color);
+        put_bgra_px_band(buf, w, y0, y1, x1, y, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scaled_rect_bgra_band(
+    buf: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    y0: u32,
+    y1: u32,
+    region_w: u32,
+    region_h: u32,
+    rect: Rect,
+    screen_w: u32,
+    screen_h: u32,
+    color: [u8; 4],
+    thickness: i32,
+) {
+    if screen_w == 0 || screen_h == 0 {
+        return;
+    }
+    let sx = region_w as f32 / screen_w as f32;
+    let sy = region_h as f32 / screen_h as f32;
+    let x0 = (rect.x as f32 * sx).round() as i32;
+    let ry0 = (rect.y as f32 * sy).round() as i32;
+    let x1 = ((rect.x + rect.w as i32) as f32 * sx).round() as i32;
+    let ry1 = ((rect.y + rect.h as i32) as f32 * sy).round() as i32;
+    for t in 0..thickness {
+        let rx0 = (x0 + t).clamp(0, region_w as i32 - 1);
+        let rx1 = (x1 - t).clamp(0, region_w as i32 - 1);
+        let clamped_y0 = (ry0 + t).clamp(0, canvas_h.min(region_h) as i32 - 1);
+        let clamped_y1 = (ry1 - t).clamp(0, canvas_h.min(region_h) as i32 - 1);
+        draw_rect_outline_bgra_band(
+            buf, canvas_w, y0, y1, rx0, clamped_y0, rx1, clamped_y1, color,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label_badge_bgra_band(
+    buf: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    y0: u32,
+    y1: u32,
+    x: u32,
+    y: u32,
+    text: &str,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    let box_h = 9u32;
+    if y + box_h <= y0 || y >= y1 {
+        return;
+    }
+    let chars: Vec<char> = text.chars().take(42).collect();
+    let box_w = (chars.len() as u32 * 4) + 4;
+    for dy in 0..box_h {
+        let py = y + dy;
+        if py >= canvas_h || py >= y1 {
+            break;
+        }
+        if py < y0 {
+            continue;
+        }
+        for dx in 0..box_w {
+            if x + dx >= canvas_w {
+                break;
+            }
+            put_bgra_px_band(buf, canvas_w, y0, y1, (x + dx) as i32, py as i32, bg);
+        }
+    }
+    for (ci, ch) in chars.iter().enumerate() {
+        let glyph = glyph_3x5(*ch);
+        let cx = x + 2 + ci as u32 * 4;
+        let cy = y + 2;
+        for (row, bits) in glyph.iter().enumerate() {
+            let py = cy + row as u32;
+            if py < y0 || py >= y1 || py >= canvas_h {
+                continue;
+            }
+            for col in 0..3 {
+                if (bits >> (2 - col)) & 1 == 1 {
+                    let px = cx + col;
+                    if px < canvas_w {
+                        put_bgra_px_band(buf, canvas_w, y0, y1, px as i32, py as i32, fg);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders `ObserveMode::Foveal` directly into parallel thread-local BGRA strips and encodes
+/// via ITU-T T.81 `DRI`/`RST` Baseline JPEG with zero full-frame intermediate allocations.
+fn render_foveal_bgra_fast(
+    latest: &FrameSlot,
+    scale: f32,
+    quality: u8,
+    local_cursor: (i32, i32),
+    local_elements: &[UiElement],
+    draw_grid: bool,
+) -> Result<RenderedObservation, String> {
+    let ov_scale = scale.clamp(0.28, 0.45);
+    let ov_w = ((latest.width as f32 * ov_scale).round() as u32).max(16);
+    let ov_h = ((latest.height as f32 * ov_scale).round() as u32).max(16);
+    let crop_rect = select_foveal_rect(latest, local_cursor);
+    let crop_w = crop_rect.w.max(1);
+    let crop_h = crop_rect.h.max(1);
+    let gap = 8u32;
+    let out_w = ov_w + gap + crop_w;
+    let out_h = ov_h.max(crop_h);
+    let q = quality.clamp(35, 95);
+
+    if let Some(StripPlan {
+        sampling,
+        strips,
+        restart_interval: ri,
+    }) = parallel_strip_plan(out_w, out_h, q)
+    {
+        let bg_px: [u8; 4] = [23, 15, 11, 255]; // RGB(11, 15, 23) in BGRA
+        let src_bgra = Arc::clone(&latest.bgra);
+        let src_w = latest.width;
+        let src_h = latest.height;
+        let has_src =
+            src_w > 0 && src_h > 0 && src_bgra.len() >= (src_w as usize * src_h as usize * 4);
+        let src_w_u64 = src_w as u64;
+        let src_h_u64 = src_h as u64;
+        let ov_w_u64 = ov_w as u64;
+        let ov_h_u64 = ov_h as u64;
+        let max_sx = src_w_u64.saturating_sub(1);
+        let max_sy = src_h_u64.saturating_sub(1);
+        let src_stride = src_w as usize * 4;
+        let dst_stride = out_w as usize * 4;
+        let rx = crop_rect.x.max(0) as usize;
+        let ry = crop_rect.y.max(0) as usize;
+        let fovea_ox = (ov_w + gap) as usize * 4;
+        let crop_row_bytes = if has_src {
+            (crop_w as usize).min(src_w as usize - rx.min(src_w as usize)) * 4
+        } else {
+            0
+        };
+
+        let mut x_offsets = Vec::with_capacity(ov_w as usize);
+        if has_src {
+            for dx in 0..ov_w {
+                let sx = ((dx as u64 * src_w_u64) / ov_w_u64).min(max_sx) as usize;
+                x_offsets.push(sx * 4);
+            }
+        }
+        let x_offsets = Arc::new(x_offsets);
+        let elems_arc: Arc<Vec<UiElement>> =
+            Arc::new(local_elements.iter().take(40).cloned().collect());
+        let label = format!(
+            "FOVEA 1:1 ({},{}) {}x{}",
+            crop_rect.x, crop_rect.y, crop_rect.w, crop_rect.h
+        );
+        let label_arc = Arc::new(label);
+        let strip_ranges = Arc::new(strips);
+        let n = strip_ranges.len();
+
+        let results = run_parallel_strips(n, move |idx| {
+            let (y0, y1) = strip_ranges[idx];
+            let sh = (y1 - y0) as usize;
+            let needed = sh * dst_stride;
+            STRIP_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < needed {
+                    scratch.resize(needed, 0);
+                }
+                let buf = &mut scratch[..needed];
+                let ov_bytes = ov_w as usize * 4;
+                let gap_end = (ov_w + gap) as usize * 4;
+                for row in 0..sh {
+                    let dy = y0 as usize + row;
+                    let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
+                    if has_src && dy < ov_h as usize {
+                        let sy = ((dy as u64 * src_h_u64) / ov_h_u64).min(max_sy) as usize;
+                        let srow = &src_bgra[sy * src_stride..];
+                        for (dst_px, &soff) in drow[..ov_bytes]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(x_offsets.iter())
+                        {
+                            dst_px.copy_from_slice(&srow[soff..soff + 4]);
+                        }
+                    } else {
+                        for px in drow[..ov_bytes].as_chunks_mut::<4>().0 {
+                            *px = bg_px;
+                        }
+                    }
+                    for px in drow[ov_bytes..gap_end].as_chunks_mut::<4>().0 {
+                        *px = bg_px;
+                    }
+                    if has_src && dy < crop_h as usize && crop_row_bytes > 0 {
+                        let sy = (ry + dy).min(src_h as usize - 1);
+                        let s_off = sy * src_stride + rx * 4;
+                        let f_end = fovea_ox + crop_row_bytes;
+                        if s_off + crop_row_bytes <= src_bgra.len() && f_end <= drow.len() {
+                            drow[fovea_ox..f_end]
+                                .copy_from_slice(&src_bgra[s_off..s_off + crop_row_bytes]);
+                        }
+                        if f_end < drow.len() {
+                            for px in drow[f_end..].as_chunks_mut::<4>().0 {
+                                *px = bg_px;
+                            }
+                        }
+                    } else {
+                        for px in drow[gap_end..].as_chunks_mut::<4>().0 {
+                            *px = bg_px;
+                        }
+                    }
+                }
+
+                if draw_grid {
+                    let grid_bgra = [95, 75, 45, 255];
+                    for step in 1..4 {
+                        let gx = (ov_w * step) / 4;
+                        let gy = (ov_h * step) / 4;
+                        for y in (y0..y1.min(ov_h)).filter(|v| v % 4 == 0) {
+                            put_bgra_px_band(
+                                buf,
+                                out_w,
+                                y0,
+                                y1,
+                                gx.min(ov_w - 1) as i32,
+                                y as i32,
+                                grid_bgra,
+                            );
+                        }
+                        if gy >= y0 && gy < y1 {
+                            for x in (0..ov_w).step_by(4) {
+                                put_bgra_px_band(
+                                    buf,
+                                    out_w,
+                                    y0,
+                                    y1,
+                                    x as i32,
+                                    gy.min(ov_h - 1) as i32,
+                                    grid_bgra,
+                                );
+                            }
+                        }
+                        let sx = (src_w * step) / 4;
+                        let sy = (src_h * step) / 4;
+                        draw_label_badge_bgra_band(
+                            buf,
+                            out_w,
+                            out_h,
+                            y0,
+                            y1,
+                            gx.saturating_sub(14),
+                            2,
+                            &sx.to_string(),
+                            [26, 18, 14, 255],
+                            [255, 210, 140, 255],
+                        );
+                        draw_label_badge_bgra_band(
+                            buf,
+                            out_w,
+                            out_h,
+                            y0,
+                            y1,
+                            2,
+                            gy.saturating_sub(6),
+                            &sy.to_string(),
+                            [26, 18, 14, 255],
+                            [255, 210, 140, 255],
+                        );
+                    }
+                }
+
+                draw_scaled_rect_bgra_band(
+                    buf,
+                    out_w,
+                    out_h,
+                    y0,
+                    y1,
+                    ov_w,
+                    ov_h,
+                    crop_rect,
+                    src_w,
+                    src_h,
+                    [255, 229, 0, 255],
+                    2,
+                );
+
+                if !elems_arc.is_empty() && src_w > 0 && src_h > 0 {
+                    let sx = ov_w as f32 / src_w as f32;
+                    let sy = ov_h as f32 / src_h as f32;
+                    for el in elems_arc.iter() {
+                        draw_scaled_rect_bgra_band(
+                            buf,
+                            out_w,
+                            out_h,
+                            y0,
+                            y1,
+                            ov_w,
+                            ov_h,
+                            el.bounds,
+                            src_w,
+                            src_h,
+                            [0, 168, 255, 255],
+                            1,
+                        );
+                        let lx = ((el.bounds.x as f32 * sx).round() as i32).max(0) as u32;
+                        let ly = ((el.bounds.y as f32 * sy).round() as i32).max(0) as u32;
+                        draw_label_badge_bgra_band(
+                            buf,
+                            out_w,
+                            out_h,
+                            y0,
+                            y1,
+                            lx,
+                            ly,
+                            &format!("[{}]", el.id),
+                            [4, 16, 24, 255],
+                            [64, 196, 255, 255],
+                        );
+                    }
+                }
+
+                if src_w > 0 && src_h > 0 {
+                    let cx = ((local_cursor.0 as f32 / src_w as f32) * ov_w as f32).round() as i32;
+                    let cy = ((local_cursor.1 as f32 / src_h as f32) * ov_h as f32).round() as i32;
+                    let yellow = [0, 214, 255, 255];
+                    for d in -8..=8 {
+                        if cx + d >= 0 && cx + d < ov_w as i32 && cy >= 0 && cy < ov_h as i32 {
+                            put_bgra_px_band(buf, out_w, y0, y1, cx + d, cy, yellow);
+                        }
+                        if cy + d >= 0 && cy + d < ov_h as i32 && cx >= 0 && cx < ov_w as i32 {
+                            put_bgra_px_band(buf, out_w, y0, y1, cx, cy + d, yellow);
+                        }
+                    }
+                }
+
+                draw_label_badge_bgra_band(
+                    buf,
+                    out_w,
+                    out_h,
+                    y0,
+                    y1,
+                    ov_w + gap + 6,
+                    6,
+                    &label_arc,
+                    [22, 14, 10, 255],
+                    [255, 229, 0, 255],
+                );
+
+                encode_raw_strip(
+                    buf,
+                    out_w,
+                    sh as u32,
+                    q,
+                    sampling,
+                    jpeg_encoder::ColorType::Bgra,
+                )
+            })
+        });
+
+        let mut encoded = Vec::with_capacity(n);
+        for r in results {
+            encoded.push(r?);
+        }
+        let bytes = stitch_dri_jpeg(&encoded, out_h as u16, ri)?;
+        return Ok(RenderedObservation {
+            width: out_w,
+            height: out_h,
+            mime_type: "image/jpeg".to_string(),
+            bytes,
+            foveal_crop_rect: Some(crop_rect),
+        });
+    }
+
+    let bg_px: [u8; 4] = [23, 15, 11, 255]; // RGB(11, 15, 23) in BGRA
+    let mut canvas = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        *px = bg_px;
+    }
+
+    if latest.width > 0
+        && latest.height > 0
+        && latest.bgra.len() >= (latest.width as usize * latest.height as usize * 4)
+    {
+        let src_w_u64 = latest.width as u64;
+        let src_h_u64 = latest.height as u64;
+        let ov_w_u64 = ov_w as u64;
+        let ov_h_u64 = ov_h as u64;
+        let max_sx = src_w_u64 - 1;
+        let max_sy = src_h_u64 - 1;
+        let src_stride = latest.width as usize * 4;
+        let dst_stride = out_w as usize * 4;
+
+        let mut x_offsets = Vec::with_capacity(ov_w as usize);
+        for dx in 0..ov_w {
+            let sx = ((dx as u64 * src_w_u64) / ov_w_u64).min(max_sx) as usize;
+            x_offsets.push(sx * 4);
+        }
+
+        // Write scaled overview directly into left side of canvas.
+        for dy in 0..ov_h as usize {
+            let sy = ((dy as u64 * src_h_u64) / ov_h_u64).min(max_sy) as usize;
+            let srow = &latest.bgra[sy * src_stride..];
+            let drow = &mut canvas[dy * dst_stride..dy * dst_stride + ov_w as usize * 4];
+            for (dst_px, &soff) in drow.as_chunks_mut::<4>().0.iter_mut().zip(x_offsets.iter()) {
+                dst_px.copy_from_slice(&srow[soff..soff + 4]);
+            }
+        }
+
+        // Copy 1:1 native-resolution foveal crop directly into right side of canvas.
+        let rx = crop_rect.x.max(0) as usize;
+        let ry = crop_rect.y.max(0) as usize;
+        let fovea_ox = (ov_w + gap) as usize * 4;
+        let row_bytes =
+            (crop_w as usize).min(latest.width as usize - rx.min(latest.width as usize)) * 4;
+        for dy in 0..crop_h as usize {
+            let sy = (ry + dy).min(latest.height as usize - 1);
+            let s_off = sy * src_stride + rx * 4;
+            let d_off = dy * dst_stride + fovea_ox;
+            if s_off + row_bytes <= latest.bgra.len() && d_off + row_bytes <= canvas.len() {
+                canvas[d_off..d_off + row_bytes]
+                    .copy_from_slice(&latest.bgra[s_off..s_off + row_bytes]);
+            }
+        }
+    }
+
+    if draw_grid {
+        let grid_bgra = [95, 75, 45, 255];
+        for step in 1..4 {
+            let gx = (ov_w * step) / 4;
+            let gy = (ov_h * step) / 4;
+            for y in (0..ov_h).step_by(4) {
+                put_bgra_px(
+                    &mut canvas,
+                    out_w,
+                    out_h,
+                    gx.min(ov_w - 1) as i32,
+                    y as i32,
+                    grid_bgra,
+                );
+            }
+            for x in (0..ov_w).step_by(4) {
+                put_bgra_px(
+                    &mut canvas,
+                    out_w,
+                    out_h,
+                    x as i32,
+                    gy.min(ov_h - 1) as i32,
+                    grid_bgra,
+                );
+            }
+            let sx = (latest.width * step) / 4;
+            let sy = (latest.height * step) / 4;
+            draw_label_badge_bgra(
+                &mut canvas,
+                out_w,
+                out_h,
+                gx.saturating_sub(14),
+                2,
+                &sx.to_string(),
+                [26, 18, 14, 255],
+                [255, 210, 140, 255],
+            );
+            draw_label_badge_bgra(
+                &mut canvas,
+                out_w,
+                out_h,
+                2,
+                gy.saturating_sub(6),
+                &sy.to_string(),
+                [26, 18, 14, 255],
+                [255, 210, 140, 255],
+            );
+        }
+    }
+
+    draw_scaled_rect_bgra(
+        &mut canvas,
+        out_w,
+        out_h,
+        ov_w,
+        ov_h,
+        crop_rect,
+        latest.width,
+        latest.height,
+        [255, 229, 0, 255], // RGB(0, 229, 255)
+        2,
+    );
+
+    if !local_elements.is_empty() && latest.width > 0 && latest.height > 0 {
+        let sx = ov_w as f32 / latest.width as f32;
+        let sy = ov_h as f32 / latest.height as f32;
+        for el in local_elements.iter().take(40) {
+            draw_scaled_rect_bgra(
+                &mut canvas,
+                out_w,
+                out_h,
+                ov_w,
+                ov_h,
+                el.bounds,
+                latest.width,
+                latest.height,
+                [0, 168, 255, 255],
+                1,
+            );
+            let lx = ((el.bounds.x as f32 * sx).round() as i32).max(0) as u32;
+            let ly = ((el.bounds.y as f32 * sy).round() as i32).max(0) as u32;
+            draw_label_badge_bgra(
+                &mut canvas,
+                out_w,
+                out_h,
+                lx,
+                ly,
+                &format!("[{}]", el.id),
+                [4, 16, 24, 255],
+                [64, 196, 255, 255],
+            );
+        }
+    }
+
+    if latest.width > 0 && latest.height > 0 {
+        let cx = ((local_cursor.0 as f32 / latest.width as f32) * ov_w as f32).round() as i32;
+        let cy = ((local_cursor.1 as f32 / latest.height as f32) * ov_h as f32).round() as i32;
+        let yellow = [0, 214, 255, 255];
+        for d in -8..=8 {
+            if cx + d >= 0 && cx + d < ov_w as i32 && cy >= 0 && cy < ov_h as i32 {
+                put_bgra_px(&mut canvas, out_w, out_h, cx + d, cy, yellow);
+            }
+            if cy + d >= 0 && cy + d < ov_h as i32 && cx >= 0 && cx < ov_w as i32 {
+                put_bgra_px(&mut canvas, out_w, out_h, cx, cy + d, yellow);
+            }
+        }
+    }
+
+    let label = format!(
+        "FOVEA 1:1 ({},{}) {}x{}",
+        crop_rect.x, crop_rect.y, crop_rect.w, crop_rect.h
+    );
+    draw_label_badge_bgra(
+        &mut canvas,
+        out_w,
+        out_h,
+        ov_w + gap + 6,
+        6,
+        &label,
+        [22, 14, 10, 255],
+        [255, 229, 0, 255],
+    );
+
+    let (bytes, mime_type) = encode_bgra_jpeg_parallel(Arc::new(canvas), out_w, out_h, quality)?;
+    Ok(RenderedObservation {
+        width: out_w,
+        height: out_h,
+        mime_type,
+        bytes,
+        foveal_crop_rect: Some(crop_rect),
     })
 }
 
@@ -536,21 +1978,22 @@ pub fn encode_rgb(
     format: ImageFormat,
     quality: u8,
 ) -> Result<(Vec<u8>, String), String> {
-    let mut cursor = Cursor::new(Vec::with_capacity(64 * 1024));
     match format {
         ImageFormat::Jpeg => {
-            let encoder = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(35, 95));
+            let mut buf = Vec::with_capacity(64 * 1024);
+            let encoder = jpeg_encoder::Encoder::new(&mut buf, quality.clamp(35, 95));
             encoder
-                .write_image(
+                .encode(
                     img.as_raw(),
-                    img.width(),
-                    img.height(),
-                    ColorType::Rgb8.into(),
+                    img.width() as u16,
+                    img.height() as u16,
+                    jpeg_encoder::ColorType::Rgb,
                 )
                 .map_err(|e| format!("jpeg encode failed: {e}"))?;
-            Ok((cursor.into_inner(), "image/jpeg".to_string()))
+            Ok((buf, "image/jpeg".to_string()))
         }
         ImageFormat::Png => {
+            let mut cursor = Cursor::new(Vec::with_capacity(64 * 1024));
             let encoder = PngEncoder::new(&mut cursor);
             encoder
                 .write_image(
@@ -566,16 +2009,26 @@ pub fn encode_rgb(
 }
 
 fn blit_rgb(dst: &mut RgbImage, src: &RgbImage, ox: u32, oy: u32) {
-    for y in 0..src.height() {
-        if oy + y >= dst.height() {
-            break;
-        }
-        for x in 0..src.width() {
-            if ox + x >= dst.width() {
-                break;
-            }
-            dst.put_pixel(ox + x, oy + y, *src.get_pixel(x, y));
-        }
+    let dst_w = dst.width() as usize;
+    let dst_h = dst.height() as usize;
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    let ox = ox as usize;
+    let oy = oy as usize;
+    if ox >= dst_w || oy >= dst_h {
+        return;
+    }
+    let copy_w = src_w.min(dst_w - ox);
+    let copy_h = src_h.min(dst_h - oy);
+    let row_bytes = copy_w * 3;
+    let dst_stride = dst_w * 3;
+    let src_stride = src_w * 3;
+    let src_raw = src.as_raw();
+    let dst_raw = dst.as_mut();
+    for y in 0..copy_h {
+        let s_off = y * src_stride;
+        let d_off = (oy + y) * dst_stride + ox * 3;
+        dst_raw[d_off..d_off + row_bytes].copy_from_slice(&src_raw[s_off..s_off + row_bytes]);
     }
 }
 
@@ -1197,5 +2650,175 @@ mod tests {
             (bgra[safe_pos], bgra[safe_pos + 1], bgra[safe_pos + 2]),
             (255, 255, 255)
         );
+    }
+
+    fn make_gradient_bgra(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                buf[i] = ((x * 255) / w.max(1) as usize) as u8;
+                buf[i + 1] = ((y * 255) / h.max(1) as usize) as u8;
+                buf[i + 2] = (((x ^ y) * 3) & 0xFF) as u8;
+                buf[i + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn parallel_dri_jpeg_decodes_bit_exact_against_single_threaded() {
+        for (w, h) in [(960u32, 540u32), (1432, 486), (1001, 503), (320, 220)] {
+            let bgra = make_gradient_bgra(w, h);
+            let bgra_arc = Arc::new(bgra.clone());
+            for q in [68u8, 78, 81, 92] {
+                let (single, _) = encode_bgra_jpeg_direct(&bgra, w, h, q).unwrap();
+                let (parallel, _) =
+                    encode_bgra_jpeg_parallel(Arc::clone(&bgra_arc), w, h, q).unwrap();
+                let img_s = image::load_from_memory_with_format(&single, image::ImageFormat::Jpeg)
+                    .expect("single JPEG decode")
+                    .to_rgb8();
+                let img_p =
+                    image::load_from_memory_with_format(&parallel, image::ImageFormat::Jpeg)
+                        .expect("parallel DRI JPEG decode")
+                        .to_rgb8();
+                assert_eq!(img_s.dimensions(), (w, h));
+                assert_eq!(img_p.dimensions(), (w, h));
+                let max_diff = img_s
+                    .as_raw()
+                    .iter()
+                    .zip(img_p.as_raw().iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(
+                    max_diff, 0,
+                    "parallel DRI mismatch for {w}x{h} q={q}: max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_scaled_bgra_jpeg_matches_direct_encode() {
+        let src_w = 1920u32;
+        let src_h = 1080u32;
+        let bgra = make_gradient_bgra(src_w, src_h);
+        let (scaled, sw, sh) = bgra_to_bgra_scaled(&bgra, src_w, src_h, 0.5);
+        let (single, _) = encode_bgra_jpeg_direct(&scaled, sw, sh, 68).unwrap();
+        let (parallel, _, pw, ph) =
+            encode_bgra_scaled_jpeg_parallel(Arc::new(bgra), src_w, src_h, 0.5, 68).unwrap();
+        assert_eq!((pw, ph), (sw, sh));
+        let img_s = image::load_from_memory_with_format(&single, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        let img_p = image::load_from_memory_with_format(&parallel, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        let max_diff = img_s
+            .as_raw()
+            .iter()
+            .zip(img_p.as_raw().iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_diff, 0, "scaled parallel DRI max_diff={max_diff}");
+    }
+
+    #[test]
+    fn foveal_bgra_fast_decodes_cleanly() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let bgra = make_gradient_bgra(w, h);
+        let slot = FrameSlot {
+            seq: 1,
+            timestamp_us: 1_000_000,
+            width: w,
+            height: h,
+            origin_x: 0,
+            origin_y: 0,
+            bgra: Arc::new(bgra.clone()),
+            tile_grid: TileGrid::from_bgra(&bgra, w, h),
+            diff: TileDiff {
+                dirty_mask: [false; TOTAL_TILES],
+                dirty_tiles: 2,
+                changed_ratio: 0.02,
+                dirty_bbox: Some(Rect::new(400, 300, 200, 150)),
+                motion_state: MotionState::Animating,
+            },
+            capture_ms: 1.0,
+            diff_ms: 0.2,
+            processing_ms: 0.2,
+            redacted_windows: 0,
+            policy_epoch: 1,
+            backend: "test".to_string(),
+        };
+        let fov = render_observation(
+            &slot,
+            &[],
+            ObserveMode::Foveal,
+            0.55,
+            81,
+            ImageFormat::Jpeg,
+            (500, 375),
+            &[],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(fov.foveal_crop_rect.is_some());
+        let decoded = image::load_from_memory_with_format(&fov.bytes, image::ImageFormat::Jpeg)
+            .expect("foveal fast BGRA JPEG decode");
+        assert_eq!(decoded.width(), fov.width);
+        assert_eq!(decoded.height(), fov.height);
+    }
+
+    #[test]
+    fn render_region_fast_bgra_jpeg_produces_valid_jpeg() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let bgra = make_gradient_bgra(w, h);
+        let slot = FrameSlot {
+            seq: 2,
+            timestamp_us: 2_000_000,
+            width: w,
+            height: h,
+            origin_x: 0,
+            origin_y: 0,
+            bgra: Arc::new(bgra.clone()),
+            tile_grid: TileGrid::from_bgra(&bgra, w, h),
+            diff: TileDiff {
+                dirty_mask: [false; TOTAL_TILES],
+                dirty_tiles: 0,
+                changed_ratio: 0.0,
+                dirty_bbox: None,
+                motion_state: MotionState::Idle,
+            },
+            capture_ms: 1.0,
+            diff_ms: 0.2,
+            processing_ms: 0.2,
+            redacted_windows: 0,
+            policy_epoch: 1,
+            backend: "test".to_string(),
+        };
+        let roi = Rect::new(200, 150, 640, 480);
+        // Cursor outside ROI triggers zero-swizzle packed BGRA + parallel SIMD JPEG path.
+        let rendered =
+            render_region_observation(&slot, roi, 1.0, 82, ImageFormat::Jpeg, (0, 0), false)
+                .unwrap();
+        assert_eq!(rendered.width, 640);
+        assert_eq!(rendered.height, 480);
+        assert_eq!(rendered.mime_type, "image/jpeg");
+        assert!(rendered.bytes.len() > 2 && rendered.bytes[0] == 0xFF && rendered.bytes[1] == 0xD8);
+        let decoded =
+            image::load_from_memory_with_format(&rendered.bytes, image::ImageFormat::Jpeg)
+                .expect("ROI fast BGRA JPEG decode");
+        assert_eq!((decoded.width(), decoded.height()), (640, 480));
+
+        // Downscaled path verifies direct crop_bgra_to_rgb_scaled dimensions.
+        let scaled =
+            render_region_observation(&slot, roi, 0.5, 80, ImageFormat::Jpeg, (0, 0), false)
+                .unwrap();
+        assert_eq!((scaled.width, scaled.height), (320, 240));
     }
 }

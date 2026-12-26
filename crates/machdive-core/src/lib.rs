@@ -2,6 +2,7 @@ pub mod audit;
 pub mod compositor;
 pub mod diff;
 pub mod events;
+pub mod idempotency;
 pub mod mcp;
 pub mod protocol;
 pub mod ring_buffer;

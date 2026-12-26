@@ -96,10 +96,14 @@ struct WsTicket {
 
 struct TokenState {
     session_id: String,
+    token_epoch: u64,
     observer_token: Zeroizing<String>,
     operator_token: Zeroizing<String>,
     admin_token: Zeroizing<String>,
     refresh_token: Zeroizing<String>,
+    observer_rate_id: String,
+    operator_rate_id: String,
+    admin_rate_id: String,
     issued_at_unix: u64,
     expires_at: Instant,
     max_session_expires_at: Instant,
@@ -107,6 +111,38 @@ struct TokenState {
     max_session_secs: u64,
     revoked: bool,
     ws_tickets: HashMap<String, WsTicket>,
+}
+
+/// Zeroizing rollback snapshot captured atomically during `commit_prepared`.
+pub struct TokenSnapshot {
+    observer_token: Zeroizing<String>,
+    operator_token: Zeroizing<String>,
+    admin_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    observer_rate_id: String,
+    operator_rate_id: String,
+    admin_rate_id: String,
+    issued_at_unix: u64,
+    expires_at: Instant,
+    max_session_expires_at: Instant,
+    ttl_secs: u64,
+    revoked: bool,
+}
+
+/// Prepared, uncommitted session token swap enabling failure-atomic persistence before commit.
+pub struct PreparedSessionSwap {
+    expected_epoch: u64,
+    observer_token: Zeroizing<String>,
+    operator_token: Zeroizing<String>,
+    admin_token: Option<Zeroizing<String>>,
+    refresh_token: Zeroizing<String>,
+    ttl_secs: u64,
+    reset_max_window: bool,
+}
+
+fn short_bearer_rate_id(tok: &str) -> String {
+    let bearer = format!("Bearer {tok}");
+    sha256_hex(bearer.as_bytes())[..12].to_string()
 }
 
 impl Drop for TokenState {
@@ -139,13 +175,20 @@ impl SessionTokenStore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let observer_rate_id = short_bearer_rate_id(&observer_token);
+        let operator_rate_id = short_bearer_rate_id(&operator_token);
+        let admin_rate_id = short_bearer_rate_id(&admin_token);
         Self {
             inner: RwLock::new(TokenState {
                 session_id,
+                token_epoch: 1,
                 observer_token: Zeroizing::new(observer_token),
                 operator_token: Zeroizing::new(operator_token),
                 admin_token: Zeroizing::new(admin_token),
                 refresh_token: Zeroizing::new(refresh_token),
+                observer_rate_id,
+                operator_rate_id,
+                admin_rate_id,
                 issued_at_unix: now_unix,
                 expires_at: now + Duration::from_secs(ttl),
                 max_session_expires_at: now + Duration::from_secs(max_secs),
@@ -203,6 +246,17 @@ impl SessionTokenStore {
     /// - `admin_token` remains valid until `revoked` or `max_session_expires_at` (never wedges during idle).
     /// - `observer_token` / `operator_token` enforce `expires_at` and automatically slide forward
     ///   when remaining TTL drops below 50% (bounded by `max_session_expires_at`).
+    ///
+    /// Returns the precomputed rate-limit bucket key for an authenticated role without hashing per request.
+    pub fn rate_id_for_role(&self, role: Role) -> String {
+        let st = self.inner.read();
+        match role {
+            Role::Admin => st.admin_rate_id.clone(),
+            Role::Operator => st.operator_rate_id.clone(),
+            Role::Observer => st.observer_rate_id.clone(),
+        }
+    }
+
     pub fn authenticate_bearer(
         &self,
         auth_header: Option<&str>,
@@ -218,45 +272,225 @@ impl SessionTokenStore {
             return Err(AuthError::Unauthorized);
         }
 
-        let mut st = self.inner.write();
+        let tok_bytes = tok.as_bytes();
+        let needs_slide = {
+            let st = self.inner.read();
+            let now = Instant::now();
+            if st.revoked || now >= st.max_session_expires_at {
+                return Err(AuthError::Unauthorized);
+            }
+
+            // Check all three tokens unconditionally so timing does not leak which role matched.
+            let is_admin = ct_eq(tok_bytes, st.admin_token.as_bytes());
+            let is_operator = ct_eq(tok_bytes, st.operator_token.as_bytes());
+            let is_observer = ct_eq(tok_bytes, st.observer_token.as_bytes());
+
+            if is_admin {
+                if Role::Admin.satisfies(required) {
+                    return Ok(Role::Admin);
+                }
+                return Err(AuthError::Forbidden);
+            }
+            if is_operator || is_observer {
+                if now >= st.expires_at {
+                    return Err(AuthError::Unauthorized);
+                }
+                let matched = if is_operator {
+                    Role::Operator
+                } else {
+                    Role::Observer
+                };
+                if !matched.satisfies(required) {
+                    return Err(AuthError::Forbidden);
+                }
+                let remaining = st.expires_at.saturating_duration_since(now);
+                if remaining >= Duration::from_secs(st.ttl_secs / 2) {
+                    return Ok(matched);
+                }
+                true
+            } else {
+                return Err(AuthError::Unauthorized);
+            }
+        };
+
+        if needs_slide {
+            let mut st = self.inner.write();
+            let now = Instant::now();
+            if st.revoked || now >= st.max_session_expires_at {
+                return Err(AuthError::Unauthorized);
+            }
+            let is_operator = ct_eq(tok_bytes, st.operator_token.as_bytes());
+            let is_observer = ct_eq(tok_bytes, st.observer_token.as_bytes());
+            if !is_operator && !is_observer {
+                return Err(AuthError::Unauthorized);
+            }
+            if now >= st.expires_at {
+                return Err(AuthError::Unauthorized);
+            }
+            let next_exp = (now + Duration::from_secs(st.ttl_secs)).min(st.max_session_expires_at);
+            st.expires_at = next_exp;
+            let matched = if is_operator {
+                Role::Operator
+            } else {
+                Role::Observer
+            };
+            if matched.satisfies(required) {
+                return Ok(matched);
+            }
+            return Err(AuthError::Forbidden);
+        }
+        Err(AuthError::Unauthorized)
+    }
+
+    /// Prepares a failure-atomic non-admin refresh without mutating live in-memory credentials.
+    pub fn prepare_refresh(
+        &self,
+        presented_refresh: &str,
+        new_observer: String,
+        new_operator: String,
+        new_refresh: String,
+    ) -> Result<(PreparedSessionSwap, u64, u64), AuthError> {
+        if presented_refresh.is_empty() {
+            return Err(AuthError::Unauthorized);
+        }
+        let st = self.inner.read();
         let now = Instant::now();
         if st.revoked || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
-
-        let tok_bytes = tok.as_bytes();
-        // Check all three tokens unconditionally so timing does not leak which role matched.
-        let is_admin = ct_eq(tok_bytes, st.admin_token.as_bytes());
-        let is_operator = ct_eq(tok_bytes, st.operator_token.as_bytes());
-        let is_observer = ct_eq(tok_bytes, st.observer_token.as_bytes());
-
-        let matched = if is_admin {
-            Role::Admin
-        } else if is_operator || is_observer {
-            if now >= st.expires_at {
-                return Err(AuthError::Unauthorized);
-            }
-            // Sliding renewal for active local agent sessions within max session window.
-            let remaining = st.expires_at.saturating_duration_since(now);
-            if remaining < Duration::from_secs(st.ttl_secs / 2) {
-                let next_exp =
-                    (now + Duration::from_secs(st.ttl_secs)).min(st.max_session_expires_at);
-                st.expires_at = next_exp;
-            }
-            if is_operator {
-                Role::Operator
-            } else {
-                Role::Observer
-            }
-        } else {
+        if !ct_eq(presented_refresh.as_bytes(), st.refresh_token.as_bytes()) {
             return Err(AuthError::Unauthorized);
+        }
+        let rem = (now + Duration::from_secs(st.ttl_secs))
+            .min(st.max_session_expires_at)
+            .saturating_duration_since(now)
+            .as_secs();
+        let max_rem = st
+            .max_session_expires_at
+            .saturating_duration_since(now)
+            .as_secs();
+        Ok((
+            PreparedSessionSwap {
+                expected_epoch: st.token_epoch,
+                observer_token: Zeroizing::new(new_observer),
+                operator_token: Zeroizing::new(new_operator),
+                admin_token: None,
+                refresh_token: Zeroizing::new(new_refresh),
+                ttl_secs: st.ttl_secs,
+                reset_max_window: false,
+            },
+            rem,
+            max_rem,
+        ))
+    }
+
+    /// Prepares a failure-atomic full token rotation without mutating live in-memory credentials.
+    pub fn prepare_rotate(
+        &self,
+        new_observer: String,
+        new_operator: String,
+        new_admin: String,
+        new_refresh: String,
+        ttl_secs: u64,
+    ) -> (PreparedSessionSwap, u64, u64) {
+        let st = self.inner.read();
+        let ttl = ttl_secs.max(5);
+        let max_rem = st.max_session_secs.max(ttl);
+        (
+            PreparedSessionSwap {
+                expected_epoch: st.token_epoch,
+                observer_token: Zeroizing::new(new_observer),
+                operator_token: Zeroizing::new(new_operator),
+                admin_token: Some(Zeroizing::new(new_admin)),
+                refresh_token: Zeroizing::new(new_refresh),
+                ttl_secs: ttl,
+                reset_max_window: true,
+            },
+            ttl,
+            max_rem,
+        )
+    }
+
+    /// Atomically commits a prepared token swap if `token_epoch` has not changed.
+    /// Returns `(expires_in_secs, rollback_snapshot)` so callers can revert on downstream failures.
+    pub fn commit_prepared(
+        &self,
+        swap: PreparedSessionSwap,
+    ) -> Result<(u64, TokenSnapshot), AuthError> {
+        let mut st = self.inner.write();
+        let now = Instant::now();
+        if st.token_epoch != swap.expected_epoch {
+            return Err(AuthError::Unauthorized);
+        }
+        if !swap.reset_max_window && (st.revoked || now >= st.max_session_expires_at) {
+            return Err(AuthError::Unauthorized);
+        }
+
+        let obs_rate_id = short_bearer_rate_id(&swap.observer_token);
+        let op_rate_id = short_bearer_rate_id(&swap.operator_token);
+        let adm_rate_id = swap
+            .admin_token
+            .as_ref()
+            .map(|a| short_bearer_rate_id(a))
+            .unwrap_or_else(|| st.admin_rate_id.clone());
+
+        let snapshot = TokenSnapshot {
+            observer_token: std::mem::replace(&mut st.observer_token, swap.observer_token),
+            operator_token: std::mem::replace(&mut st.operator_token, swap.operator_token),
+            admin_token: if let Some(new_adm) = swap.admin_token {
+                std::mem::replace(&mut st.admin_token, new_adm)
+            } else {
+                Zeroizing::new((*st.admin_token).clone())
+            },
+            refresh_token: std::mem::replace(&mut st.refresh_token, swap.refresh_token),
+            observer_rate_id: std::mem::replace(&mut st.observer_rate_id, obs_rate_id),
+            operator_rate_id: std::mem::replace(&mut st.operator_rate_id, op_rate_id),
+            admin_rate_id: std::mem::replace(&mut st.admin_rate_id, adm_rate_id),
+            issued_at_unix: st.issued_at_unix,
+            expires_at: st.expires_at,
+            max_session_expires_at: st.max_session_expires_at,
+            ttl_secs: st.ttl_secs,
+            revoked: st.revoked,
         };
 
-        if matched.satisfies(required) {
-            Ok(matched)
+        let ttl = swap.ttl_secs.max(5);
+        st.ttl_secs = ttl;
+        st.issued_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if swap.reset_max_window {
+            st.max_session_expires_at = now + Duration::from_secs(st.max_session_secs.max(ttl));
+            st.expires_at = now + Duration::from_secs(ttl);
+            st.revoked = false;
         } else {
-            Err(AuthError::Forbidden)
+            st.expires_at = (now + Duration::from_secs(ttl)).min(st.max_session_expires_at);
         }
+        st.token_epoch = st.token_epoch.wrapping_add(1);
+        st.ws_tickets.clear();
+        Ok((
+            st.expires_at.saturating_duration_since(now).as_secs(),
+            snapshot,
+        ))
+    }
+
+    /// Restores a previously committed `TokenSnapshot` (used if post-commit WAL finalization fails).
+    pub fn rollback(&self, snapshot: TokenSnapshot) {
+        let mut st = self.inner.write();
+        st.observer_token = snapshot.observer_token;
+        st.operator_token = snapshot.operator_token;
+        st.admin_token = snapshot.admin_token;
+        st.refresh_token = snapshot.refresh_token;
+        st.observer_rate_id = snapshot.observer_rate_id;
+        st.operator_rate_id = snapshot.operator_rate_id;
+        st.admin_rate_id = snapshot.admin_rate_id;
+        st.issued_at_unix = snapshot.issued_at_unix;
+        st.expires_at = snapshot.expires_at;
+        st.max_session_expires_at = snapshot.max_session_expires_at;
+        st.ttl_secs = snapshot.ttl_secs;
+        st.revoked = snapshot.revoked;
+        st.token_epoch = st.token_epoch.wrapping_add(1);
+        st.ws_tickets.clear();
     }
 
     /// Read-only verification of `refresh_token` without mutating session state.
@@ -300,9 +534,12 @@ impl SessionTokenStore {
         st.observer_token.zeroize();
         st.operator_token.zeroize();
         st.refresh_token.zeroize();
-        st.observer_token = Zeroizing::new(new_observer);
-        st.operator_token = Zeroizing::new(new_operator);
+        st.observer_token = Zeroizing::new(new_observer.clone());
+        st.operator_token = Zeroizing::new(new_operator.clone());
         st.refresh_token = Zeroizing::new(new_refresh);
+        st.observer_rate_id = short_bearer_rate_id(&new_observer);
+        st.operator_rate_id = short_bearer_rate_id(&new_operator);
+        st.token_epoch = st.token_epoch.wrapping_add(1);
         st.expires_at = (now + Duration::from_secs(st.ttl_secs)).min(st.max_session_expires_at);
         st.issued_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -387,10 +624,14 @@ impl SessionTokenStore {
         st.operator_token.zeroize();
         st.admin_token.zeroize();
         st.refresh_token.zeroize();
-        st.observer_token = Zeroizing::new(new_observer);
-        st.operator_token = Zeroizing::new(new_operator);
-        st.admin_token = Zeroizing::new(new_admin);
+        st.observer_token = Zeroizing::new(new_observer.clone());
+        st.operator_token = Zeroizing::new(new_operator.clone());
+        st.admin_token = Zeroizing::new(new_admin.clone());
         st.refresh_token = Zeroizing::new(new_refresh);
+        st.observer_rate_id = short_bearer_rate_id(&new_observer);
+        st.operator_rate_id = short_bearer_rate_id(&new_operator);
+        st.admin_rate_id = short_bearer_rate_id(&new_admin);
+        st.token_epoch = st.token_epoch.wrapping_add(1);
         let ttl = ttl_secs.max(5);
         let now = Instant::now();
         st.ttl_secs = ttl;
@@ -735,10 +976,14 @@ impl TokenBucketLimiter {
         if map.len() >= 1024 {
             map.retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(300));
         }
-        let bucket = map.entry(key.to_string()).or_insert_with(|| Bucket {
-            tokens: cap,
-            last_refill: now,
-        });
+        let bucket = if let Some(b) = map.get_mut(key) {
+            b
+        } else {
+            map.entry(key.to_string()).or_insert_with(|| Bucket {
+                tokens: cap,
+                last_refill: now,
+            })
+        };
         let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * rate).min(cap);
         bucket.last_refill = now;
@@ -818,6 +1063,12 @@ fn current_windows_identity() -> Result<(String, String), String> {
             Ok((account, sid))
         })
         .clone()
+}
+
+/// Returns the current Windows user SID string (cached once per process).
+#[cfg(windows)]
+pub fn current_windows_sid() -> Result<String, String> {
+    current_windows_identity().map(|(_, sid)| sid)
 }
 
 /// Returns true if `path` is a filesystem root (e.g. `C:\` or `/`) or a protected OS system directory
@@ -1743,5 +1994,53 @@ mod tests {
         let denied = store.decide("req_trunc", false, String::new()).unwrap();
         assert_eq!(denied.state, ApprovalState::Denied);
         assert!(denied.approval_token.is_none());
+    }
+
+    #[test]
+    fn prepared_session_swap_commits_rejects_stale_epoch_and_rolls_back() {
+        let store = SessionTokenStore::new(
+            "sid".into(),
+            "obs_1".into(),
+            "op_1".into(),
+            "adm_1".into(),
+            "ref_1".into(),
+            3600,
+            7200,
+        );
+        let (swap_a, _, _) = store
+            .prepare_refresh("ref_1", "obs_a".into(), "op_a".into(), "ref_a".into())
+            .unwrap();
+        let (swap_b, _, _) = store
+            .prepare_refresh("ref_1", "obs_b".into(), "op_b".into(), "ref_b".into())
+            .unwrap();
+        // Original tokens remain valid prior to commit.
+        assert_eq!(
+            store
+                .authenticate_bearer(Some("Bearer op_1"), Role::Operator)
+                .unwrap(),
+            Role::Operator
+        );
+        let (_, snap) = store.commit_prepared(swap_a).unwrap();
+        assert!(store.commit_prepared(swap_b).is_err());
+        assert_eq!(
+            store
+                .authenticate_bearer(Some("Bearer op_a"), Role::Operator)
+                .unwrap(),
+            Role::Operator
+        );
+        assert!(store
+            .authenticate_bearer(Some("Bearer op_1"), Role::Operator)
+            .is_err());
+        // Rollback restores original credentials cleanly.
+        store.rollback(snap);
+        assert_eq!(
+            store
+                .authenticate_bearer(Some("Bearer op_1"), Role::Operator)
+                .unwrap(),
+            Role::Operator
+        );
+        assert!(store
+            .authenticate_bearer(Some("Bearer op_a"), Role::Operator)
+            .is_err());
     }
 }

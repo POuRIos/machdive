@@ -1,4 +1,4 @@
-"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.1 (Sentinel Live)."""
+"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.2 (Sentinel Velocity)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
 V3_JSON = ROOT / "benchmarks" / "results" / "windows-live-benchmark.json"
+GATE_JSON = ROOT / "benchmarks" / "results" / "v3.2.2-release-gate-benchmark.json"
 
 
 def load_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -46,7 +47,7 @@ def draw_pill(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, border: tupl
     return x + w + 12
 
 
-def make_hero(v3: dict) -> None:
+def make_hero(gate: dict) -> None:
     w, h = 1600, 640
     img = draw_gradient_bg(w, h)
     draw = ImageDraw.Draw(img)
@@ -59,32 +60,32 @@ def make_hero(v3: dict) -> None:
     f_val = load_font(38, bold=True, mono=True)
     f_lbl = load_font(16)
 
-    draw.text((88, 70), "MACHDIVE v3.2.1 SENTINEL LIVE  •  WAL RECOVERY, ATOMIC PRIVACY & MODERN VOICE", fill=(0, 229, 255), font=f_mono)
-    draw.text((84, 114), "MachDive 3.2.1", fill=(248, 250, 252), font=f_title)
-    draw.text((88, 212), "Hardened WAL recovery, atomic privacy invalidation, TTS stdin isolation,", fill=(148, 163, 184), font=f_sub)
-    draw.text((88, 252), "and modernized OpenAI Realtime GA & Gemini Live experimental voice bridges.", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 70), "MACHDIVE v3.2.2 SENTINEL VELOCITY  •  F-01–F-15 CLOSED, LOCAL IPC & 600s RELEASE GATE", fill=(0, 229, 255), font=f_mono)
+    draw.text((84, 114), "MachDive 3.2.2", fill=(248, 250, 252), font=f_title)
+    draw.text((88, 212), "Owner-only local IPC, 8-core DRI/RST parallel JPEG, atomic sessions,", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 252), "real speaker output, /ws/live v2, idempotent WAL & 600s verified gate.", fill=(148, 163, 184), font=f_sub)
 
     px = 88
     for label, col in [
-        ("WAL Strict Audit", (244, 63, 94)),
-        ("Fail-Closed Privacy", (16, 185, 129)),
+        ("F-01–F-15 Closed", (16, 185, 129)),
+        ("Local IPC Fast Path", (0, 229, 255)),
+        ("8-Core Parallel JPEG", (56, 189, 248)),
+        ("Idempotent WAL", (244, 63, 94)),
         ("Experimental Voice", (168, 85, 247)),
-        ("Lazy WGC 60 FPS", (0, 229, 255)),
-        ("SLSA Immutable", (56, 189, 248)),
         ("12 MCP Tools", (245, 158, 11)),
     ]:
         px = draw_pill(draw, px, 326, label, col, f_pill)
 
-    nat = v3["suites"]["native_capture_60frames_x5"]
-    obs = v3["suites"]["observe_latency_breakdown"]
-    e2e = v3["suites"]["e2e_live_task_x5"]
-    idle = v3["suites"]["idle_wake_lifecycle_x5"]
+    cmp_data = gate["comparison"]
+    sust = gate["candidate"]["sustained"]
+    base_sust = gate["baseline"]["sustained"]
+    throughput_x = sust["agent_cycles_per_sec"] / max(base_sust["agent_cycles_per_sec"], 1e-9)
 
     cards = [
-        (f"{nat['avg_capture_ms']['mean']:.2f} ms", "WGC Capture (5x60f mean)", (0, 229, 255)),
-        (f"{obs['delta_patch_cached_ms']['mean']:.2f} ms", "DeltaPatch Default (q=78)", (16, 185, 129)),
-        (f"{idle['idle_ring_memory_mb']['mean']:.1f} MB", "Idle Ring Memory (zeroized)", (56, 189, 248)),
-        (f"{e2e['successes']}/{e2e['trials']}", "E2E Live GUI Task Success", (245, 158, 11)),
+        (f"{cmp_data['A_ttfa_bridge_ms']['speedup_x']:.2f}x", "TTFA Bridge Speedup (0.09 ms)", (0, 229, 255)),
+        (f"{cmp_data['C_tool_round_trip_ms']['speedup_x']:.2f}x", "Tool Round-Trip (0.49 ms)", (16, 185, 129)),
+        (f"{throughput_x:.2f}x", "Agent Throughput (600s)", (56, 189, 248)),
+        (f"{sust['errors']}", "Sustained Errors (vs 269,773)", (245, 158, 11)),
     ]
     cw, gap, start_x, cy = 336, 24, 88, 434
     for i, (val, lbl, col) in enumerate(cards):
@@ -107,14 +108,14 @@ def make_architecture() -> None:
     f_b = load_font(17)
     f_mono = load_font(16, bold=True, mono=True)
 
-    draw.text((72, 42), "MachDive v3.2.1 Sentinel Live Architecture", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 90), "Lazy WGC + DPI -> Atomic privacy epoch -> Zeroized RAM ring -> WAL recovery, OpenAI GA / Gemini Live & 12 MCP tools", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 42), "MachDive v3.2.2 Sentinel Velocity Architecture", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 90), "Lazy WGC -> Atomic privacy epoch -> 8-core DRI/RST JPEG -> Owner-only IPC -> Idempotent WAL & Real Voice I/O", fill=(148, 163, 184), font=f_sub)
 
     top = [
-        (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nLive GetMonitorInfoW origin\nGetDpiForMonitor scaling\nAuto-stop & DXGI/GDI fallback", (0, 229, 255)),
-        (452, 160, 330, 210, "2. Fail-Closed Privacy", "Checked EnumWindows()\nZeroize & suppress on error\n250ms max mask age guard\nHTTP 503 on unsafe frames", (56, 189, 248)),
-        (832, 160, 330, 210, "3. WAL Strict Audit", "INTENT -> mutate -> COMMIT\nflush() + sync_data() barrier\nACL re-verify on every write\nStartup crash recovery", (244, 63, 94)),
-        (1212, 160, 316, 210, "4. Voice (Exp.) + MCP", "Provider-agnostic voice layer\n12 MCP tools (stdio + HTTP)\nWeb Speech mic + barge-in TTS\nBinary WS + TCP_NODELAY SDK", (168, 85, 247)),
+        (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nLive GetMonitorInfoW origin\nGetDpiForMonitor scaling\nDXGI/GDI fallback chain", (0, 229, 255)),
+        (452, 160, 330, 210, "2. Parallel Privacy/JPEG", "Fail-closed EnumWindows()\npolicy_epoch stress-tested\n8-core DRI/RST StripPool\nFused BGRA Foveal (0 diff)", (56, 189, 248)),
+        (832, 160, 330, 210, "3. Idempotent WAL", "INTENT -> COMMIT|FAILED\ncall_id -> idempotency_key\nGET /tx/status lifecycle\n503 on finalization fail", (244, 63, 94)),
+        (1212, 160, 316, 210, "4. IPC + /ws/live v2", "Named Pipe SDDL / 0600 sock\nSame Axum RBAC/WAL stack\nping/set_fps + strict 1003/8\n12 MCP tools (stdio+HTTP)", (168, 85, 247)),
     ]
     for nx, ny, nw, nh, title, body, col in top:
         draw.rounded_rectangle([nx, ny, nx + nw, ny + nh], radius=14, fill=(13, 20, 33), outline=col, width=2)
@@ -125,20 +126,20 @@ def make_architecture() -> None:
         draw.polygon([(ax + 42, 265), (ax + 30, 257), (ax + 30, 273)], fill=(0, 229, 255))
 
     bottom = [
-        (72, 440, 460, 220, "Sentinel Auth & Approvals", "Admin token NEVER on disk\nFail-closed ACL + atomic replace\n100% untruncated previews (422)\nSHA-256 single-use approval", (245, 158, 11)),
-        (572, 440, 460, 220, "Hardware LL Hooks & Lock", "WH_KEYBOARD_LL / WH_MOUSE_LL\nDegraded posture & 3x retry\nChecked SendInput (UIPI)\nFail-closed OpenInputDesktop", (244, 63, 94)),
-        (1072, 440, 456, 220, "Reflex, Clips & Provenance", "Single-shot process_name reflex\nBroken-symlink-safe clip staging\nWDA_EXCLUDEFROMCAPTURE HUD\nSLSA Provenance + Immutable Tag", (0, 229, 255)),
+        (72, 440, 460, 220, "Atomic Sessions & Approvals", "Persist-before-commit refresh\n7 fault-injection modes\nAdmin token NEVER on disk\n100% untruncated previews", (245, 158, 11)),
+        (572, 440, 460, 220, "Real Voice I/O & Health", "WinMM waveOut (<10ms reset)\nBounded 64-chunk output queue\nAsyncToolDispatcher + backoff\nBridgeHealth & /voice/health", (16, 185, 129)),
+        (1072, 440, 456, 220, "Hardware Hooks & Reflex", "WH_KEYBOARD_LL / WH_MOUSE_LL\nChecked SendInput (UIPI)\nFail-closed OpenInputDesktop\nSingle-shot safe reflexes", (0, 229, 255)),
     ]
     for nx, ny, nw, nh, title, body, col in bottom:
         draw.rounded_rectangle([nx, ny, nx + nw, ny + nh], radius=14, fill=(13, 20, 33), outline=col, width=2)
         draw.text((nx + 22, ny + 20), title, fill=col, font=f_t)
         draw.multiline_text((nx + 22, ny + 64), body, fill=(203, 213, 225), font=f_b, spacing=8)
 
-    draw.text((72, 688), "PORT: 127.0.0.1:17420  |  WINDOWS PRODUCTION 60 FPS  |  LINUX/MACOS EXPERIMENTAL  |  SLSA IMMUTABLE", fill=(100, 116, 139), font=f_mono)
+    draw.text((72, 688), "IPC: \\\\.\\pipe\\machdive-17420 | TCP: 127.0.0.1:17420 | WINDOWS PROD 60 FPS | LINUX/MACOS EXPERIMENTAL", fill=(100, 116, 139), font=f_mono)
     img.save(ASSETS / "architecture-diagram.png", format="PNG")
 
 
-def make_benchmarks(v3: dict) -> None:
+def make_benchmarks(gate: dict) -> None:
     w, h = 1600, 740
     img = draw_gradient_bg(w, h)
     draw = ImageDraw.Draw(img)
@@ -148,54 +149,59 @@ def make_benchmarks(v3: dict) -> None:
     f_lbl = load_font(18)
     f_val = load_font(17, bold=True, mono=True)
 
-    draw.text((72, 38), "MachDive v3.2.1 Honest Self-Measured Latency Breakdown (N = 5 Trials)", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 84), "Separates warm IPC, default RAM cache, fresh CPU JPEG encode, native WGC capture & 2.5s WS sample", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 38), "MachDive v3.2.2 vs v3.2.1 Paired A/B Release Gate (N = 35 + 600s)", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 84), "Identical host & workload with ALL RBAC, privacy redaction, hardware hooks & strict schemas enabled", fill=(148, 163, 184), font=f_sub)
 
     draw.rounded_rectangle([72, 140, 860, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
-    draw.text((100, 166), "Mean Latency by Operation (ms)", fill=(0, 229, 255), font=f_sec)
+    draw.text((100, 166), "Speedup Over v3.2.1 (p50, 4.0x Release Gate)", fill=(0, 229, 255), font=f_sec)
 
-    nat = v3["suites"]["native_capture_60frames_x5"]
-    obs = v3["suites"]["observe_latency_breakdown"]
-    idle = v3["suites"]["idle_wake_lifecycle_x5"]
+    cmp_data = gate["comparison"]
+    base_s = gate["baseline"]["sustained"]
+    cand_s = gate["candidate"]["sustained"]
+    agent_x = cand_s["agent_cycles_per_sec"] / max(base_s["agent_cycles_per_sec"], 1e-9)
 
     bars = [
-        ("Telemetry Only (warm IPC)", obs["telemetry_only_ms"]["mean"], (16, 185, 129)),
-        ("DeltaPatch (default q=78)", obs["delta_patch_cached_ms"]["mean"], (0, 229, 255)),
-        ("Foveal (default q=78, 5/30 hits)", obs["foveal_cached_ms"]["mean"], (56, 189, 248)),
-        ("DeltaPatch (fresh CPU encode)", obs["delta_patch_fresh_encode_ms"]["mean"], (168, 85, 247)),
-        ("Native WGC Capture (60f avg)", nat["avg_capture_ms"]["mean"], (245, 158, 11)),
-        ("Foveal (fresh CPU encode)", obs["foveal_fresh_encode_ms"]["mean"], (244, 63, 94)),
-        ("Full JPEG (fresh 1080p q85)", obs["full_jpeg_encode_ms"]["mean"], (251, 113, 133)),
+        ("Barge-In Stop (F)", cmp_data["F_barge_in_stop_ms"]["speedup_x"], (16, 185, 129)),
+        ("Tool Dispatch Start (B)", cmp_data["B_tool_dispatch_start_ms"]["speedup_x"], (0, 229, 255)),
+        ("TTFA Bridge (A)", cmp_data["A_ttfa_bridge_ms"]["speedup_x"], (56, 189, 248)),
+        ("Tool Round-Trip (C)", cmp_data["C_tool_round_trip_ms"]["speedup_x"], (168, 85, 247)),
+        ("Agent Throughput (600s)", agent_x, (245, 158, 11)),
+        ("Stream Encode (G)", cmp_data["G_stream_encode_ms"]["speedup_x"], (0, 229, 255)),
+        ("Observe->Decision (D)", cmp_data["D_observe_to_decision_ms"]["speedup_x"], (16, 185, 129)),
+        ("E2E Req->Action (E)", cmp_data["E_e2e_request_to_action_ms"]["speedup_x"], (56, 189, 248)),
+        ("Frame Age (G)", cmp_data["G_frame_age_ms"]["speedup_x"], (244, 63, 94)),
     ]
-    max_ms = max(max(v for _, v, _ in bars), 1.0)
-    by = 216
+    # Use log-scaled visual width so 4.67x and 141x are both readable
+    import math
+    max_log = math.log10(max(v for _, v, _ in bars) + 1.0)
+    by = 212
     for name, val, col in bars:
         draw.text((100, by), name, fill=(226, 232, 240), font=f_lbl)
-        bw = max(14, int((val / max_ms) * 510))
-        draw.rounded_rectangle([100, by + 26, 100 + bw, by + 48], radius=4, fill=col)
-        draw.text((112 + bw, by + 26), f"{val:.2f} ms", fill=(248, 250, 252), font=f_val)
-        by += 62
+        bw = max(24, int((math.log10(val + 1.0) / max_log) * 440))
+        draw.rounded_rectangle([100, by + 24, 100 + bw, by + 43], radius=4, fill=col)
+        draw.text((112 + bw, by + 23), f"{val:.2f}x", fill=(248, 250, 252), font=f_val)
+        by += 49
 
     draw.rounded_rectangle([892, 140, 1528, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
-    draw.text((920, 166), "Idle, Stream & E2E Task Summary", fill=(16, 185, 129), font=f_sec)
+    draw.text((920, 166), "600s Sustained Reliability & Resources", fill=(16, 185, 129), font=f_sec)
 
-    ws = v3["suites"]["ws_live_video"]
-    e2e = v3["suites"]["e2e_live_task_x5"]
+    base_lag_p99 = gate["baseline"]["metrics"]["H_loop_lag_ms"]["p99"]
+    cand_lag_p99 = gate["candidate"]["metrics"]["H_loop_lag_ms"]["p99"]
     rows = [
-        ("Idle Ring Memory", f"{idle['idle_ring_memory_mb']['mean']:.1f} MB"),
-        ("Active Ring Memory", f"{idle['active_ring_memory_mb']['mean']:.1f} MB"),
-        ("Cold Wake (backend init)", f"{idle['wake_backend_init_ms']['mean']:.1f} ms"),
-        ("WS Streamed FPS (2.5s)", f"{ws['streamed_fps']:.2f} FPS"),
-        ("WS Frame Age (mean)", f"{ws['frame_age_ms']['mean']:.1f} ms"),
-        ("E2E Task Success Rate", f"{e2e['successes']}/{e2e['trials']} ({e2e['success_rate_pct']:.0f}%)"),
-        ("E2E Total (mean)", f"{e2e['total_e2e_ms']['mean']:.1f} ms"),
-        ("Clip Encode (mean)", f"{e2e['clip_encode_ms']['mean']:.1f} ms"),
+        ("Agent Cycles/sec", f"{base_s['agent_cycles_per_sec']:.1f} -> {cand_s['agent_cycles_per_sec']:.1f}"),
+        ("Errors (600s)", f"{base_s['errors']:,} -> {cand_s['errors']}"),
+        ("Dropped Frames", f"{base_s['dropped_frames']} -> {cand_s['dropped_frames']}"),
+        ("Peak Audio Queue", f"{base_s['peak_audio_queue_depth']:,} -> {cand_s['peak_audio_queue_depth']}"),
+        ("Loop Lag p99", f"{base_lag_p99:.2f} -> {cand_lag_p99:.2f} ms"),
+        ("Streamed FPS (60Hz cap)", f"{base_s['streamed_fps']:.1f} -> {cand_s['streamed_fps']:.1f}"),
+        ("CPU (1-core equiv)", f"{base_s['cpu_pct_single_core_equiv']:.1f}% -> {cand_s['cpu_pct_single_core_equiv']:.1f}%"),
+        ("RSS End (bounded)", f"{base_s['rss_after_mb']:.0f} -> {cand_s['rss_after_mb']:.0f} MB"),
     ]
     ry = 224
     for lbl, val in rows:
         draw.rounded_rectangle([920, ry, 1498, ry + 46], radius=8, fill=(17, 26, 42), outline=(36, 52, 78), width=1)
         draw.text((936, ry + 12), lbl, fill=(226, 232, 240), font=f_lbl)
-        draw.text((1280, ry + 12), val, fill=(0, 229, 255), font=f_val)
+        draw.text((1242, ry + 12), val, fill=(0, 229, 255), font=f_val)
         ry += 54
 
     img.save(ASSETS / "benchmark-comparison.png", format="PNG")
@@ -203,11 +209,11 @@ def make_benchmarks(v3: dict) -> None:
 
 def main() -> None:
     ASSETS.mkdir(parents=True, exist_ok=True)
-    v3 = json.loads(V3_JSON.read_text(encoding="utf-8"))
-    make_hero(v3)
+    gate = json.loads(GATE_JSON.read_text(encoding="utf-8"))
+    make_hero(gate)
     make_architecture()
-    make_benchmarks(v3)
-    print("Regenerated v3.2.1 Sentinel Live PNG assets.")
+    make_benchmarks(gate)
+    print("Regenerated v3.2.2 Sentinel Velocity PNG assets.")
 
 
 if __name__ == "__main__":

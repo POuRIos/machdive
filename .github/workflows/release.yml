@@ -46,9 +46,9 @@ jobs:
         env:
           MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
         run: |
-          python -m unittest tests/test_skill_integrity.py tests/test_fallback_parity.py tests/test_voice_runtime.py -v
+          python -m unittest tests/test_skill_integrity.py tests/test_fallback_parity.py tests/test_voice_runtime.py tests/test_provider_contracts.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py -v
+          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py -v
           exit $LASTEXITCODE
       - name: Package release artifacts, SHA256SUMS.txt, and PROVENANCE.json
         shell: pwsh
@@ -81,12 +81,39 @@ jobs:
             Write-Error "Release $env:RELEASE_TAG already exists. Releases are immutable; publish a new version tag instead."
             exit 1
           }
-          $codename = "Sentinel Live"
+          $codename = "Sentinel Velocity"
+          $notesFile = Join-Path $env:TEMP "machdive-release-notes.md"
+          $hasNotes = $false
           if (Test-Path "CHANGELOG.md") {
-            $tagPattern = "^##\s+" + [regex]::Escape($env:RELEASE_TAG) + '\s+\("([^"]+)"\)'
-            $match = Get-Content "CHANGELOG.md" -Raw | Select-String -Pattern $tagPattern
-            if ($match -and $match.Matches.Count -gt 0) {
-              $codename = $match.Matches[0].Groups[1].Value
+            $lines = Get-Content "CHANGELOG.md"
+            $tagPattern = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s+\("([^"]+)"\)'
+            $startIdx = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match $tagPattern) {
+                $codename = $Matches[1]
+                $startIdx = $i + 1
+                break
+              }
+            }
+            if ($startIdx -ge 0) {
+              $bodyLines = New-Object System.Collections.Generic.List[string]
+              for ($j = $startIdx; $j -lt $lines.Count; $j++) {
+                if ($lines[$j] -match '^##\s+v') { break }
+                $bodyLines.Add($lines[$j])
+              }
+              $bodyLines.Add("")
+              $bodyLines.Add("---")
+              $bodyLines.Add("### Documentation & Benchmark Evidence")
+              $bodyLines.Add("- [Paired A/B Benchmark Report (600s)](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/benchmarks/results/V3_2_2_BENCHMARK_REPORT.md)")
+              $bodyLines.Add("- [Raw Machine-Readable Benchmark JSON](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/benchmarks/results/v3.2.2-release-gate-benchmark.json)")
+              $bodyLines.Add("- [Protocol, Configuration, Migration & Troubleshooting](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/docs/PROTOCOL_AND_TROUBLESHOOTING.md)")
+              $bodyLines.Add("- [Security Model & Threat Model](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/docs/SECURITY_MODEL.md)")
+              [System.IO.File]::WriteAllText($notesFile, ($bodyLines -join "`n").Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+              $hasNotes = $true
             }
           }
-          gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --generate-notes --latest --repo "${{ github.repository }}"
+          if ($hasNotes) {
+            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --notes-file $notesFile --latest --repo "${{ github.repository }}"
+          } else {
+            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --generate-notes --latest --repo "${{ github.repository }}"
+          }

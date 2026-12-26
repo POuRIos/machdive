@@ -1,14 +1,15 @@
 ---
 name: machdive
 description: >
-  Operate any desktop application in real time with MachDive v3.2.1 ("Sentinel Live"): a lazy, on-demand
+  Operate any desktop application in real time with MachDive v3.2.2 ("Sentinel Velocity"): a lazy, on-demand
   60 FPS Windows.Graphics.Capture (WGC) GPU video ring buffer with auto-idle stop (0% idle GPU &
-  automatic border dismissal), low-level hardware ESC/mouse hooks, out-of-band human approvals,
-  WAL strict-audit recovery & reconciliation, atomic `policy_epoch` privacy redaction (blocklist or
-  allowlist mode), DeltaPatch & Foveal Delta Vision, optical event timeline, single-shot visual
-  reflexes (`machdive_reflex`), security audit log (`machdive_audit`), unified typed/voice interaction
-  (`machdive_interact` with OpenAI Realtime GA & Gemini Live bridges), live binary WebSocket video
-  streaming, and atomic `ReflexBus` batches.
+  automatic border dismissal), owner-only local IPC fast path, 8-core DRI/RST parallel JPEG,
+  low-level hardware ESC/mouse hooks, out-of-band human approvals, failure-atomic session refresh,
+  idempotent WAL strict-audit transactions (`GET /tx/status`), atomic `policy_epoch` privacy redaction
+  (blocklist or allowlist mode), DeltaPatch & Foveal Delta Vision, optical event timeline, single-shot
+  visual reflexes (`machdive_reflex`), security audit log (`machdive_audit`), unified typed/voice
+  interaction (`machdive_interact` with real speaker playback, `BridgeHealth`, OpenAI Realtime GA &
+  Gemini Live bridges), `/ws/live` protocol v2 video streaming, and atomic `ReflexBus` batches.
   Use whenever an AI agent needs to see, watch, stream, or control the desktop: click, drag,
   scroll, type/paste, react instantly to popups/animations, export fast H.264 MP4 clips, or manage
   windows. Triggers on: "control mouse", "control keyboard", "desktop automation", "computer use",
@@ -16,9 +17,9 @@ description: >
   "machdive", "visual reflex", "record screen clip", or any GUI task.
 ---
 
-# MachDive v3.2.1 ("Sentinel Live") — Hardened Live-Video & Voice Desktop Control
+# MachDive v3.2.2 ("Sentinel Velocity") — Hardened Live-Video & Voice Desktop Control
 
-MachDive v3.2.1 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback) with **experimental non-60-FPS capture on Linux (RAM stdout pipes) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (OpenAI Realtime GA & Gemini Live bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation, and provides **12 universal MCP tools**.
+MachDive v3.2.2 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback, 8-core `DRI`/`RST` parallel JPEG, owner-only local IPC Named Pipe fast path) with **experimental non-60-FPS capture on Linux (RAM stdout pipes + `0600` Unix socket IPC) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (real speaker playback via WinMM/subprocess sinks, bounded 64-chunk output queue, `BridgeHealth` / `POST /voice/health`, OpenAI Realtime GA & Gemini Live bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation, and provides **12 universal MCP tools**.
 
 ## Core Mental Model: The Live-Video Reactive Loop
 
@@ -45,16 +46,17 @@ MachDive v3.2.1 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Wi
      ```
    - Visual reflexes are single-shot (`max_fires = 1`) and unconditionally reject `launch`, `close_window`, and destructive combos.
 
-4. **Stream True Live Video (`/ws/live?frames=1` or `machdive_clip`)**
+4. **Stream True Live Video (`/ws/live` Protocol v2 or `machdive_clip`)**
    - Connect to `ws://127.0.0.1:17420/ws/live?frames=1&fps=30&mode=delta` using `Authorization: Bearer <token>` or a single-use 30s ticket from `POST /auth/ws-ticket` (query-string `?token=` is rejected).
+   - Outbound telemetry includes `protocol_version: 2`, `stream_seq`, `policy_epoch`, `frame_available`, `frame_missing_reason`, and `stale`. Allowed inbound messages are `ping` (`pong`) and `set_fps` (`2..=60`); binary, malformed, unknown, or mutating control frames return `protocol_error` and close (`1003`/`1008`).
 
 ## MCP Tools (12 Total — `stdio` & HTTP `/mcp`)
 - `machdive_status` — Capture state (`active`/`idle`), backend, FPS, ring depth/memory, `last_wake_ms`, `hardware_hooks_active`, `workstation_locked`, `privacy_mode`, `audit_degraded`, `unresolved_audit_transactions`, role, TTL & safety state.
-- `machdive_observe` — `delta_patch` | `foveal` | `filmstrip` | `annotated` | `full` | `telemetry_only`.
+- `machdive_observe` — `delta_patch` | `foveal` | `filmstrip` | `annotated` | `full` | `telemetry_only`, plus optional `region: {x, y, w, h}` for ultra-fast 1:1 ROI chart/orderbook scanning.
 - `machdive_events` — Live optical event timeline (`since_id`, `limit`).
 - `machdive_audit` — Structured security & control audit log (`since_id`, `limit`).
 - `machdive_reflex` — Single-shot closed-loop visual trigger -> safe `ReflexBus` execution.
-- `machdive_watch` — Async wait (`settle` | `motion` | `region_change`).
+- `machdive_watch` — Async wait (`settle` | `motion` | `region_change` using exact 16x16 tile-mask intersection).
 - `machdive_act` — Up to 64 atomic steps. Destructive actions **cannot** be self-approved; pass an out-of-band human `approval_token` when required.
 - `machdive_clip` — Fast H.264 MP4 micro-clip from ingress-redacted RAM ring buffer.
 - `machdive_windows` — Cached displays, redacted windows, and optional UIA elements.
@@ -65,7 +67,8 @@ MachDive v3.2.1 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Wi
 ## Security & Privacy Rules
 - `admin_token` is **never** stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` env var or `--print-admin-token`).
 - `allow_destructive` is removed from MCP schemas; `Operator` self-approval is rejected with `403`. Use out-of-band approval (`POST /approval/request` -> human `POST /approval/decide` or `machdive approve <id>`).
-- Strict Audit (`--strict-audit`) uses serialized write-ahead WAL transactions (`INTENT -> mutate -> COMMITTED|FAILED`), full startup recovery with monotonic IDs, and Admin-only reconciliation (`POST /audit/reconcile`).
+- Strict Audit (`--strict-audit`) uses serialized write-ahead WAL transactions (`INTENT -> mutate -> COMMITTED|FAILED`), full startup recovery with monotonic IDs, idempotent `call_id -> idempotency_key` deduplication (`GET /tx/status`), HTTP `503` `AuditFinalizationFailed` reporting, and Admin-only reconciliation (`POST /audit/reconcile`).
+- Session refresh/rotation is failure-atomic (persist-before-commit with rollback). Local IPC (`\\.\pipe\machdive-<port>` / `~/.machdive/machdive-<port>.sock`) serves the exact same Axum security middleware as loopback TCP.
 - Windows low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) distinguish physical `ESC` and `Ctrl+Alt+Shift+R` from synthetic `SendInput` (`MACHDIVE_INPUT_MAGIC`). Locked desktops fail closed.
 - Privacy masking supports expanded default blocklist (`27` keywords) and opt-in `--privacy-mode allowlist --privacy-allowlist "..."`, with `16 px` drag-safe padding and atomic `policy_epoch` invalidation across HTTP, WS, MJPEG, and clip endpoints.
 

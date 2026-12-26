@@ -16,10 +16,13 @@ machdive-core = { path = "../machdive-core" }
 axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
 futures-util = "0.3"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "service"] }
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 uuid = { version = "1.0", features = ["v4"] }
 zeroize = "1.8"
 
@@ -41,6 +44,8 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
+  "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_DataExchange",

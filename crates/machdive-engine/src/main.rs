@@ -99,7 +99,7 @@ COMMANDS:
                     --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path> --strict-audit
                     --print-admin-token --clip-retention-secs 3600
                     --allow-arbitrary-clip-paths
-  mcp      Run stdio MCP JSON-RPC 2.0 server (11 tools, lazy capture + auto-idle stop)
+  mcp      Run stdio MCP JSON-RPC 2.0 server (12 tools, lazy capture + auto-idle stop)
            Options: --fps 60 --role operator --idle-stop-secs 20 --wgc-border hide|show
                     --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
                     --audit-log <path> --strict-audit
@@ -500,6 +500,8 @@ fn make_embedded_state(
             86_400,
         )),
         approvals: Arc::new(ApprovalStore::new()),
+        idempotency: Arc::new(machdive_core::idempotency::IdempotencyStore::default()),
+        idempotency_waiters: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         audit,
         strict_audit,
         strict_tx_mutex: Arc::new(AsyncMutex::new(())),
@@ -520,6 +522,8 @@ fn make_embedded_state(
         window_cache: Arc::new(RwLock::new(CachedWindows::default())),
         frame_cache: Arc::new(RwLock::new(PreEncodedCache::default())),
         frame_notify: Arc::new(Notify::new()),
+        observe_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
+        stream_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
         stream_notify: Arc::new(Notify::new()),
         ws_stream_subscribers: Arc::new(AtomicUsize::new(0)),
         ws_delta_subscribers: Arc::new(AtomicUsize::new(0)),
@@ -554,6 +558,7 @@ fn make_embedded_state(
         shutdown_notify: Arc::new(Notify::new()),
         backend_name,
         session_path: session_file_path(),
+        ipc_path: RwLock::new(None),
     })
 }
 
@@ -1055,6 +1060,7 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
             settle_after: false,
             settle_quiet_ms: 80,
             return_observation: false,
+            idempotency_key: None,
         }
     } else {
         serde_json::from_str(&raw).map_err(|e| e.to_string())?

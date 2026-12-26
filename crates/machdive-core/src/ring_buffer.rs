@@ -1,4 +1,4 @@
-use crate::diff::{diff_frames, TileDiff, TileGrid, TOTAL_TILES};
+use crate::diff::{diff_frames, TileDiff, TileGrid, GRID_COLS, GRID_ROWS, TOTAL_TILES};
 use crate::protocol::{MotionMetrics, MotionState, Rect};
 use crate::security::zeroize_bytes;
 use parking_lot::{Mutex, RwLock};
@@ -87,6 +87,7 @@ struct RingInner {
     effective_capacity: usize,
     frames: VecDeque<FrameSlot>,
     next_seq: u64,
+    last_dirty_seq: u64,
     last_change_instant: Instant,
     fps_ema: f32,
     last_push_instant: Option<Instant>,
@@ -114,6 +115,7 @@ impl VideoRingBuffer {
                 effective_capacity: cap,
                 frames: VecDeque::with_capacity(cap.min(64)),
                 next_seq: 1,
+                last_dirty_seq: 0,
                 last_change_instant: Instant::now(),
                 fps_ema: 0.0,
                 last_push_instant: None,
@@ -153,6 +155,7 @@ impl VideoRingBuffer {
             let mut inner = self.inner.write();
             inner.fps_ema = 0.0;
             inner.last_push_instant = None;
+            inner.last_dirty_seq = 0;
             inner.frames.drain(..).map(|f| f.bgra).collect()
         };
         for arc_buf in drained {
@@ -282,8 +285,9 @@ impl VideoRingBuffer {
                 }
             };
 
-            if diff.dirty_tiles > 0 {
+            if diff.dirty_tiles > 0 || inner.last_dirty_seq == 0 {
                 inner.last_change_instant = now;
+                inner.last_dirty_seq = inner.next_seq;
             }
 
             if let Some(prev_push) = inner.last_push_instant {
@@ -391,6 +395,10 @@ impl VideoRingBuffer {
         self.inner.read().last_change_instant.elapsed().as_millis() as u64
     }
 
+    pub fn last_dirty_seq(&self) -> u64 {
+        self.inner.read().last_dirty_seq
+    }
+
     /// Returns frames from the last `seconds` (up to all buffered frames).
     pub fn window_seconds(&self, seconds: f32) -> Vec<FrameSlot> {
         let inner = self.inner.read();
@@ -441,20 +449,37 @@ impl VideoRingBuffer {
         out
     }
 
-    /// Checks whether any frame since `seq` had dirty pixels inside `region`.
+    /// Checks whether any frame since `seq` had dirty tiles intersecting `region`.
+    /// Converts `region` into frame-local coordinates and tests the 16x16 `dirty_mask`
+    /// directly so simultaneous unrelated corner mutations do not false-trigger.
     pub fn region_changed_since(&self, since_seq: u64, region: Rect) -> bool {
         let inner = self.inner.read();
         for f in inner.frames.iter().rev() {
             if f.seq <= since_seq {
                 break;
             }
-            if let Some(bbox) = f.diff.dirty_bbox {
-                let x_overlap =
-                    bbox.x < (region.x + region.w as i32) && (bbox.x + bbox.w as i32) > region.x;
-                let y_overlap =
-                    bbox.y < (region.y + region.h as i32) && (bbox.y + bbox.h as i32) > region.y;
-                if x_overlap && y_overlap {
-                    return true;
+            if f.diff.dirty_tiles == 0 || f.width == 0 || f.height == 0 {
+                continue;
+            }
+            let local = region
+                .to_frame_local(f.origin_x, f.origin_y)
+                .clamp_to(f.width, f.height);
+            if local.w == 0 || local.h == 0 {
+                continue;
+            }
+            let tile_w = (f.width as usize / GRID_COLS).max(1);
+            let tile_h = (f.height as usize / GRID_ROWS).max(1);
+            let tx0 = (local.x as usize / tile_w).min(GRID_COLS - 1);
+            let ty0 = (local.y as usize / tile_h).min(GRID_ROWS - 1);
+            let max_x = (local.x as usize + local.w as usize).saturating_sub(1);
+            let max_y = (local.y as usize + local.h as usize).saturating_sub(1);
+            let tx1 = (max_x / tile_w).min(GRID_COLS - 1);
+            let ty1 = (max_y / tile_h).min(GRID_ROWS - 1);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    if f.diff.dirty_mask[ty * GRID_COLS + tx] {
+                        return true;
+                    }
                 }
             }
         }
@@ -574,5 +599,35 @@ mod tests {
         assert_eq!(kf.len(), 4);
         assert_eq!(kf.first().unwrap().seq, 1);
         assert_eq!(kf.last().unwrap().seq, 20);
+    }
+
+    #[test]
+    fn region_changed_since_ignores_unrelated_corner_mutations() {
+        let rb = VideoRingBuffer::new(8);
+        let w = 640u32;
+        let h = 480u32;
+        let base = vec![40u8; (w * h * 4) as usize];
+        rb.push_frame(base.clone(), w, h, 0.5, "test");
+
+        let mut corners = base;
+        // Mutate top-left corner and bottom-right corner only.
+        for y in 0..24 {
+            for x in 0..24 {
+                let i1 = (y * w as usize + x) * 4;
+                corners[i1] = 240;
+                corners[i1 + 1] = 240;
+                corners[i1 + 2] = 240;
+                let i2 = ((h as usize - 1 - y) * w as usize + (w as usize - 1 - x)) * 4;
+                corners[i2] = 240;
+                corners[i2 + 1] = 240;
+                corners[i2 + 2] = 240;
+            }
+        }
+        rb.push_frame(corners, w, h, 0.5, "test");
+
+        let center = Rect::new(240, 180, 160, 120);
+        let top_left = Rect::new(0, 0, 40, 40);
+        assert!(!rb.region_changed_since(1, center));
+        assert!(rb.region_changed_since(1, top_left));
     }
 }

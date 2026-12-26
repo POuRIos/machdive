@@ -162,6 +162,9 @@ pub struct ObserveRequest {
     pub since_seq: Option<u64>,
     #[serde(default = "default_grid")]
     pub draw_grid: bool,
+    /// Optional screen-coordinate Region of Interest (ROI) for ultra-fast 1:1 chart/orderbook scanning.
+    #[serde(default)]
+    pub region: Option<Rect>,
 }
 
 impl Default for ObserveRequest {
@@ -177,6 +180,7 @@ impl Default for ObserveRequest {
             filmstrip_seconds: default_filmstrip_seconds(),
             since_seq: None,
             draw_grid: true,
+            region: None,
         }
     }
 }
@@ -236,6 +240,12 @@ pub struct ObserveResponse {
     pub processing_ms: f32,
     #[serde(default)]
     pub stale: bool,
+    #[serde(default)]
+    pub policy_epoch: u64,
+    #[serde(default = "default_true")]
+    pub frame_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_missing_reason: Option<String>,
     #[serde(default)]
     pub recent_events: Vec<VisualEvent>,
     #[serde(default)]
@@ -455,6 +465,9 @@ pub struct ActBatchRequest {
     pub settle_quiet_ms: u64,
     #[serde(default)]
     pub return_observation: bool,
+    /// Optional caller/provider idempotency key preventing duplicate execution on retries.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +489,16 @@ pub struct ActBatchResponse {
     pub blocked_reason: Option<String>,
     pub results: Vec<StepResult>,
     pub observation: Option<ObserveResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_tx_id: Option<String>,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    #[serde(default)]
+    pub action_executed: bool,
 }
 
 /// Request payload for `POST /clip` (H.264 MP4 micro-clip from ring buffer).
@@ -678,6 +701,9 @@ pub struct ReflexRequest {
     pub max_fires: u32,
     #[serde(default)]
     pub return_observation: bool,
+    /// Optional caller/provider idempotency key preventing duplicate execution on retries.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 fn default_reflex_timeout_ms() -> u64 {

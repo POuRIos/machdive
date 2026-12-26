@@ -1,6 +1,7 @@
 use crate::daemon::handlers::{observe_internal, watch_internal};
 use crate::daemon::AppState;
 use machdive_core::audit::AuditCategory;
+use machdive_core::idempotency::{normalize_idempotency_key, ActionTxLifecycle, BeginOutcome};
 use machdive_core::protocol::{
     ActBatchRequest, ActBatchResponse, ActionStep, ObserveMode, ObserveRequest, Rect, StepResult,
     WatchEvent, WatchRequest,
@@ -47,12 +48,18 @@ fn validate_coord(x: i32, y: i32, bounds: Rect) -> Result<(), String> {
 }
 
 /// Error distinguishing RBAC/approval denial (HTTP 403), strict-audit fail-closed (HTTP 503),
-/// and malformed input (HTTP 400).
+/// post-execution finalization failure (HTTP 503 with explicit tx metadata), and malformed input (HTTP 400).
 #[derive(Debug, Clone)]
 pub enum ActValidationError {
     Forbidden(String),
     BadRequest(String),
     ServiceUnavailable(String),
+    AuditFinalizationFailed {
+        tx_id: String,
+        wal_tx_id: Option<String>,
+        executed_steps: usize,
+        detail: String,
+    },
 }
 
 impl ActValidationError {
@@ -61,8 +68,64 @@ impl ActValidationError {
             ActValidationError::Forbidden(m)
             | ActValidationError::BadRequest(m)
             | ActValidationError::ServiceUnavailable(m) => m,
+            ActValidationError::AuditFinalizationFailed {
+                tx_id,
+                wal_tx_id,
+                executed_steps,
+                detail,
+            } => format!(
+                "tx_state=finalization_failed action_executed=true tx_id={tx_id} wal_tx_id={} executed_steps={executed_steps}: {detail}",
+                wal_tx_id.as_deref().unwrap_or("none")
+            ),
         }
     }
+}
+
+struct IdemWaiterGuard<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl<'a> Drop for IdemWaiterGuard<'a> {
+    fn drop(&mut self) {
+        if let Some(notify) = self.state.idempotency_waiters.lock().remove(&self.key) {
+            notify.notify_waiters();
+        }
+    }
+}
+
+fn replay_from_record(
+    rec: machdive_core::idempotency::ActionTransactionRecord,
+) -> Result<ActBatchResponse, ActValidationError> {
+    if rec.state == ActionTxLifecycle::FinalizationFailed {
+        return Err(ActValidationError::AuditFinalizationFailed {
+            tx_id: rec.tx_id,
+            wal_tx_id: rec.wal_tx_id,
+            executed_steps: rec.executed_steps,
+            detail: rec.error.unwrap_or_else(|| {
+                "Action executed previously but strict-audit finalization failed".to_string()
+            }),
+        });
+    }
+    if let Some(val) = rec.result {
+        if let Ok(mut resp) = serde_json::from_value::<ActBatchResponse>(val) {
+            resp.idempotent_replay = true;
+            resp.tx_id = Some(rec.tx_id);
+            resp.tx_state = Some(rec.state.as_str().to_string());
+            resp.wal_tx_id = rec.wal_tx_id;
+            resp.action_executed = rec.action_executed;
+            return Ok(resp);
+        }
+    }
+    Err(ActValidationError::ServiceUnavailable(
+        rec.error.unwrap_or_else(|| {
+            format!(
+                "Previous transaction {} ended in state {}",
+                rec.tx_id,
+                rec.state.as_str()
+            )
+        }),
+    ))
 }
 
 fn batch_has_destructive_step(steps: &[ActionStep]) -> bool {
@@ -280,6 +343,65 @@ pub async fn act_internal(
     req: ActBatchRequest,
     role: Role,
 ) -> Result<ActBatchResponse, ActValidationError> {
+    let idem_key = normalize_idempotency_key(req.idempotency_key.as_deref());
+    let waiter_map_key = idem_key
+        .as_ref()
+        .map(|k| format!("{}:act:{k}", role.as_str()));
+    let proposed_tx_id = format!(
+        "act-{}-{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+
+    let tx_id = match state.idempotency.try_begin(
+        role.as_str(),
+        idem_key.as_deref(),
+        proposed_tx_id,
+        "act_batch",
+    ) {
+        BeginOutcome::Started(id) => id,
+        BeginOutcome::Completed(rec) => return replay_from_record(rec),
+        BeginOutcome::InFlight(existing_tx_id) => {
+            if let Some(ref wk) = waiter_map_key {
+                let notify = {
+                    let mut map = state.idempotency_waiters.lock();
+                    map.entry(wk.clone())
+                        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Notify::new()))
+                        .clone()
+                };
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(rec) = state.idempotency.get_by_tx_id(&existing_tx_id) {
+                    if rec.state.is_terminal() {
+                        return replay_from_record(rec);
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(30), notified).await;
+            }
+            if let Some(rec) = state.idempotency.get_by_tx_id(&existing_tx_id) {
+                if rec.state.is_terminal() {
+                    return replay_from_record(rec);
+                }
+            }
+            return Err(ActValidationError::ServiceUnavailable(format!(
+                "Duplicate action request with in-flight tx_id={existing_tx_id}"
+            )));
+        }
+    };
+
+    let _waiter_guard = waiter_map_key.as_ref().map(|wk| {
+        state
+            .idempotency_waiters
+            .lock()
+            .entry(wk.clone())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+        IdemWaiterGuard {
+            state,
+            key: wk.clone(),
+        }
+    });
+
     if state.input.is_desktop_locked() {
         state.safety.set_workstation_locked(true);
         state.audit.record(
@@ -288,12 +410,42 @@ pub async fn act_internal(
             "blocked_locked",
             "Desktop is locked or on a secure desktop",
         );
-        return Err(ActValidationError::Forbidden(
-            "Action blocked: workstation desktop is locked or on a secure desktop".to_string(),
-        ));
+        let msg =
+            "Action blocked: workstation desktop is locked or on a secure desktop".to_string();
+        state.idempotency.complete(
+            &tx_id,
+            ActionTxLifecycle::Failed,
+            false,
+            0,
+            None,
+            403,
+            None,
+            Some(msg.clone()),
+        );
+        return Err(ActValidationError::Forbidden(msg));
     }
 
-    let resolved_launches = validate_batch_steps(state, &req, role)?;
+    let resolved_launches = match validate_batch_steps(state, &req, role) {
+        Ok(r) => r,
+        Err(e) => {
+            let status = match &e {
+                ActValidationError::Forbidden(_) => 403,
+                ActValidationError::BadRequest(_) => 400,
+                _ => 503,
+            };
+            state.idempotency.complete(
+                &tx_id,
+                ActionTxLifecycle::Failed,
+                false,
+                0,
+                None,
+                status,
+                None,
+                Some(e.clone().into_message()),
+            );
+            return Err(e);
+        }
+    };
     let has_sensitive = batch_has_destructive_step(&req.steps)
         || req
             .steps
@@ -311,21 +463,36 @@ pub async fn act_internal(
 
     let wal_receipt = if state.strict_audit && has_sensitive {
         let fp = steps_fingerprint(&req.steps);
-        let detail = format!("steps={} hash={}", req.steps.len(), &fp[..12]);
-        Some(
-            state
-                .audit
-                .begin_transaction(
-                    AuditCategory::Destructive,
-                    role.as_str(),
-                    "act_batch",
-                    &detail,
-                )
-                .map_err(ActValidationError::ServiceUnavailable)?,
-        )
+        let detail = if let Some(ref k) = idem_key {
+            format!("steps={} hash={} idem={k}", req.steps.len(), &fp[..12])
+        } else {
+            format!("steps={} hash={}", req.steps.len(), &fp[..12])
+        };
+        match state.audit.begin_transaction(
+            AuditCategory::Destructive,
+            role.as_str(),
+            "act_batch",
+            &detail,
+        ) {
+            Ok(rc) => Some(rc),
+            Err(err) => {
+                state.idempotency.complete(
+                    &tx_id,
+                    ActionTxLifecycle::Failed,
+                    false,
+                    0,
+                    None,
+                    503,
+                    None,
+                    Some(err.clone()),
+                );
+                return Err(ActValidationError::ServiceUnavailable(err));
+            }
+        }
     } else {
         None
     };
+    let wal_tx_id = wal_receipt.as_ref().map(|r| r.tx_id.clone());
 
     // Consume single-use approval_token ONLY AFTER durable write-ahead INTENT has succeeded.
     if let Some(ref tok) = req.approval_token {
@@ -334,6 +501,16 @@ pub async fn act_internal(
             if let Some(rc) = wal_receipt {
                 let _ = state.audit.finalize_transaction(rc, false, &e);
             }
+            state.idempotency.complete(
+                &tx_id,
+                ActionTxLifecycle::Failed,
+                false,
+                0,
+                wal_tx_id,
+                403,
+                None,
+                Some(e.clone()),
+            );
             return Err(ActValidationError::Forbidden(e));
         }
         state.audit.record(
@@ -344,6 +521,9 @@ pub async fn act_internal(
         );
     }
 
+    state
+        .idempotency
+        .mark_executing(&tx_id, wal_tx_id.as_deref());
     state.safety.set_batch_active(true);
     let _active_guard = BatchActiveGuard(&state.safety);
 
@@ -358,15 +538,31 @@ pub async fn act_internal(
             if let Some(rc) = wal_receipt {
                 let _ = state.audit.finalize_transaction(rc, false, &reason);
             }
-            return Ok(ActBatchResponse {
+            let resp = ActBatchResponse {
                 ok: false,
                 executed_steps: idx,
                 total_duration_ms: t_batch.elapsed().as_secs_f32() * 1000.0,
                 paused_by_human: true,
-                blocked_reason: Some(reason),
+                blocked_reason: Some(reason.clone()),
                 results,
                 observation: None,
-            });
+                tx_id: Some(tx_id.clone()),
+                tx_state: Some(ActionTxLifecycle::Failed.as_str().to_string()),
+                wal_tx_id: wal_tx_id.clone(),
+                idempotent_replay: false,
+                action_executed: idx > 0,
+            };
+            state.idempotency.complete(
+                &tx_id,
+                ActionTxLifecycle::Failed,
+                idx > 0,
+                idx,
+                wal_tx_id,
+                200,
+                serde_json::to_value(&resp).ok(),
+                Some(reason),
+            );
+            return Ok(resp);
         }
 
         let t_step = Instant::now();
@@ -394,20 +590,38 @@ pub async fn act_internal(
                 visual_changed: None,
                 detail: Some(reason.clone()),
             });
-            return Ok(ActBatchResponse {
+            let resp = ActBatchResponse {
                 ok: false,
                 executed_steps: idx + 1,
                 total_duration_ms: t_batch.elapsed().as_secs_f32() * 1000.0,
                 paused_by_human: true,
-                blocked_reason: Some(reason),
+                blocked_reason: Some(reason.clone()),
                 results,
                 observation: None,
-            });
+                tx_id: Some(tx_id.clone()),
+                tx_state: Some(ActionTxLifecycle::Failed.as_str().to_string()),
+                wal_tx_id: wal_tx_id.clone(),
+                idempotent_replay: false,
+                action_executed: true,
+            };
+            state.idempotency.complete(
+                &tx_id,
+                ActionTxLifecycle::Failed,
+                true,
+                idx + 1,
+                wal_tx_id,
+                200,
+                serde_json::to_value(&resp).ok(),
+                Some(reason),
+            );
+            return Ok(resp);
         }
 
         let visual_changed = if req.verify_change && is_mutating_step(step) {
-            let _ = tokio::time::timeout(Duration::from_millis(60), state.frame_notify.notified())
-                .await;
+            let notified = state.frame_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = tokio::time::timeout(Duration::from_millis(60), notified).await;
             let seq_after = state.ring.latest().map(|(s, _)| s.seq).unwrap_or(0);
             let changed = seq_after > seq_before
                 && state
@@ -449,15 +663,31 @@ pub async fn act_internal(
                 } else {
                     None
                 };
-                return Ok(ActBatchResponse {
+                let resp = ActBatchResponse {
                     ok: false,
                     executed_steps: idx + 1,
                     total_duration_ms: t_batch.elapsed().as_secs_f32() * 1000.0,
                     paused_by_human: state.safety.is_stopped(),
-                    blocked_reason: Some(err),
+                    blocked_reason: Some(err.clone()),
                     results,
                     observation: obs,
-                });
+                    tx_id: Some(tx_id.clone()),
+                    tx_state: Some(ActionTxLifecycle::Failed.as_str().to_string()),
+                    wal_tx_id: wal_tx_id.clone(),
+                    idempotent_replay: false,
+                    action_executed: idx > 0,
+                };
+                state.idempotency.complete(
+                    &tx_id,
+                    ActionTxLifecycle::Failed,
+                    idx > 0,
+                    idx + 1,
+                    wal_tx_id,
+                    200,
+                    serde_json::to_value(&resp).ok(),
+                    Some(err),
+                );
+                return Ok(resp);
             }
         }
     }
@@ -503,12 +733,26 @@ pub async fn act_internal(
     };
 
     if let Some(err) = audit_final_err {
-        return Err(ActValidationError::ServiceUnavailable(format!(
-            "Action executed but strict-audit finalization failed; subsystem degraded: {err}"
-        )));
+        let executed_steps = results.len();
+        state.idempotency.complete(
+            &tx_id,
+            ActionTxLifecycle::FinalizationFailed,
+            true,
+            executed_steps,
+            wal_tx_id.clone(),
+            503,
+            None,
+            Some(err.clone()),
+        );
+        return Err(ActValidationError::AuditFinalizationFailed {
+            tx_id,
+            wal_tx_id,
+            executed_steps,
+            detail: err,
+        });
     }
 
-    Ok(ActBatchResponse {
+    let resp = ActBatchResponse {
         ok: true,
         executed_steps: results.len(),
         total_duration_ms: t_batch.elapsed().as_secs_f32() * 1000.0,
@@ -516,7 +760,24 @@ pub async fn act_internal(
         blocked_reason: None,
         results,
         observation: obs,
-    })
+        tx_id: Some(tx_id.clone()),
+        tx_state: Some(ActionTxLifecycle::Committed.as_str().to_string()),
+        wal_tx_id: wal_tx_id.clone(),
+        idempotent_replay: false,
+        action_executed: true,
+    };
+    state.idempotency.complete(
+        &tx_id,
+        ActionTxLifecycle::Committed,
+        true,
+        resp.executed_steps,
+        wal_tx_id,
+        200,
+        serde_json::to_value(&resp).ok(),
+        None,
+    );
+    state.idempotency.mark_delivered(&tx_id);
+    Ok(resp)
 }
 
 async fn interruptible_sleep(state: &AppState, total_ms: u64) -> Result<(), String> {
@@ -1112,5 +1373,283 @@ mod tests {
         let h1 = p1.details["text_sha256"].as_str().unwrap();
         assert_eq!(h1.len(), 64);
         assert_eq!(h1, sha256_hex(long_type.as_bytes()));
+    }
+
+    struct MockInput;
+    impl crate::platform::InputBackend for MockInput {
+        fn get_cursor_pos(&self) -> (i32, i32) {
+            (0, 0)
+        }
+        fn is_escape_pressed(&self) -> bool {
+            false
+        }
+        fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn mouse_button(&self, _x: i32, _y: i32, _button: &str, _down: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn click(&self, _x: i32, _y: i32, _button: &str, _count: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(&self, _x: i32, _y: i32, _delta: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn press_combo(&self, _combo: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn key_event(&self, _key: &str, _down: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_clipboard_text(&self) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn set_clipboard_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn release_all_held(&self) {}
+    }
+
+    struct CountingA11y {
+        close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::platform::A11yBackend for CountingA11y {
+        fn list_displays(&self) -> Vec<machdive_core::protocol::DisplayInfo> {
+            Vec::new()
+        }
+        fn list_windows(&self) -> Vec<machdive_core::protocol::WindowInfo> {
+            Vec::new()
+        }
+        fn list_elements(
+            &self,
+            _app_filter: Option<&str>,
+            _max_items: usize,
+        ) -> Vec<machdive_core::protocol::UiElement> {
+            Vec::new()
+        }
+        fn focus_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn minimize_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn maximize_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn close_window(&self, _app: &str) -> Result<(), String> {
+            self.close_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn launch_app(&self, _command: &str, _args: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoopHud;
+    impl crate::platform::HudBackend for NoopHud {
+        fn set_enabled(&self, _enabled: bool) {}
+        fn is_enabled(&self) -> bool {
+            false
+        }
+        fn annotate(&self, _rect: Rect, _label: String, _color: String, _ttl_ms: u64) {}
+        fn click_ripple(&self, _x: i32, _y: i32) {}
+        fn clear(&self) {}
+    }
+
+    fn make_test_state(
+        audit_path: PathBuf,
+        close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> AppState {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::sync::Arc;
+        let audit = Arc::new(machdive_core::audit::AuditLog::new_strict(64, audit_path).unwrap());
+        let (voice_tx, _) = tokio::sync::broadcast::channel(8);
+        AppState {
+            started_at: Instant::now(),
+            port: 0,
+            tokens: Arc::new(machdive_core::security::SessionTokenStore::new(
+                "sid".into(),
+                "obs".into(),
+                "op".into(),
+                "adm".into(),
+                "ref".into(),
+                3600,
+                7200,
+            )),
+            approvals: Arc::new(machdive_core::security::ApprovalStore::new()),
+            idempotency: Arc::new(machdive_core::idempotency::IdempotencyStore::default()),
+            idempotency_waiters: Arc::new(
+                parking_lot::Mutex::new(std::collections::HashMap::new()),
+            ),
+            audit,
+            strict_audit: true,
+            strict_tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            conversation: Arc::new(machdive_core::voice::ConversationStore::new()),
+            voice_tx,
+            ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),
+            limiter: Arc::new(machdive_core::security::TokenBucketLimiter::new()),
+            launch_policy: Arc::new(machdive_core::security::LaunchPolicy::new(Vec::new())),
+            target_fps: 30,
+            capture_opts: crate::platform::CaptureOptions::default(),
+            idle_stop_secs: 0,
+            ring: Arc::new(machdive_core::ring_buffer::VideoRingBuffer::new(8)),
+            input: Arc::new(Box::new(MockInput)),
+            a11y: Arc::new(Box::new(CountingA11y { close_calls })),
+            hud: Arc::new(Box::new(NoopHud)),
+            safety: Arc::new(SafetyGuard::new()),
+            events: Arc::new(machdive_core::events::EventTimeline::new(16)),
+            window_cache: Arc::new(parking_lot::RwLock::new(
+                crate::daemon::CachedWindows::default(),
+            )),
+            frame_cache: Arc::new(parking_lot::RwLock::new(
+                crate::daemon::PreEncodedCache::default(),
+            )),
+            frame_notify: Arc::new(tokio::sync::Notify::new()),
+            observe_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
+            stream_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
+            stream_notify: Arc::new(tokio::sync::Notify::new()),
+            ws_stream_subscribers: Arc::new(AtomicUsize::new(0)),
+            ws_delta_subscribers: Arc::new(AtomicUsize::new(0)),
+            last_observe_ms: Arc::new(AtomicU64::new(0)),
+            capture_healthy: Arc::new(AtomicBool::new(true)),
+            capture_errors: Arc::new(AtomicU64::new(0)),
+            privacy_healthy: Arc::new(AtomicBool::new(true)),
+            privacy_errors: Arc::new(AtomicU64::new(0)),
+            privacy_suppressed_frames: Arc::new(AtomicU64::new(0)),
+            privacy_last_error: Arc::new(parking_lot::RwLock::new(None)),
+            privacy_mask_updated_ms: Arc::new(AtomicU64::new(0)),
+            privacy_transition_lock: Arc::new(parking_lot::Mutex::new(())),
+            privacy_publishing_paused: Arc::new(AtomicBool::new(false)),
+            capture_active: Arc::new(AtomicBool::new(false)),
+            capture_wanted: Arc::new(AtomicBool::new(false)),
+            capture_state: Arc::new(parking_lot::RwLock::new("idle".into())),
+            capture_backend_name: Arc::new(parking_lot::RwLock::new("mock".into())),
+            wgc_border_hidden: Arc::new(AtomicBool::new(false)),
+            last_capture_error: Arc::new(parking_lot::RwLock::new(None)),
+            last_capture_activity_ms: Arc::new(AtomicU64::new(0)),
+            last_wake_ms: Arc::new(parking_lot::RwLock::new(0.0)),
+            active_capture_leases: Arc::new(AtomicUsize::new(0)),
+            capture_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
+            act_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            clip_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            managed_clips_dir: std::env::temp_dir(),
+            allow_arbitrary_clip_paths: false,
+            clip_retention_secs: 0,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            backend_name: "mock".into(),
+            session_path: std::env::temp_dir().join("machdive_unused_test_session.json"),
+            ipc_path: parking_lot::RwLock::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn wal_crash_window_intent_fail_preserves_approval_and_finalize_fail_blocks_duplicate() {
+        use machdive_core::audit::AuditFaultMode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_f13_crash_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let audit_path = dir.join("strict_wal.jsonl");
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let state = make_test_state(audit_path, close_calls.clone());
+
+        let steps = vec![ActionStep::CloseWindow {
+            app: "Notepad".into(),
+        }];
+        let fp = steps_fingerprint(&steps);
+        let previews = preview_action_steps(&steps);
+        state
+            .approvals
+            .request(
+                "req_f13".into(),
+                fp.clone(),
+                "close".into(),
+                "test".into(),
+                previews,
+                60,
+            )
+            .unwrap();
+        let decided = state
+            .approvals
+            .decide("req_f13", true, "tok_f13_valid".into())
+            .unwrap();
+        let tok = decided.approval_token.unwrap();
+
+        // 1. FailIntentWrite: 0 steps executed, approval token MUST stay unconsumed.
+        state.audit.set_fault_mode(AuditFaultMode::FailIntentWrite);
+        let req_fail_intent = ActBatchRequest {
+            steps: steps.clone(),
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: Some(tok.clone()),
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("intent-fail-key".into()),
+        };
+        let err1 = act_internal(&state, req_fail_intent, Role::Operator)
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, ActValidationError::ServiceUnavailable(_)));
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert!(state.approvals.verify_unconsumed(&tok, &fp).is_ok());
+
+        // 2. SimulateCrashAfterIntent on fresh clean state: executes ONCE, returns FinalizationFailed,
+        //    and replaying the same idempotency_key returns FinalizationFailed WITHOUT re-executing.
+        let dir2 = std::env::temp_dir().join(format!(
+            "machdive_f13_fin_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let close_calls2 = Arc::new(AtomicUsize::new(0));
+        let state2 = make_test_state(dir2.join("strict_wal.jsonl"), close_calls2.clone());
+        state2
+            .audit
+            .set_fault_mode(AuditFaultMode::SimulateCrashAfterIntent);
+        let req_crash = ActBatchRequest {
+            steps,
+            verify_change: false,
+            allow_destructive: true,
+            approval_token: None,
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("crash-key-1".into()),
+        };
+        let err2 = act_internal(&state2, req_crash.clone(), Role::Admin)
+            .await
+            .unwrap_err();
+        match err2 {
+            ActValidationError::AuditFinalizationFailed { executed_steps, .. } => {
+                assert_eq!(executed_steps, 1);
+            }
+            other => panic!("Expected AuditFinalizationFailed, got {other:?}"),
+        }
+        assert_eq!(close_calls2.load(Ordering::SeqCst), 1);
+
+        // Replay MUST NOT re-execute the action.
+        let err3 = act_internal(&state2, req_crash, Role::Admin)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err3,
+            ActValidationError::AuditFinalizationFailed { .. }
+        ));
+        assert_eq!(close_calls2.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

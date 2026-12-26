@@ -102,6 +102,8 @@ pub struct VoiceStatus {
     pub active_subscribers: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_health: Option<serde_json::Value>,
 }
 
 /// Request payload for `POST /interact` and `machdive_interact`.
@@ -116,6 +118,8 @@ pub struct InteractRequest {
     pub observe_context: bool,
     #[serde(default)]
     pub approval_token: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// Response payload for `POST /interact` and `machdive_interact`.
@@ -153,6 +157,7 @@ struct ConversationInner {
     config: VoiceConfig,
     barge_in_count: u64,
     last_reply_text: Option<String>,
+    bridge_health: Option<serde_json::Value>,
 }
 
 fn now_ms() -> u64 {
@@ -173,6 +178,7 @@ impl ConversationStore {
                 config: VoiceConfig::default(),
                 barge_in_count: 0,
                 last_reply_text: None,
+                bridge_health: None,
             }),
         }
     }
@@ -268,6 +274,10 @@ impl ConversationStore {
         inner.config.clone()
     }
 
+    pub fn set_bridge_health(&self, health: serde_json::Value) {
+        self.inner.write().bridge_health = Some(health);
+    }
+
     pub fn status(&self, active_subscribers: usize) -> VoiceStatus {
         let inner = self.inner.read();
         VoiceStatus {
@@ -279,6 +289,7 @@ impl ConversationStore {
             config: inner.config.clone(),
             active_subscribers,
             last_reply_text: inner.last_reply_text.clone(),
+            bridge_health: inner.bridge_health.clone(),
         }
     }
 }

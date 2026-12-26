@@ -3,10 +3,11 @@ use crate::daemon::actions::{
     ActValidationError,
 };
 use crate::daemon::handlers::{build_status, observe_internal};
-use crate::daemon::pipeline::get_cached_windows;
+use crate::daemon::pipeline::get_cached_windows_for_metadata;
 use crate::daemon::{ensure_capture_active, AppState};
 use axum::http::StatusCode;
 use machdive_core::audit::AuditCategory;
+use machdive_core::idempotency::{normalize_idempotency_key, ActionTxLifecycle, BeginOutcome};
 use machdive_core::protocol::{ActBatchRequest, ActionStep, ObserveMode, ObserveRequest};
 use machdive_core::security::{steps_fingerprint, Role};
 use machdive_core::voice::{
@@ -74,14 +75,44 @@ pub fn record_provider_turn(
     turn
 }
 
+fn reject_unknown_keys(
+    args: &Value,
+    allowed: &[&str],
+    tool_name: &str,
+) -> Result<(), (StatusCode, String)> {
+    let Some(obj) = args.as_object() else {
+        if args.is_null() {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Arguments for '{tool_name}' must be a JSON object"),
+        ));
+    };
+    for key in obj.keys() {
+        if key == "allow_destructive" {
+            continue;
+        }
+        if !allowed.contains(&key.as_str()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown argument '{key}' for voice tool '{tool_name}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Executes a validated tool call emitted by a real-time voice provider (OpenAI Realtime GA
 /// or Gemini Live). Never trusts model parameters, strips `allow_destructive`, caps authority
-/// at `Role::Operator`, and routes destructive or input-injecting steps to human approval.
-pub async fn execute_voice_tool_call(
+/// at `Role::Operator`, deduplicates replays via `idempotency_key`, and routes destructive or
+/// input-injecting steps to human approval.
+pub async fn execute_voice_tool_call_with_id(
     state: &Arc<AppState>,
     tool_name: &str,
     mut args: Value,
     role: Role,
+    idempotency_key_raw: Option<&str>,
 ) -> Result<Value, (StatusCode, String)> {
     let eff_role = effective_role_for_mode(role, InteractionMode::Voice);
     if !eff_role.satisfies(Role::Observer) {
@@ -93,14 +124,107 @@ pub async fn execute_voice_tool_call(
         obj.remove("allow_destructive");
     }
 
-    match tool_name {
+    let idem_key = normalize_idempotency_key(idempotency_key_raw);
+    let is_stateful = matches!(
+        tool_name,
+        "machdive_act" | "machdive_interact" | "machdive_hud" | "machdive_safety"
+    );
+    let mut tracked_tx_id: Option<String> = None;
+    let mut waiter_guard_key: Option<String> = None;
+    if is_stateful {
+        if let Some(ref key) = idem_key {
+            let scoped_wait = format!("{}:vtool:{key}", eff_role.as_str());
+            let proposed = format!(
+                "vtc-{}-{}",
+                std::process::id(),
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            match state.idempotency.try_begin(
+                eff_role.as_str(),
+                Some(&format!("vtool:{key}")),
+                proposed,
+                tool_name,
+            ) {
+                BeginOutcome::Started(id) => {
+                    state
+                        .idempotency_waiters
+                        .lock()
+                        .entry(scoped_wait.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
+                    tracked_tx_id = Some(id);
+                    waiter_guard_key = Some(scoped_wait);
+                }
+                BeginOutcome::Completed(rec) => {
+                    if let Some(mut val) = rec.result {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("idempotent_replay".to_string(), json!(true));
+                            obj.insert("tx_id".to_string(), json!(rec.tx_id));
+                            obj.insert("tx_state".to_string(), json!(rec.state.as_str()));
+                        }
+                        return Ok(val);
+                    }
+                    return Err((
+                        StatusCode::from_u16(rec.http_status)
+                            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                        rec.error
+                            .unwrap_or_else(|| "Previous tool call failed".to_string()),
+                    ));
+                }
+                BeginOutcome::InFlight(existing_id) => {
+                    let notify = {
+                        let mut map = state.idempotency_waiters.lock();
+                        map.entry(scoped_wait)
+                            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                            .clone()
+                    };
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(rec) = state.idempotency.get_by_tx_id(&existing_id) {
+                        if rec.state.is_terminal() {
+                            if let Some(mut val) = rec.result {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert("idempotent_replay".to_string(), json!(true));
+                                }
+                                return Ok(val);
+                            }
+                        }
+                    }
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(30), notified).await;
+                    if let Some(rec) = state.idempotency.get_by_tx_id(&existing_id) {
+                        if let Some(mut val) = rec.result {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("idempotent_replay".to_string(), json!(true));
+                            }
+                            return Ok(val);
+                        }
+                        return Err((
+                            StatusCode::from_u16(rec.http_status)
+                                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                            rec.error
+                                .unwrap_or_else(|| "In-flight tool call failed".to_string()),
+                        ));
+                    }
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!("Duplicate voice tool call still in flight: {existing_id}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let exec_res = match tool_name {
         "machdive_status" => {
+            reject_unknown_keys(&args, &[], tool_name)?;
             Ok(serde_json::to_value(build_status(state, eff_role)).unwrap_or_default())
         }
         "machdive_windows" => {
+            reject_unknown_keys(&args, &["include_elements", "app_filter"], tool_name)?;
             let include_elements = args["include_elements"].as_bool().unwrap_or(false);
             let app_filter = args["app_filter"].as_str();
-            let (displays, raw_windows) = get_cached_windows(state);
+            let (displays, raw_windows) = get_cached_windows_for_metadata(state);
             let windows = state.safety.redact_windows(&raw_windows);
             let elements = if include_elements
                 && !state.safety.should_block_elements(&raw_windows, app_filter)
@@ -117,6 +241,7 @@ pub async fn execute_voice_tool_call(
             }))
         }
         "machdive_events" => {
+            reject_unknown_keys(&args, &["since_id", "limit"], tool_name)?;
             let _lease = ensure_capture_active(state, 4000)
                 .await
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -129,6 +254,7 @@ pub async fn execute_voice_tool_call(
             }))
         }
         "machdive_audit" => {
+            reject_unknown_keys(&args, &["since_id", "limit"], tool_name)?;
             let since_id = args["since_id"].as_u64().unwrap_or(0);
             let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 256) as usize;
             let sink = state.audit.sink_status();
@@ -141,10 +267,26 @@ pub async fn execute_voice_tool_call(
             }))
         }
         "machdive_observe" => {
+            reject_unknown_keys(
+                &args,
+                &[
+                    "mode",
+                    "include_elements",
+                    "app_filter",
+                    "include_image",
+                    "region",
+                ],
+                tool_name,
+            )?;
             let _lease = ensure_capture_active(state, 4000)
                 .await
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-            let req: ObserveRequest = serde_json::from_value(args).unwrap_or_default();
+            let include_image = args["include_image"].as_bool().unwrap_or(false);
+            let mut req: ObserveRequest = serde_json::from_value(args).unwrap_or_default();
+            // Avoid redundant JPEG+base64 encoding when callers only read telemetry fields.
+            if !include_image {
+                req.mode = ObserveMode::TelemetryOnly;
+            }
             let resp = observe_internal(state, req).map_err(|e| {
                 if e.contains("privacy") {
                     (StatusCode::SERVICE_UNAVAILABLE, e)
@@ -157,6 +299,9 @@ pub async fn execute_voice_tool_call(
                 "mode": resp.mode,
                 "screen": [resp.screen_width, resp.screen_height],
                 "frame_seq": resp.frame_seq,
+                "policy_epoch": resp.policy_epoch,
+                "frame_available": resp.frame_available,
+                "frame_missing_reason": resp.frame_missing_reason,
                 "stale": resp.stale,
                 "redacted_windows": resp.redacted_windows,
                 "active_window": resp.active_window,
@@ -166,6 +311,17 @@ pub async fn execute_voice_tool_call(
             }))
         }
         "machdive_watch" => {
+            reject_unknown_keys(
+                &args,
+                &[
+                    "event",
+                    "timeout_ms",
+                    "quiet_ms",
+                    "min_changed_ratio",
+                    "region",
+                ],
+                tool_name,
+            )?;
             let _lease = ensure_capture_active(state, 4000)
                 .await
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -177,6 +333,7 @@ pub async fn execute_voice_tool_call(
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
         "machdive_hud" => {
+            reject_unknown_keys(&args, &["action"], tool_name)?;
             if !eff_role.satisfies(Role::Operator) {
                 return Err((StatusCode::FORBIDDEN, "Operator role required".to_string()));
             }
@@ -195,6 +352,7 @@ pub async fn execute_voice_tool_call(
             Ok(json!({ "ok": true, "hud_enabled": state.hud.is_enabled() }))
         }
         "machdive_safety" => {
+            reject_unknown_keys(&args, &["action", "blocklist"], tool_name)?;
             let action = args["action"].as_str().unwrap_or("status");
             if !matches!(action, "status" | "pause" | "add_blocklist") {
                 return Err((
@@ -216,12 +374,28 @@ pub async fn execute_voice_tool_call(
             Ok(json!({ "ok": true, "safety": safety_state }))
         }
         "machdive_act" => {
+            reject_unknown_keys(
+                &args,
+                &[
+                    "steps",
+                    "verify_change",
+                    "approval_token",
+                    "settle_after",
+                    "settle_quiet_ms",
+                    "return_observation",
+                    "idempotency_key",
+                ],
+                tool_name,
+            )?;
             if !eff_role.satisfies(Role::Operator) {
                 return Err((StatusCode::FORBIDDEN, "Operator role required".to_string()));
             }
             let mut batch: ActBatchRequest = serde_json::from_value(args)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid act args: {e}")))?;
             batch.allow_destructive = false;
+            if batch.idempotency_key.is_none() {
+                batch.idempotency_key = idem_key.clone();
+            }
 
             // Voice-originated input injection (type/paste/press) or destructive steps require
             // explicit out-of-band human approval when no approval_token is supplied.
@@ -261,7 +435,7 @@ pub async fn execute_voice_tool_call(
                 state
                     .conversation
                     .set_state(VoiceSessionState::AwaitingApproval);
-                return Ok(json!({
+                Ok(json!({
                     "ok": true,
                     "requires_approval": true,
                     "executed_steps": 0,
@@ -273,36 +447,64 @@ pub async fn execute_voice_tool_call(
                         "expires_in_secs": view.expires_in_secs,
                         "reason": view.reason
                     }
-                }));
-            }
-
-            let _lease = if act_requires_capture(&batch) {
-                Some(
-                    ensure_capture_active(state, 4000)
-                        .await
-                        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
-                )
+                }))
             } else {
-                None
-            };
-            let res = act_internal(state, batch, eff_role)
-                .await
-                .map_err(|e| match e {
-                    ActValidationError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
-                    ActValidationError::ServiceUnavailable(m) => {
-                        (StatusCode::SERVICE_UNAVAILABLE, m)
-                    }
-                    ActValidationError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-                })?;
-            Ok(json!({
-                "ok": res.ok,
-                "executed_steps": res.executed_steps,
-                "paused_by_human": res.paused_by_human,
-                "blocked_reason": res.blocked_reason,
-                "results": res.results
-            }))
+                let _lease = if act_requires_capture(&batch) {
+                    Some(
+                        ensure_capture_active(state, 4000)
+                            .await
+                            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?,
+                    )
+                } else {
+                    None
+                };
+                let res = act_internal(state, batch, eff_role)
+                    .await
+                    .map_err(|e| match e {
+                        ActValidationError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+                        ActValidationError::ServiceUnavailable(m) => {
+                            (StatusCode::SERVICE_UNAVAILABLE, m)
+                        }
+                        ActValidationError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+                        ActValidationError::AuditFinalizationFailed {
+                            tx_id,
+                            wal_tx_id,
+                            executed_steps,
+                            detail,
+                        } => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(
+                                "tx_state=finalization_failed action_executed=true tx_id={tx_id} wal_tx_id={} executed_steps={executed_steps}: {detail}",
+                                wal_tx_id.as_deref().unwrap_or("none")
+                            ),
+                        ),
+                    })?;
+                Ok(json!({
+                    "ok": res.ok,
+                    "executed_steps": res.executed_steps,
+                    "paused_by_human": res.paused_by_human,
+                    "blocked_reason": res.blocked_reason,
+                    "tx_id": res.tx_id,
+                    "tx_state": res.tx_state,
+                    "wal_tx_id": res.wal_tx_id,
+                    "idempotent_replay": res.idempotent_replay,
+                    "action_executed": res.action_executed,
+                    "results": res.results
+                }))
+            }
         }
         "machdive_interact" => {
+            reject_unknown_keys(
+                &args,
+                &[
+                    "text",
+                    "execute",
+                    "observe_context",
+                    "approval_token",
+                    "idempotency_key",
+                ],
+                tool_name,
+            )?;
             let mut req: InteractRequest = serde_json::from_value(args).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
@@ -310,6 +512,9 @@ pub async fn execute_voice_tool_call(
                 )
             })?;
             req.mode = InteractionMode::Voice;
+            if req.idempotency_key.is_none() {
+                req.idempotency_key = idem_key.clone();
+            }
             let resp = interact_internal(state, req, eff_role).await?;
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
@@ -317,7 +522,50 @@ pub async fn execute_voice_tool_call(
             StatusCode::FORBIDDEN,
             format!("Tool '{other}' is not allowed via voice provider router"),
         )),
+    };
+
+    if let Some(ref tid) = tracked_tx_id {
+        match &exec_res {
+            Ok(val) => {
+                let exec_steps = val["executed_steps"].as_u64().unwrap_or(0) as usize;
+                let action_exec = val["action_executed"].as_bool().unwrap_or(exec_steps > 0);
+                state.idempotency.complete(
+                    tid,
+                    ActionTxLifecycle::Committed,
+                    action_exec,
+                    exec_steps,
+                    val["wal_tx_id"].as_str().map(ToOwned::to_owned),
+                    200,
+                    Some(val.clone()),
+                    None,
+                );
+            }
+            Err((code, msg)) => {
+                let lc = if msg.contains("tx_state=finalization_failed") {
+                    ActionTxLifecycle::FinalizationFailed
+                } else {
+                    ActionTxLifecycle::Failed
+                };
+                state.idempotency.complete(
+                    tid,
+                    lc,
+                    lc == ActionTxLifecycle::FinalizationFailed,
+                    0,
+                    None,
+                    code.as_u16(),
+                    None,
+                    Some(msg.clone()),
+                );
+            }
+        }
     }
+    if let Some(wk) = waiter_guard_key {
+        if let Some(notify) = state.idempotency_waiters.lock().remove(&wk) {
+            notify.notify_waiters();
+        }
+    }
+
+    exec_res
 }
 
 /// Executes a unified typed or voice turn on the exact same MachDive session,
@@ -365,7 +613,7 @@ pub async fn interact_internal(
         }),
     );
 
-    let (_, raw_windows) = get_cached_windows(state);
+    let (_, raw_windows) = get_cached_windows_for_metadata(state);
     let redacted_windows = state.safety.redact_windows(&raw_windows);
     let active_window_title = redacted_windows
         .iter()
@@ -573,6 +821,7 @@ pub async fn interact_internal(
                     settle_after: false,
                     settle_quiet_ms: 80,
                     return_observation: false,
+                    idempotency_key: req.idempotency_key.clone(),
                 };
                 let _lease = if act_requires_capture(&batch) {
                     Some(
@@ -610,6 +859,20 @@ pub async fn interact_internal(
                     }
                     Err(ActValidationError::BadRequest(e)) => {
                         return Err((StatusCode::BAD_REQUEST, e));
+                    }
+                    Err(ActValidationError::AuditFinalizationFailed {
+                        tx_id,
+                        wal_tx_id,
+                        executed_steps,
+                        detail,
+                    }) => {
+                        return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(
+                                "tx_state=finalization_failed action_executed=true tx_id={tx_id} wal_tx_id={} executed_steps={executed_steps}: {detail}",
+                                wal_tx_id.as_deref().unwrap_or("none")
+                            ),
+                        ));
                     }
                 }
             } else {

@@ -2,11 +2,11 @@ use crate::daemon::actions::{
     act_internal, act_requires_capture, preview_action_steps, summarize_approval_steps,
     ActValidationError,
 };
-use crate::daemon::pipeline::get_cached_windows;
+use crate::daemon::pipeline::{get_cached_foreground_window, get_cached_windows};
 use crate::daemon::reflex::reflex_internal;
 use crate::daemon::session::{
-    format_utc_rfc3339, new_random_token, now_epoch_ms, now_epoch_secs, write_session_file_secure,
-    SessionInfo, SessionTokens,
+    format_utc_rfc3339, new_random_token, now_epoch_ms, now_epoch_secs, read_session_file_from,
+    write_session_file_secure_to, SessionInfo, SessionTokens,
 };
 use crate::daemon::voice::interact_internal;
 use crate::daemon::{ensure_capture_active, AppState, StreamQuery, STALE_FRAME_MS};
@@ -21,7 +21,7 @@ use axum::Json;
 use base64::Engine;
 use futures_util::stream;
 use machdive_core::audit::AuditCategory;
-use machdive_core::compositor::render_observation;
+use machdive_core::compositor::{render_observation, render_region_observation};
 use machdive_core::mcp::JsonRpcRequest;
 use machdive_core::protocol::{
     ActBatchRequest, ActionStep, ClipRequest, DaemonStatus, ImageFormat, ObserveMode,
@@ -64,18 +64,14 @@ fn map_auth_err(e: AuthError) -> StatusCode {
     }
 }
 
-fn client_rate_key(headers: &HeaderMap, role: Role, route: &str) -> String {
-    // Derive rate-limit bucket from the authenticated Authorization credential hash
-    // rather than an untrusted caller-supplied header (prevents trivial bucket spoofing).
-    let auth_hash = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            let h = machdive_core::security::sha256_hex(s.as_bytes());
-            h[..12].to_string()
-        })
-        .unwrap_or_else(|| "anon".to_string());
-    format!("{}:{auth_hash}:{route}", role.as_str())
+fn client_rate_key(state: &AppState, headers: &HeaderMap, role: Role, route: &str) -> String {
+    // Use precomputed role rate ID when authenticated; hash only for unauthenticated/refresh paths.
+    let auth_id = if headers.contains_key("authorization") {
+        state.tokens.rate_id_for_role(role)
+    } else {
+        "anon".to_string()
+    };
+    format!("{}:{auth_id}:{route}", role.as_str())
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap, required: Role) -> Result<Role, StatusCode> {
@@ -223,34 +219,46 @@ fn finalize_strict_tx_http(
     Ok(())
 }
 
-/// Renews `observer`, `operator`, and `refresh_token` using the current `refresh_token`.
-/// Works even after idle TTL expiry; NEVER reveals or changes `admin_token`.
-/// Enforces durable write-ahead `--strict-audit` transactions when enabled.
+/// Failure-atomically renews `observer`, `operator`, and `refresh_token` using `refresh_token`.
+/// Prepares replacement tokens, durably persists `session.json`, and commits in-memory state
+/// ONLY after durable disk persistence succeeds (rolls back on post-commit WAL failure).
 pub async fn handle_session_refresh(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<RefreshReq>,
 ) -> Response {
-    let rkey = client_rate_key(&headers, Role::Observer, "/session/refresh");
+    let rkey = client_rate_key(&state, &headers, Role::Observer, "/session/refresh");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
         return resp;
     }
-    // Read-only verification first so invalid tokens return 401 without creating WAL entries.
-    if let Err(e) = state.tokens.verify_refresh_token(&req.refresh_token) {
-        state.audit.record(
-            AuditCategory::Session,
-            "refresh",
-            "denied",
-            "Invalid, expired, or revoked refresh_token",
-        );
-        return (
-            map_auth_err(e),
-            Json(json!({ "ok": false, "error": "Invalid or expired refresh_token" })),
-        )
-            .into_response();
-    }
 
+    // Serialize concurrent refreshes so only one renewal races on refresh_token.
     let _tx_guard = state.strict_tx_mutex.lock().await;
+    let obs = new_random_token();
+    let op = new_random_token();
+    let new_ref = new_random_token();
+    let (swap, rem, max_rem) = match state.tokens.prepare_refresh(
+        &req.refresh_token,
+        obs.clone(),
+        op.clone(),
+        new_ref.clone(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            state.audit.record(
+                AuditCategory::Session,
+                "refresh",
+                "denied",
+                "Invalid, expired, or revoked refresh_token",
+            );
+            return (
+                map_auth_err(e),
+                Json(json!({ "ok": false, "error": "Invalid or expired refresh_token" })),
+            )
+                .into_response();
+        }
+    };
+
     let receipt = match begin_strict_tx_http(
         &state,
         AuditCategory::Session,
@@ -262,30 +270,10 @@ pub async fn handle_session_refresh(
         Err(resp) => return resp,
     };
 
-    let obs = new_random_token();
-    let op = new_random_token();
-    let new_ref = new_random_token();
-    let rem = match state.tokens.refresh_non_admin(
-        &req.refresh_token,
-        obs.clone(),
-        op.clone(),
-        new_ref.clone(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = finalize_strict_tx_http(&state, receipt, false, "refresh token rejected");
-            return (
-                map_auth_err(e),
-                Json(json!({ "ok": false, "error": "Invalid or expired refresh_token" })),
-            )
-                .into_response();
-        }
-    };
-
+    let prev_session = read_session_file_from(&state.session_path);
     let now_s = now_epoch_secs();
     let expires_at = format_utc_rfc3339(now_s.saturating_add(rem));
-    let max_exp =
-        format_utc_rfc3339(now_s.saturating_add(state.tokens.max_session_expires_in_secs()));
+    let max_exp = format_utc_rfc3339(now_s.saturating_add(max_rem));
     let session = SessionInfo {
         pid: std::process::id(),
         port: state.port,
@@ -302,36 +290,83 @@ pub async fn handle_session_refresh(
         ttl_seconds: state.tokens.ttl_secs(),
         privacy_mode: state.safety.privacy_mode().as_str().to_string(),
         backend: state.backend_name.clone(),
+        ipc_path: state.ipc_path.read().clone(),
     };
-    if write_session_file_secure(&session).is_err() {
-        let _ = finalize_strict_tx_http(&state, receipt, false, "session.json write failed");
+
+    // Persist atomically BEFORE invalidating old in-memory tokens (F-02).
+    if let Err(e) = write_session_file_secure_to(&state.session_path, &session) {
+        let _ = finalize_strict_tx_http(
+            &state,
+            receipt,
+            false,
+            &format!("session.json write failed (prior credentials retained): {e}"),
+        );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": "Failed to update session.json" })),
+            Json(json!({
+                "ok": false,
+                "error": "Failed to durably persist session.json; previous credentials remain valid"
+            })),
         )
             .into_response();
     }
-    if let Err(resp) = finalize_strict_tx_http(
-        &state,
-        receipt,
-        true,
-        &format!("renewed expires_in_secs={rem}"),
-    ) {
-        return resp;
-    }
-    if !state.strict_audit {
+
+    let (committed_rem, snapshot) = match state.tokens.commit_prepared(swap) {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(ref prev) = prev_session {
+                let _ = write_session_file_secure_to(&state.session_path, prev);
+            }
+            let _ =
+                finalize_strict_tx_http(&state, receipt, false, "session commit epoch conflict");
+            return (
+                map_auth_err(e),
+                Json(
+                    json!({ "ok": false, "error": "Session state changed during refresh; retry" }),
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(rc) = receipt {
+        if let Err(err) = state.audit.finalize_transaction(
+            rc,
+            true,
+            &format!("renewed expires_in_secs={committed_rem}"),
+        ) {
+            // Roll back both memory and disk so operators are never locked out.
+            state.tokens.rollback(snapshot);
+            let disk_restored = prev_session
+                .as_ref()
+                .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
+                .unwrap_or(false);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "rollback_applied": true,
+                    "disk_restored": disk_restored,
+                    "error": format!("Strict-audit finalization failed; refresh rolled back: {err}"),
+                    "audit_sink": state.audit.sink_status()
+                })),
+            )
+                .into_response();
+        }
+    } else {
         state.audit.record(
             AuditCategory::Session,
             "refresh",
             "renewed",
-            format!("expires_in_secs={rem}"),
+            format!("expires_in_secs={committed_rem}"),
         );
     }
+
     Json(json!({
         "ok": true,
         "refreshed": true,
         "expires_at": session.expires_at,
-        "expires_in_secs": rem,
+        "expires_in_secs": committed_rem,
         "observer_token": obs,
         "operator_token": op,
         "refresh_token": new_ref
@@ -368,14 +403,15 @@ pub async fn handle_session_rotate(
     let op = new_random_token();
     let adm = new_random_token();
     let new_ref = new_random_token();
-    state
-        .tokens
-        .rotate(obs.clone(), op.clone(), adm.clone(), new_ref.clone(), ttl);
+    let (swap, _rem, max_rem) =
+        state
+            .tokens
+            .prepare_rotate(obs.clone(), op.clone(), adm.clone(), new_ref.clone(), ttl);
 
+    let prev_session = read_session_file_from(&state.session_path);
     let now_s = now_epoch_secs();
     let expires_at = format_utc_rfc3339(now_s.saturating_add(ttl));
-    let max_exp =
-        format_utc_rfc3339(now_s.saturating_add(state.tokens.max_session_expires_in_secs()));
+    let max_exp = format_utc_rfc3339(now_s.saturating_add(max_rem));
     let session = SessionInfo {
         pid: std::process::id(),
         port: state.port,
@@ -392,24 +428,68 @@ pub async fn handle_session_rotate(
         ttl_seconds: ttl,
         privacy_mode: state.safety.privacy_mode().as_str().to_string(),
         backend: state.backend_name.clone(),
+        ipc_path: state.ipc_path.read().clone(),
     };
-    if write_session_file_secure(&session).is_err() {
-        let _ = finalize_strict_tx_http(&state, receipt, false, "session.json write failed");
+
+    // Persist atomically BEFORE swapping live credentials (F-02).
+    if let Err(e) = write_session_file_secure_to(&state.session_path, &session) {
+        let _ = finalize_strict_tx_http(
+            &state,
+            receipt,
+            false,
+            &format!("session.json write failed (prior credentials retained): {e}"),
+        );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": "Failed to update session.json" })),
+            Json(json!({
+                "ok": false,
+                "error": "Failed to durably persist session.json; previous credentials remain valid"
+            })),
         )
             .into_response();
     }
-    if let Err(resp) = finalize_strict_tx_http(
-        &state,
-        receipt,
-        true,
-        "All tokens rotated (admin token kept off disk)",
-    ) {
-        return resp;
-    }
-    if !state.strict_audit {
+
+    let snapshot = match state.tokens.commit_prepared(swap) {
+        Ok((_, snap)) => snap,
+        Err(e) => {
+            if let Some(ref prev) = prev_session {
+                let _ = write_session_file_secure_to(&state.session_path, prev);
+            }
+            let _ = finalize_strict_tx_http(&state, receipt, false, "rotation epoch conflict");
+            return (
+                map_auth_err(e),
+                Json(
+                    json!({ "ok": false, "error": "Session state changed during rotation; retry" }),
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(rc) = receipt {
+        if let Err(err) = state.audit.finalize_transaction(
+            rc,
+            true,
+            "All tokens rotated (admin token kept off disk)",
+        ) {
+            state.tokens.rollback(snapshot);
+            let disk_restored = prev_session
+                .as_ref()
+                .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
+                .unwrap_or(false);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "rollback_applied": true,
+                    "disk_restored": disk_restored,
+                    "error": format!("Strict-audit finalization failed; rotation rolled back: {err}"),
+                    "audit_sink": state.audit.sink_status()
+                })),
+            )
+                .into_response();
+        }
+    } else {
         state.audit.record(
             AuditCategory::Session,
             "admin",
@@ -417,6 +497,7 @@ pub async fn handle_session_rotate(
             "All tokens rotated (admin token kept off disk)",
         );
     }
+
     Json(json!({
         "ok": true,
         "rotated": true,
@@ -637,7 +718,7 @@ pub async fn handle_approval_request(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/approval/request");
+    let rkey = client_rate_key(&state, &headers, role, "/approval/request");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
         return resp;
     }
@@ -825,8 +906,8 @@ pub async fn handle_observe(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/observe");
-    if let Err(resp) = check_rate_limit(&state, &rkey, 120.0, 120.0) {
+    let rkey = client_rate_key(&state, &headers, role, "/observe");
+    if let Err(resp) = check_rate_limit(&state, &rkey, 1000.0, 1000.0) {
         return resp;
     }
     let _lease = match ensure_capture_active(&state, 4000).await {
@@ -874,9 +955,16 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         "Ring buffer has no captured frames for active privacy policy".to_string()
     })?;
 
-    let (_, raw_windows) = get_cached_windows(state);
-    let redacted_windows = state.safety.redact_windows(&raw_windows);
-    let active_window = redacted_windows.iter().find(|w| w.is_foreground).cloned();
+    let (active_window, raw_windows_opt) = if req.include_elements {
+        let (_, rw) = get_cached_windows(state);
+        let redacted = state.safety.redact_windows(&rw);
+        let aw = redacted.iter().find(|w| w.is_foreground).cloned();
+        (aw, Some(rw))
+    } else {
+        let raw_fg = get_cached_foreground_window(state);
+        let aw = raw_fg.and_then(|w| state.safety.redact_windows(&[w]).into_iter().next());
+        (aw, None)
+    };
     let cursor = state.input.get_cursor_pos();
     let recent_events = state.events.recent(8);
     let latest_age_ms = state.ring.frame_age_ms(latest.timestamp_us);
@@ -905,6 +993,61 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
             frame_age_ms: latest_age_ms,
             processing_ms: latest.processing_ms,
             stale: latest_age_ms > STALE_FRAME_MS,
+            policy_epoch: cur_epoch,
+            frame_available: false,
+            frame_missing_reason: Some("telemetry_only".to_string()),
+            recent_events,
+            capture_origin: (latest.origin_x, latest.origin_y),
+        });
+    }
+
+    if let Some(roi) = req.region {
+        let rendered = render_region_observation(
+            &latest,
+            roi,
+            req.scale,
+            req.quality,
+            req.format,
+            cursor,
+            req.draw_grid,
+        )?;
+        let payload_bytes = rendered.bytes.len();
+        let b64 = if rendered.bytes.is_empty() {
+            None
+        } else {
+            Some(base64::engine::general_purpose::STANDARD.encode(&rendered.bytes))
+        };
+        let has_image = b64.is_some();
+        return Ok(ObserveResponse {
+            ok: true,
+            mode: req.mode,
+            screen_width: latest.width,
+            screen_height: latest.height,
+            image_width: rendered.width,
+            image_height: rendered.height,
+            mime_type: rendered.mime_type,
+            image_base64: b64,
+            payload_bytes,
+            foveal_crop_rect: rendered.foveal_crop_rect,
+            cursor,
+            motion: metrics,
+            active_window,
+            elements: Vec::new(),
+            redacted_windows: latest.redacted_windows,
+            encode_ms: t_enc.elapsed().as_secs_f32() * 1000.0,
+            cache_hit: false,
+            frame_seq: latest.seq,
+            latest_seq: latest.seq,
+            frame_age_ms: latest_age_ms,
+            processing_ms: latest.processing_ms,
+            stale: latest_age_ms > STALE_FRAME_MS,
+            policy_epoch: cur_epoch,
+            frame_available: has_image,
+            frame_missing_reason: if has_image {
+                None
+            } else {
+                Some("encoder_empty".to_string())
+            },
             recent_events,
             capture_origin: (latest.origin_x, latest.origin_y),
         });
@@ -920,6 +1063,7 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         };
 
     if cache_params_match {
+        let last_dirty_seq = state.ring.last_dirty_seq();
         let fc = state.frame_cache.read();
         let cached = match req.mode {
             ObserveMode::Foveal => fc.foveal.as_ref(),
@@ -928,10 +1072,12 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         };
         if let Some(c) = cached {
             let age_ms = state.ring.frame_age_ms(c.timestamp_us);
+            let same_or_clean = c.seq == latest.seq || last_dirty_seq <= c.seq;
             if c.policy_epoch == cur_epoch
-                && latest.seq.saturating_sub(c.seq) <= 2
-                && age_ms <= STALE_FRAME_MS
+                && (same_or_clean
+                    || (age_ms <= STALE_FRAME_MS && latest.seq.saturating_sub(c.seq) <= 6))
             {
+                let effective_age_ms = if same_or_clean { latest_age_ms } else { age_ms };
                 return Ok(ObserveResponse {
                     ok: true,
                     mode: req.mode,
@@ -952,22 +1098,30 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
                     cache_hit: true,
                     frame_seq: c.seq,
                     latest_seq: latest.seq,
-                    frame_age_ms: age_ms,
+                    frame_age_ms: effective_age_ms,
                     processing_ms: c.processing_ms,
-                    stale: age_ms > STALE_FRAME_MS,
+                    stale: effective_age_ms > STALE_FRAME_MS,
+                    policy_epoch: cur_epoch,
+                    frame_available: true,
+                    frame_missing_reason: None,
                     recent_events,
                     capture_origin: (latest.origin_x, latest.origin_y),
                 });
             }
         }
+        state.observe_wake.1.notify_all();
     }
 
-    let elements = if req.include_elements
-        && !state
+    let elements = if req.include_elements {
+        let raw_windows = raw_windows_opt.unwrap_or_default();
+        if !state
             .safety
             .should_block_elements(&raw_windows, req.app_filter.as_deref())
-    {
-        state.a11y.list_elements(req.app_filter.as_deref(), 50)
+        {
+            state.a11y.list_elements(req.app_filter.as_deref(), 50)
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -1000,6 +1154,7 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         Some(base64::engine::general_purpose::STANDARD.encode(&rendered.bytes))
     };
 
+    let has_image = b64.is_some();
     Ok(ObserveResponse {
         ok: true,
         mode: req.mode,
@@ -1023,6 +1178,13 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         frame_age_ms: latest_age_ms,
         processing_ms: latest.processing_ms,
         stale: latest_age_ms > STALE_FRAME_MS,
+        policy_epoch: cur_epoch,
+        frame_available: has_image,
+        frame_missing_reason: if has_image {
+            None
+        } else {
+            Some("encoder_empty".to_string())
+        },
         recent_events,
         capture_origin: (latest.origin_x, latest.origin_y),
     })
@@ -1051,6 +1213,9 @@ pub async fn watch_internal(state: &AppState, req: WatchRequest) -> Result<Watch
     let mut frames_observed;
 
     loop {
+        let notified = state.frame_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if state.safety.is_stopped() {
             let metrics = state
                 .ring
@@ -1101,8 +1266,7 @@ pub async fn watch_internal(state: &AppState, req: WatchRequest) -> Result<Watch
             return Err("No frames available in ring buffer".to_string());
         }
 
-        let _ =
-            tokio::time::timeout(Duration::from_millis(20), state.frame_notify.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), notified).await;
     }
 }
 
@@ -1121,7 +1285,7 @@ pub async fn handle_reflex(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/reflex");
+    let rkey = client_rate_key(&state, &headers, role, "/reflex");
     if let Err(resp) = check_rate_limit(&state, &rkey, 5.0, 10.0) {
         return resp;
     }
@@ -1179,7 +1343,7 @@ pub async fn handle_act(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/act");
+    let rkey = client_rate_key(&state, &headers, role, "/act");
     if let Err(resp) = check_rate_limit(&state, &rkey, 30.0, 60.0) {
         return resp;
     }
@@ -1214,6 +1378,25 @@ pub async fn handle_act(
             Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
+        Err(ActValidationError::AuditFinalizationFailed {
+            tx_id,
+            wal_tx_id,
+            executed_steps,
+            detail,
+        }) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "tx_id": tx_id,
+                "tx_state": "finalization_failed",
+                "wal_tx_id": wal_tx_id,
+                "action_executed": true,
+                "executed_steps": executed_steps,
+                "error": format!("Action executed but strict-audit finalization failed; do NOT blindly retry: {detail}"),
+                "audit_sink": state.audit.sink_status()
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -1232,7 +1415,7 @@ pub async fn handle_clip(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/clip");
+    let rkey = client_rate_key(&state, &headers, role, "/clip");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 4.0) {
         return resp;
     }
@@ -1726,7 +1909,7 @@ pub async fn handle_safety(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/safety");
+    let rkey = client_rate_key(&state, &headers, role, "/safety");
     if let Err(resp) = check_rate_limit(&state, &rkey, 20.0, 30.0) {
         return resp;
     }
@@ -1771,8 +1954,8 @@ pub async fn handle_stop(
         "stop",
         "Daemon shutdown requested",
     );
-    state.shutdown.store(true, Ordering::Relaxed);
-    state.shutdown_notify.notify_one();
+    state.shutdown.store(true, Ordering::Release);
+    state.shutdown_notify.notify_waiters();
     Ok(Json(json!({ "ok": true, "stopping": true })))
 }
 
@@ -1887,16 +2070,29 @@ async fn ws_live_loop(
 
     let mut last_seq = 0u64;
     let mut last_frame_seq = 0u64;
+    let mut stream_seq = 0u64;
     let mut last_ev_id = state.events.latest_id();
     let mut dropped_frames = 0u64;
-    let min_interval = Duration::from_millis((1000 / fps) as u64);
+    let mut min_interval = Duration::from_micros((1_000_000 / fps) as u64);
     let mut last_ping = Instant::now();
+    let mut last_unhealthy_emit: Option<Instant> = None;
+    let mut inbound_window_start = Instant::now();
+    let mut inbound_count = 0u32;
 
     loop {
         if state.shutdown.load(Ordering::Relaxed) || state.tokens.is_revoked() {
             break;
         }
         let t_loop = Instant::now();
+        let notify_stream = state.stream_notify.notified();
+        let notify_frame = state.frame_notify.notified();
+        tokio::pin!(notify_stream);
+        tokio::pin!(notify_frame);
+        if send_frames {
+            notify_stream.as_mut().enable();
+        } else {
+            notify_frame.as_mut().enable();
+        }
 
         if last_ping.elapsed() >= Duration::from_secs(5) {
             last_ping = Instant::now();
@@ -1910,15 +2106,18 @@ async fn ws_live_loop(
         }
 
         let cur_epoch = state.safety.policy_epoch();
-        let privacy_ok = state.privacy_healthy.load(Ordering::Acquire)
-            && !state.privacy_publishing_paused.load(Ordering::Acquire);
+        let privacy_healthy = state.privacy_healthy.load(Ordering::Acquire);
+        let privacy_paused = state.privacy_publishing_paused.load(Ordering::Acquire);
+        let privacy_ok = privacy_healthy && !privacy_paused;
         if privacy_ok {
+            last_unhealthy_emit = None;
             if let Some((slot, metrics)) = state.ring.latest_for_epoch(cur_epoch) {
                 if slot.seq != last_seq {
                     if send_frames && last_seq > 0 && slot.seq > last_seq + 1 {
                         dropped_frames += slot.seq - last_seq - 1;
                     }
                     last_seq = slot.seq;
+                    stream_seq = stream_seq.wrapping_add(1);
 
                     let cached_opt = if send_frames {
                         let fc = state.frame_cache.read();
@@ -1928,6 +2127,20 @@ async fn ws_live_loop(
                             fc.stream.clone()
                         }
                         .filter(|i| i.policy_epoch == cur_epoch)
+                    } else {
+                        None
+                    };
+
+                    let will_send_binary = cached_opt
+                        .as_ref()
+                        .map(|img| img.seq != last_frame_seq)
+                        .unwrap_or(false);
+                    let missing_reason = if !send_frames {
+                        Some("frames_disabled")
+                    } else if cached_opt.is_none() {
+                        Some("encoder_pending")
+                    } else if !will_send_binary {
+                        Some("duplicate_seq")
                     } else {
                         None
                     };
@@ -1948,6 +2161,8 @@ async fn ws_live_loop(
 
                     let payload = json!({
                         "type": "telemetry",
+                        "protocol_version": 2,
+                        "stream_seq": stream_seq,
                         "motion": metrics,
                         "cursor": state.input.get_cursor_pos(),
                         "events": new_events,
@@ -1955,6 +2170,8 @@ async fn ws_live_loop(
                         "latest_seq": slot.seq,
                         "policy_epoch": cur_epoch,
                         "privacy_healthy": true,
+                        "frame_available": will_send_binary,
+                        "frame_missing_reason": missing_reason,
                         "frame_age_ms": frame_age_ms,
                         "encode_ms": enc_ms,
                         "stale": frame_age_ms > STALE_FRAME_MS,
@@ -1986,6 +2203,37 @@ async fn ws_live_loop(
                     }
                 }
             }
+        } else if last_unhealthy_emit
+            .map(|t| t.elapsed() >= Duration::from_millis(250))
+            .unwrap_or(true)
+        {
+            last_unhealthy_emit = Some(Instant::now());
+            stream_seq = stream_seq.wrapping_add(1);
+            let reason = if privacy_paused {
+                "privacy_transition"
+            } else {
+                "privacy_suppressed"
+            };
+            let payload = json!({
+                "type": "telemetry",
+                "protocol_version": 2,
+                "stream_seq": stream_seq,
+                "policy_epoch": cur_epoch,
+                "privacy_healthy": privacy_healthy,
+                "frame_available": false,
+                "frame_missing_reason": reason,
+                "stale": true,
+                "dropped_frames": dropped_frames,
+                "capture_healthy": state.capture_healthy.load(Ordering::Acquire),
+            });
+            let sent_text = tokio::time::timeout(
+                WS_SEND_TIMEOUT,
+                socket.send(Message::Text(payload.to_string())),
+            )
+            .await;
+            if sent_text.map(|r| r.is_err()).unwrap_or(true) {
+                break;
+            }
         }
 
         let elapsed = t_loop.elapsed();
@@ -1995,12 +2243,133 @@ async fn ws_live_loop(
             Duration::from_millis(1)
         };
         tokio::select! {
-            _ = state.stream_notify.notified(), if send_frames => {}
-            _ = state.frame_notify.notified(), if !send_frames => {}
+            _ = &mut notify_stream, if send_frames => {}
+            _ = &mut notify_frame, if !send_frames => {}
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Pong(data))).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {
+                        let err_msg = json!({
+                            "type": "protocol_error",
+                            "protocol_version": 2,
+                            "code": "unsupported_binary_message",
+                            "detail": "Binary inbound messages are not supported on /ws/live"
+                        });
+                        let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(err_msg.to_string()))).await;
+                        let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 1003,
+                            reason: "unsupported_binary".into(),
+                        }))).await;
+                        break;
+                    }
+                    Some(Ok(Message::Text(txt))) => {
+                        if inbound_window_start.elapsed() >= Duration::from_secs(1) {
+                            inbound_window_start = Instant::now();
+                            inbound_count = 0;
+                        }
+                        inbound_count += 1;
+                        if inbound_count > 20 || txt.len() > 4096 {
+                            let err_msg = json!({
+                                "type": "protocol_error",
+                                "protocol_version": 2,
+                                "code": "rate_limit_or_size_exceeded",
+                                "detail": "Inbound message rate limit (20/s) or size limit (4096 bytes) exceeded"
+                            });
+                            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(err_msg.to_string()))).await;
+                            let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 1008,
+                                reason: "policy_violation".into(),
+                            }))).await;
+                            break;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                            let err_msg = json!({
+                                "type": "protocol_error",
+                                "protocol_version": 2,
+                                "code": "malformed_json",
+                                "detail": "Inbound /ws/live message must be valid JSON"
+                            });
+                            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(err_msg.to_string()))).await;
+                            let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 1003,
+                                reason: "malformed_json".into(),
+                            }))).await;
+                            break;
+                        };
+                        let mtype = val["type"].as_str().unwrap_or("");
+                        match mtype {
+                            "ping" => {
+                                let pong = json!({
+                                    "type": "pong",
+                                    "protocol_version": 2,
+                                    "id": val.get("id").cloned().unwrap_or(Value::Null),
+                                    "server_time_ms": now_epoch_ms()
+                                });
+                                if tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(pong.to_string()))).await.map(|r| r.is_err()).unwrap_or(true) {
+                                    break;
+                                }
+                            }
+                            "set_fps" => {
+                                let Some(new_fps) = val["fps"].as_u64().filter(|&f| (2..=60).contains(&f)) else {
+                                    let err_msg = json!({
+                                        "type": "protocol_error",
+                                        "protocol_version": 2,
+                                        "code": "invalid_parameter",
+                                        "detail": "set_fps requires integer fps in 2..=60"
+                                    });
+                                    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(err_msg.to_string()))).await;
+                                    continue;
+                                };
+                                min_interval = Duration::from_micros(1_000_000 / new_fps);
+                                let ack = json!({
+                                    "type": "fps_updated",
+                                    "protocol_version": 2,
+                                    "fps": new_fps
+                                });
+                                if tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(ack.to_string()))).await.map(|r| r.is_err()).unwrap_or(true) {
+                                    break;
+                                }
+                            }
+                            "set_blocklist" | "set_allowlist" | "set_privacy_mode" | "pause" | "resume" | "act" | "reflex" | "safety" | "stop" | "approve" => {
+                                state.audit.record(
+                                    AuditCategory::Auth,
+                                    "ws_live",
+                                    "ws_live_control_rejected",
+                                    format!("Rejected mutating inbound message type={mtype}"),
+                                );
+                                let err_msg = json!({
+                                    "type": "protocol_error",
+                                    "protocol_version": 2,
+                                    "code": "unauthorized_control_message",
+                                    "detail": format!("Control message '{mtype}' is forbidden on /ws/live")
+                                });
+                                let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(err_msg.to_string()))).await;
+                                let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1008,
+                                    reason: "unauthorized_control".into(),
+                                }))).await;
+                                break;
+                            }
+                            _ => {
+                                let err_msg = json!({
+                                    "type": "protocol_error",
+                                    "protocol_version": 2,
+                                    "code": "unknown_message_type",
+                                    "detail": format!("Unsupported /ws/live inbound message type '{mtype}'")
+                                });
+                                let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(err_msg.to_string()))).await;
+                                let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1003,
+                                    reason: "unknown_message_type".into(),
+                                }))).await;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             _ = tokio::time::sleep(wait_dur) => {}
@@ -2034,7 +2403,7 @@ pub async fn handle_interact(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/interact");
+    let rkey = client_rate_key(&state, &headers, role, "/interact");
     if let Err(resp) = check_rate_limit(&state, &rkey, 10.0, 20.0) {
         return resp;
     }
@@ -2143,10 +2512,103 @@ pub async fn handle_voice_turn(
 }
 
 #[derive(Deserialize)]
+pub struct TxStatusQuery {
+    tx_id: Option<String>,
+    idempotency_key: Option<String>,
+}
+
+/// Queries explicit action/tool transaction lifecycle state by `tx_id` or `idempotency_key` (F-07, F-13).
+pub async fn handle_tx_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TxStatusQuery>,
+) -> Response {
+    let role = match check_auth(&state, &headers, Role::Observer) {
+        Ok(r) => r,
+        Err(s) => {
+            return (
+                s,
+                Json(json!({ "ok": false, "error": "Unauthorized or forbidden" })),
+            )
+                .into_response()
+        }
+    };
+    let found = if let Some(ref tid) = q.tx_id {
+        state.idempotency.get_by_tx_id(tid.trim())
+    } else if let Some(ref key) = q.idempotency_key {
+        let k = key.trim();
+        state
+            .idempotency
+            .get_by_key(role.as_str(), k)
+            .or_else(|| {
+                state
+                    .idempotency
+                    .get_by_key(role.as_str(), &format!("vtool:{k}"))
+            })
+            .or_else(|| state.idempotency.get_by_key("operator", k))
+            .or_else(|| {
+                state
+                    .idempotency
+                    .get_by_key("operator", &format!("vtool:{k}"))
+            })
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "ok": false, "error": "Supply tx_id or idempotency_key query parameter" }),
+            ),
+        )
+            .into_response();
+    };
+    match found {
+        Some(rec) => Json(json!({
+            "ok": true,
+            "transaction": rec,
+            "audit_sink": state.audit.sink_status()
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Transaction not found" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Reports sanitized voice/audio/provider bridge health into unified daemon status (F-15).
+pub async fn handle_voice_health(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(s) = check_auth(&state, &headers, Role::Operator) {
+        return (
+            s,
+            Json(json!({ "ok": false, "error": "Operator role required" })),
+        )
+            .into_response();
+    }
+    let encoded = serde_json::to_string(&payload).unwrap_or_default();
+    if encoded.len() > 16_384 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Bridge health payload exceeds 16 KB limit" })),
+        )
+            .into_response();
+    }
+    state.conversation.set_bridge_health(payload);
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
 pub struct VoiceToolCallReq {
     name: String,
     #[serde(default)]
     arguments: Value,
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 pub async fn handle_voice_tool_call(
@@ -2164,12 +2626,19 @@ pub async fn handle_voice_tool_call(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/voice/tool-call");
+    let rkey = client_rate_key(&state, &headers, role, "/voice/tool-call");
     if let Err(resp) = check_rate_limit(&state, &rkey, 15.0, 30.0) {
         return resp;
     }
-    match crate::daemon::voice::execute_voice_tool_call(&state, &req.name, req.arguments, role)
-        .await
+    let idem_key = req.idempotency_key.as_deref().or(req.call_id.as_deref());
+    match crate::daemon::voice::execute_voice_tool_call_with_id(
+        &state,
+        &req.name,
+        req.arguments,
+        role,
+        idem_key,
+    )
+    .await
     {
         Ok(result) => {
             Json(json!({ "ok": true, "tool": req.name, "result": result })).into_response()
@@ -2298,7 +2767,7 @@ pub async fn handle_voice_provider_ephemeral(
                 .into_response()
         }
     };
-    let rkey = client_rate_key(&headers, role, "/voice/provider/ephemeral");
+    let rkey = client_rate_key(&state, &headers, role, "/voice/provider/ephemeral");
     if let Err(resp) = check_rate_limit(&state, &rkey, 0.5, 3.0) {
         return resp;
     }
@@ -2556,12 +3025,14 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
                                 let execute = val["execute"].as_bool().unwrap_or(true);
                                 let observe_context = val["observe_context"].as_bool().unwrap_or(true);
                                 let approval_token = val["approval_token"].as_str().map(ToOwned::to_owned);
+                                let idempotency_key = val["idempotency_key"].as_str().map(ToOwned::to_owned);
                                 let req = machdive_core::voice::InteractRequest {
                                     text,
                                     mode,
                                     execute,
                                     observe_context,
                                     approval_token,
+                                    idempotency_key,
                                 };
                                 if let Err((code, err)) = interact_internal(&state, req, role).await {
                                     let _ = socket.send(Message::Text(json!({
