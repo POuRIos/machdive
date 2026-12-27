@@ -1645,7 +1645,6 @@ pub(crate) mod tests {
             "machdive_privacy_test_{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let _ = std::fs::create_dir_all(&dir);
         let audit_path = dir.join("audit.jsonl");
         let mut st = make_test_state(
             audit_path,
