@@ -212,6 +212,16 @@ struct WsTicket {
     expires_at: Instant,
 }
 
+/// Explicit lifecycle state of a session credential store (H2).
+/// `Revoked` is strictly terminal: no refresh, rotate, or rollback may leave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    Active,
+    Rotating,
+    Revoked,
+}
+
 struct TokenState {
     session_id: String,
     token_epoch: u64,
@@ -227,13 +237,14 @@ struct TokenState {
     max_session_expires_at: Instant,
     ttl_secs: u64,
     max_session_secs: u64,
-    revoked: bool,
+    lifecycle: SessionLifecycleState,
     revoked_admin_hash: Option<String>,
     ws_tickets: HashMap<String, WsTicket>,
 }
 
 /// Zeroizing rollback snapshot captured atomically during `commit_prepared`.
 pub struct TokenSnapshot {
+    committed_epoch: u64,
     observer_token: Zeroizing<String>,
     operator_token: Zeroizing<String>,
     admin_token: Zeroizing<String>,
@@ -245,12 +256,12 @@ pub struct TokenSnapshot {
     expires_at: Instant,
     max_session_expires_at: Instant,
     ttl_secs: u64,
-    revoked: bool,
 }
 
 /// Prepared, uncommitted session token swap enabling failure-atomic persistence before commit.
 pub struct PreparedSessionSwap {
     expected_epoch: u64,
+    expected_admin_hash: Option<String>,
     observer_token: Zeroizing<String>,
     operator_token: Zeroizing<String>,
     admin_token: Option<Zeroizing<String>>,
@@ -313,7 +324,7 @@ impl SessionTokenStore {
                 max_session_expires_at: now + Duration::from_secs(max_secs),
                 ttl_secs: ttl,
                 max_session_secs: max_secs,
-                revoked: false,
+                lifecycle: SessionLifecycleState::Active,
                 revoked_admin_hash: None,
                 ws_tickets: HashMap::new(),
             }),
@@ -343,7 +354,7 @@ impl SessionTokenStore {
         }
         let presented_hash = sha256_hex(tok.as_bytes());
         let st = self.inner.read();
-        if !st.revoked {
+        if st.lifecycle != SessionLifecycleState::Revoked {
             return false;
         }
         match st.revoked_admin_hash.as_deref() {
@@ -354,7 +365,7 @@ impl SessionTokenStore {
 
     pub fn expires_in_secs(&self) -> u64 {
         let st = self.inner.read();
-        if st.revoked {
+        if st.lifecycle == SessionLifecycleState::Revoked {
             return 0;
         }
         st.expires_at
@@ -364,7 +375,7 @@ impl SessionTokenStore {
 
     pub fn max_session_expires_in_secs(&self) -> u64 {
         let st = self.inner.read();
-        if st.revoked {
+        if st.lifecycle == SessionLifecycleState::Revoked {
             return 0;
         }
         st.max_session_expires_at
@@ -385,7 +396,11 @@ impl SessionTokenStore {
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.inner.read().revoked
+        self.inner.read().lifecycle == SessionLifecycleState::Revoked
+    }
+
+    pub fn lifecycle_state(&self) -> SessionLifecycleState {
+        self.inner.read().lifecycle
     }
 
     /// Authenticates an `Authorization: Bearer <token>` header against scoped role tokens
@@ -424,7 +439,7 @@ impl SessionTokenStore {
         let needs_slide = {
             let st = self.inner.read();
             let now = Instant::now();
-            if st.revoked || now >= st.max_session_expires_at {
+            if st.lifecycle == SessionLifecycleState::Revoked || now >= st.max_session_expires_at {
                 return Err(AuthError::Unauthorized);
             }
 
@@ -464,7 +479,7 @@ impl SessionTokenStore {
         if needs_slide {
             let mut st = self.inner.write();
             let now = Instant::now();
-            if st.revoked || now >= st.max_session_expires_at {
+            if st.lifecycle == SessionLifecycleState::Revoked || now >= st.max_session_expires_at {
                 return Err(AuthError::Unauthorized);
             }
             let is_operator = ct_eq(tok_bytes, st.operator_token.as_bytes());
@@ -503,7 +518,7 @@ impl SessionTokenStore {
         }
         let st = self.inner.read();
         let now = Instant::now();
-        if st.revoked || now >= st.max_session_expires_at {
+        if st.lifecycle != SessionLifecycleState::Active || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
         if !ct_eq(presented_refresh.as_bytes(), st.refresh_token.as_bytes()) {
@@ -520,6 +535,7 @@ impl SessionTokenStore {
         Ok((
             PreparedSessionSwap {
                 expected_epoch: st.token_epoch,
+                expected_admin_hash: None,
                 observer_token: Zeroizing::new(new_observer),
                 operator_token: Zeroizing::new(new_operator),
                 admin_token: None,
@@ -530,6 +546,57 @@ impl SessionTokenStore {
             rem,
             max_rem,
         ))
+    }
+
+    /// Re-authenticates the admin bearer token and transitions `Active -> Rotating` atomically
+    /// inside the write lock so queued rotates holding an old/revoked admin token fail closed (H2).
+    pub fn prepare_rotate_authenticated(
+        &self,
+        auth_header: Option<&str>,
+        new_observer: String,
+        new_operator: String,
+        new_admin: String,
+        new_refresh: String,
+        ttl_secs: u64,
+    ) -> Result<(PreparedSessionSwap, u64, u64), AuthError> {
+        let tok = auth_header
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .filter(|t| !t.is_empty())
+            .ok_or(AuthError::Unauthorized)?;
+        let mut st = self.inner.write();
+        let now = Instant::now();
+        if st.lifecycle != SessionLifecycleState::Active || now >= st.max_session_expires_at {
+            return Err(AuthError::Unauthorized);
+        }
+        if !ct_eq(tok.as_bytes(), st.admin_token.as_bytes()) {
+            return Err(AuthError::Unauthorized);
+        }
+        st.lifecycle = SessionLifecycleState::Rotating;
+        let expected_admin_hash = sha256_hex(st.admin_token.as_bytes());
+        let ttl = ttl_secs.max(5);
+        let max_rem = st.max_session_secs.max(ttl);
+        Ok((
+            PreparedSessionSwap {
+                expected_epoch: st.token_epoch,
+                expected_admin_hash: Some(expected_admin_hash),
+                observer_token: Zeroizing::new(new_observer),
+                operator_token: Zeroizing::new(new_operator),
+                admin_token: Some(Zeroizing::new(new_admin)),
+                refresh_token: Zeroizing::new(new_refresh),
+                ttl_secs: ttl,
+                reset_max_window: true,
+            },
+            ttl,
+            max_rem,
+        ))
+    }
+
+    /// Reverts `Rotating -> Active` on pre-commit failure; NEVER un-revokes `Revoked` (H2).
+    pub fn abort_rotating(&self) {
+        let mut st = self.inner.write();
+        if st.lifecycle == SessionLifecycleState::Rotating {
+            st.lifecycle = SessionLifecycleState::Active;
+        }
     }
 
     /// Prepares a failure-atomic full token rotation without mutating live in-memory credentials.
@@ -547,6 +614,7 @@ impl SessionTokenStore {
         (
             PreparedSessionSwap {
                 expected_epoch: st.token_epoch,
+                expected_admin_hash: None,
                 observer_token: Zeroizing::new(new_observer),
                 operator_token: Zeroizing::new(new_operator),
                 admin_token: Some(Zeroizing::new(new_admin)),
@@ -559,18 +627,34 @@ impl SessionTokenStore {
         )
     }
 
-    /// Atomically commits a prepared token swap if `token_epoch` has not changed.
-    /// Returns `(expires_in_secs, rollback_snapshot)` so callers can revert on downstream failures.
+    /// Atomically commits a prepared token swap if `token_epoch` has not changed and the session
+    /// has NOT been revoked. Returns `(expires_in_secs, rollback_snapshot)` (H2).
     pub fn commit_prepared(
         &self,
         swap: PreparedSessionSwap,
     ) -> Result<(u64, TokenSnapshot), AuthError> {
         let mut st = self.inner.write();
         let now = Instant::now();
-        if st.token_epoch != swap.expected_epoch {
+        // Terminal Revoked invariant: no rotate or refresh may ever revive a revoked session.
+        if st.lifecycle == SessionLifecycleState::Revoked {
             return Err(AuthError::Unauthorized);
         }
-        if !swap.reset_max_window && (st.revoked || now >= st.max_session_expires_at) {
+        if st.token_epoch != swap.expected_epoch {
+            if st.lifecycle == SessionLifecycleState::Rotating {
+                st.lifecycle = SessionLifecycleState::Active;
+            }
+            return Err(AuthError::Unauthorized);
+        }
+        if let Some(ref exp_adm_hash) = swap.expected_admin_hash {
+            let cur_adm_hash = sha256_hex(st.admin_token.as_bytes());
+            if !ct_eq(cur_adm_hash.as_bytes(), exp_adm_hash.as_bytes()) {
+                if st.lifecycle == SessionLifecycleState::Rotating {
+                    st.lifecycle = SessionLifecycleState::Active;
+                }
+                return Err(AuthError::Unauthorized);
+            }
+        }
+        if !swap.reset_max_window && now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
 
@@ -582,24 +666,21 @@ impl SessionTokenStore {
             .map(|a| short_bearer_rate_id(a))
             .unwrap_or_else(|| st.admin_rate_id.clone());
 
-        let snapshot = TokenSnapshot {
-            observer_token: std::mem::replace(&mut st.observer_token, swap.observer_token),
-            operator_token: std::mem::replace(&mut st.operator_token, swap.operator_token),
-            admin_token: if let Some(new_adm) = swap.admin_token {
-                std::mem::replace(&mut st.admin_token, new_adm)
-            } else {
-                Zeroizing::new((*st.admin_token).clone())
-            },
-            refresh_token: std::mem::replace(&mut st.refresh_token, swap.refresh_token),
-            observer_rate_id: std::mem::replace(&mut st.observer_rate_id, obs_rate_id),
-            operator_rate_id: std::mem::replace(&mut st.operator_rate_id, op_rate_id),
-            admin_rate_id: std::mem::replace(&mut st.admin_rate_id, adm_rate_id),
-            issued_at_unix: st.issued_at_unix,
-            expires_at: st.expires_at,
-            max_session_expires_at: st.max_session_expires_at,
-            ttl_secs: st.ttl_secs,
-            revoked: st.revoked,
+        let old_obs = std::mem::replace(&mut st.observer_token, swap.observer_token);
+        let old_op = std::mem::replace(&mut st.operator_token, swap.operator_token);
+        let old_adm = if let Some(new_adm) = swap.admin_token {
+            std::mem::replace(&mut st.admin_token, new_adm)
+        } else {
+            Zeroizing::new((*st.admin_token).clone())
         };
+        let old_ref = std::mem::replace(&mut st.refresh_token, swap.refresh_token);
+        let old_obs_rate = std::mem::replace(&mut st.observer_rate_id, obs_rate_id);
+        let old_op_rate = std::mem::replace(&mut st.operator_rate_id, op_rate_id);
+        let old_adm_rate = std::mem::replace(&mut st.admin_rate_id, adm_rate_id);
+        let old_issued = st.issued_at_unix;
+        let old_exp = st.expires_at;
+        let old_max_exp = st.max_session_expires_at;
+        let old_ttl = st.ttl_secs;
 
         let ttl = swap.ttl_secs.max(5);
         st.ttl_secs = ttl;
@@ -610,21 +691,44 @@ impl SessionTokenStore {
         if swap.reset_max_window {
             st.max_session_expires_at = now + Duration::from_secs(st.max_session_secs.max(ttl));
             st.expires_at = now + Duration::from_secs(ttl);
-            st.revoked = false;
         } else {
             st.expires_at = (now + Duration::from_secs(ttl)).min(st.max_session_expires_at);
         }
+        st.lifecycle = SessionLifecycleState::Active;
         st.token_epoch = st.token_epoch.wrapping_add(1);
+        let committed_epoch = st.token_epoch;
         st.ws_tickets.clear();
+
+        let snapshot = TokenSnapshot {
+            committed_epoch,
+            observer_token: old_obs,
+            operator_token: old_op,
+            admin_token: old_adm,
+            refresh_token: old_ref,
+            observer_rate_id: old_obs_rate,
+            operator_rate_id: old_op_rate,
+            admin_rate_id: old_adm_rate,
+            issued_at_unix: old_issued,
+            expires_at: old_exp,
+            max_session_expires_at: old_max_exp,
+            ttl_secs: old_ttl,
+        };
         Ok((
             st.expires_at.saturating_duration_since(now).as_secs(),
             snapshot,
         ))
     }
 
-    /// Restores a previously committed `TokenSnapshot` (used if post-commit WAL finalization fails).
-    pub fn rollback(&self, snapshot: TokenSnapshot) {
+    /// Conditionally restores a previously committed `TokenSnapshot` ONLY if the session has NOT
+    /// been revoked and `token_epoch` still equals the exact epoch produced by that commit (H2).
+    /// Returns `true` if rollback applied, `false` if skipped because a newer transition/revoke occurred.
+    pub fn rollback(&self, snapshot: TokenSnapshot) -> bool {
         let mut st = self.inner.write();
+        if st.lifecycle == SessionLifecycleState::Revoked
+            || st.token_epoch != snapshot.committed_epoch
+        {
+            return false;
+        }
         st.observer_token = snapshot.observer_token;
         st.operator_token = snapshot.operator_token;
         st.admin_token = snapshot.admin_token;
@@ -636,9 +740,10 @@ impl SessionTokenStore {
         st.expires_at = snapshot.expires_at;
         st.max_session_expires_at = snapshot.max_session_expires_at;
         st.ttl_secs = snapshot.ttl_secs;
-        st.revoked = snapshot.revoked;
+        st.lifecycle = SessionLifecycleState::Active;
         st.token_epoch = st.token_epoch.wrapping_add(1);
         st.ws_tickets.clear();
+        true
     }
 
     /// Read-only verification of `refresh_token` without mutating session state.
@@ -648,7 +753,7 @@ impl SessionTokenStore {
         }
         let st = self.inner.read();
         let now = Instant::now();
-        if st.revoked || now >= st.max_session_expires_at {
+        if st.lifecycle == SessionLifecycleState::Revoked || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
         if !ct_eq(presented_refresh.as_bytes(), st.refresh_token.as_bytes()) {
@@ -673,7 +778,7 @@ impl SessionTokenStore {
         }
         let mut st = self.inner.write();
         let now = Instant::now();
-        if st.revoked || now >= st.max_session_expires_at {
+        if st.lifecycle != SessionLifecycleState::Active || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
         if !ct_eq(presented_refresh.as_bytes(), st.refresh_token.as_bytes()) {
@@ -701,7 +806,7 @@ impl SessionTokenStore {
     pub fn issue_ws_ticket(&self, ticket: String, role: Role, ttl_secs: u64) -> Result<(), String> {
         let mut st = self.inner.write();
         let now = Instant::now();
-        if st.revoked || now >= st.max_session_expires_at {
+        if st.lifecycle == SessionLifecycleState::Revoked || now >= st.max_session_expires_at {
             return Err("Session expired or revoked".to_string());
         }
         if role != Role::Admin && now >= st.expires_at {
@@ -732,7 +837,7 @@ impl SessionTokenStore {
     pub fn consume_ws_ticket(&self, ticket: &str, required: Role) -> Result<Role, AuthError> {
         let mut st = self.inner.write();
         let now = Instant::now();
-        if st.revoked || now >= st.max_session_expires_at {
+        if st.lifecycle == SessionLifecycleState::Revoked || now >= st.max_session_expires_at {
             return Err(AuthError::Unauthorized);
         }
         st.ws_tickets.retain(|_, v| v.expires_at > now);
@@ -768,6 +873,9 @@ impl SessionTokenStore {
         ttl_secs: u64,
     ) {
         let mut st = self.inner.write();
+        if st.lifecycle == SessionLifecycleState::Revoked {
+            return;
+        }
         st.observer_token.zeroize();
         st.operator_token.zeroize();
         st.admin_token.zeroize();
@@ -789,19 +897,19 @@ impl SessionTokenStore {
             .unwrap_or(0);
         st.expires_at = now + Duration::from_secs(ttl);
         st.max_session_expires_at = now + Duration::from_secs(st.max_session_secs.max(ttl));
-        st.revoked = false;
+        st.lifecycle = SessionLifecycleState::Active;
         st.ws_tickets.clear();
     }
 
     /// Immediately revokes all tokens and live WS tickets for this session, bumps `token_epoch`,
     /// and retains a SHA-256 hash of the revoked admin token so repeated `POST /session/revoke`
-    /// calls remain idempotent.
+    /// calls remain idempotent. Terminal: never reversible (H2).
     pub fn revoke_all(&self) {
         let mut st = self.inner.write();
-        if !st.revoked && !st.admin_token.is_empty() {
+        if st.lifecycle != SessionLifecycleState::Revoked && !st.admin_token.is_empty() {
             st.revoked_admin_hash = Some(sha256_hex(st.admin_token.as_bytes()));
         }
-        st.revoked = true;
+        st.lifecycle = SessionLifecycleState::Revoked;
         st.token_epoch = st.token_epoch.wrapping_add(1);
         st.ws_tickets.clear();
         st.observer_token.zeroize();
@@ -2894,5 +3002,46 @@ mod tests {
         // Press Y for B, approve B within 15s with matching summary & steps hash -> succeeds!
         store.record_physical_approve_for_displayed(30_000);
         assert!(store.consume_physical_approve_bound("req_b", "sh_b", "fp_b", 35_000, 15_000));
+    }
+
+    #[test]
+    fn h2_rollback_cannot_undo_revoke_and_revoke_is_terminal() {
+        let store = SessionTokenStore::new(
+            "sid_h2".into(),
+            "obs_1".into(),
+            "op_1".into(),
+            "adm_1".into(),
+            "ref_1".into(),
+            3600,
+            7200,
+        );
+        let (swap, _, _) = store.prepare_rotate(
+            "obs_2".into(),
+            "op_2".into(),
+            "adm_2".into(),
+            "ref_2".into(),
+            3600,
+        );
+        let (_rem, snap) = store.commit_prepared(swap).unwrap();
+
+        // Interleave: revoke happens AFTER commit, BEFORE rollback.
+        store.revoke_all();
+        assert!(store.is_revoked());
+
+        // Rollback MUST be a no-op and MUST NOT undo the revoke!
+        store.rollback(snap);
+        assert!(store.is_revoked(), "rollback MUST NOT undo a revoke");
+        assert!(store
+            .authenticate_bearer(Some("Bearer adm_1"), Role::Admin)
+            .is_err());
+        assert!(store
+            .authenticate_bearer(Some("Bearer op_1"), Role::Operator)
+            .is_err());
+        assert!(store
+            .authenticate_bearer(Some("Bearer adm_2"), Role::Admin)
+            .is_err());
+        assert!(store
+            .authenticate_bearer(Some("Bearer op_2"), Role::Operator)
+            .is_err());
     }
 }

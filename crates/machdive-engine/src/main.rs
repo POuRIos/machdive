@@ -570,6 +570,9 @@ fn make_embedded_state(
         audit,
         strict_audit,
         strict_tx_mutex: Arc::new(AsyncMutex::new(())),
+        session_transition_mutex: Arc::new(AsyncMutex::new(())),
+        #[cfg(test)]
+        rotate_post_commit_hook: Arc::new(RwLock::new(None)),
         conversation: Arc::new(machdive_core::voice::ConversationStore::new()),
         voice_tx,
         ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),

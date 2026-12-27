@@ -183,6 +183,10 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     pub strict_audit: bool,
     pub strict_tx_mutex: Arc<AsyncMutex<()>>,
+    /// Total-order serializer for session rotate, refresh, revoke, and conditional rollback (H2).
+    pub session_transition_mutex: Arc<AsyncMutex<()>>,
+    #[cfg(test)]
+    pub rotate_post_commit_hook: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     pub conversation: Arc<ConversationStore>,
     pub voice_tx: broadcast::Sender<serde_json::Value>,
     pub ws_voice_subscribers: Arc<AtomicUsize>,
@@ -499,6 +503,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         audit,
         strict_audit: cfg.strict_audit,
         strict_tx_mutex: Arc::new(AsyncMutex::new(())),
+        session_transition_mutex: Arc::new(AsyncMutex::new(())),
+        #[cfg(test)]
+        rotate_post_commit_hook: Arc::new(RwLock::new(None)),
         conversation: Arc::new(ConversationStore::new()),
         voice_tx,
         ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),

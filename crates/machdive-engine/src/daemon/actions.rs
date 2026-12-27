@@ -2046,6 +2046,8 @@ pub(crate) mod tests {
             audit,
             strict_audit: true,
             strict_tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            session_transition_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            rotate_post_commit_hook: Arc::new(parking_lot::RwLock::new(None)),
             conversation: Arc::new(machdive_core::voice::ConversationStore::new()),
             voice_tx,
             ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),

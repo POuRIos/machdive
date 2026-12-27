@@ -263,7 +263,8 @@ pub async fn handle_session_refresh(
         return resp;
     }
 
-    // Serialize concurrent refreshes so only one renewal races on refresh_token.
+    // Serialize concurrent refreshes, rotates, revokes, and rollbacks in one total order (H2).
+    let _sess_guard = state.session_transition_mutex.lock().await;
     let _tx_guard = state.strict_tx_mutex.lock().await;
     let obs = new_random_token();
     let op = new_random_token();
@@ -398,10 +399,32 @@ pub async fn handle_session_refresh(
         if let Err(err) = state.audit.finalize_transaction(
             rc,
             true,
-            &format!("renewed expires_in_secs={committed_rem}"),
+            &format!("expires_in_secs={committed_rem}"),
         ) {
-            // Roll back both memory and disk so operators are never locked out.
-            state.tokens.rollback(snapshot);
+            // Conditional rollback: only revert if no revoke or newer epoch transition occurred (H2).
+            let rolled_back = state.tokens.rollback(snapshot);
+            if !rolled_back {
+                state.audit.record(
+                    AuditCategory::Session,
+                    "refresh",
+                    "rollback_skipped_epoch_moved",
+                    "Skipped refresh rollback because session was revoked or epoch moved",
+                );
+                state
+                    .session_persistence_degraded
+                    .store(true, Ordering::Release);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "rollback_applied": false,
+                        "rollback_skipped": true,
+                        "error": format!("Strict-audit finalization failed; rollback skipped because epoch moved or session revoked: {err}"),
+                        "audit_sink": state.audit.sink_status()
+                    })),
+                )
+                    .into_response();
+            }
             let disk_restored = prev_session
                 .as_ref()
                 .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
@@ -460,6 +483,9 @@ pub async fn handle_session_rotate(
     headers: HeaderMap,
     _body: axum::body::Bytes,
 ) -> Response {
+    // H2: Serialize rotate/refresh/revoke/rollback and authenticate INSIDE the critical section
+    // so a rotate queued behind a revoke or competing rotate fails immediately and mints nothing.
+    let sess_guard = state.session_transition_mutex.lock().await;
     if let Err(s) = check_auth(&state, &headers, Role::Admin) {
         return (
             s,
@@ -467,6 +493,7 @@ pub async fn handle_session_rotate(
         )
             .into_response();
     }
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     let _tx_guard = state.strict_tx_mutex.lock().await;
     let receipt = match begin_strict_tx_http(
         &state,
@@ -484,10 +511,24 @@ pub async fn handle_session_rotate(
     let op = new_random_token();
     let adm = new_random_token();
     let new_ref = new_random_token();
-    let (swap, _rem, max_rem) =
-        state
-            .tokens
-            .prepare_rotate(obs.clone(), op.clone(), adm.clone(), new_ref.clone(), ttl);
+    let (swap, _rem, max_rem) = match state.tokens.prepare_rotate_authenticated(
+        auth_hdr,
+        obs.clone(),
+        op.clone(),
+        adm.clone(),
+        new_ref.clone(),
+        ttl,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = finalize_strict_tx_http(&state, receipt, false, "rotation auth rejected");
+            return (
+                map_auth_err(e),
+                Json(json!({ "ok": false, "error": "Admin token invalid, rotated, or revoked" })),
+            )
+                .into_response();
+        }
+    };
 
     let prev_session = read_session_file_from(&state.session_path);
     let now_s = now_epoch_secs();
@@ -521,6 +562,7 @@ pub async fn handle_session_rotate(
         &session,
         fault_mode,
     ) {
+        state.tokens.abort_rotating();
         let disk_restored = if let Some(ref prev) = prev_session {
             write_session_file_secure_to(&state.session_path, prev).is_ok()
         } else {
@@ -574,6 +616,7 @@ pub async fn handle_session_rotate(
                 snap
             }
             Err(e) => {
+                state.tokens.abort_rotating();
                 drop(_epoch_guard);
                 if let Some(ref prev) = prev_session {
                     let _ = write_session_file_secure_to(&state.session_path, prev);
@@ -590,13 +633,47 @@ pub async fn handle_session_rotate(
         }
     };
 
+    // Release session_transition_mutex before optional test hook / finalize so tests can
+    // deterministically interleave a revoke between commit and audit finalization (H2).
+    drop(sess_guard);
+    #[cfg(test)]
+    {
+        if let Some(hook) = state.rotate_post_commit_hook.read().clone() {
+            hook();
+        }
+    }
+
     if let Some(rc) = receipt {
         if let Err(err) = state.audit.finalize_transaction(
             rc,
             true,
             "All tokens rotated (admin token kept off disk)",
         ) {
-            state.tokens.rollback(snapshot);
+            // Re-acquire serializer and perform conditional rollback (never undoes revoke!).
+            let _rb_guard = state.session_transition_mutex.lock().await;
+            let rolled_back = state.tokens.rollback(snapshot);
+            if !rolled_back {
+                state.audit.record(
+                    AuditCategory::Session,
+                    "admin",
+                    "rollback_skipped_epoch_moved",
+                    "Skipped rotation rollback because session was revoked or epoch moved",
+                );
+                state
+                    .session_persistence_degraded
+                    .store(true, Ordering::Release);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "rollback_applied": false,
+                        "rollback_skipped": true,
+                        "error": format!("Strict-audit finalization failed; rollback skipped because epoch moved or session revoked: {err}"),
+                        "audit_sink": state.audit.sink_status()
+                    })),
+                )
+                    .into_response();
+            }
             let disk_restored = prev_session
                 .as_ref()
                 .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
@@ -676,6 +753,7 @@ pub async fn handle_session_revoke(
     headers: HeaderMap,
     _body: axum::body::Bytes,
 ) -> Result<Json<Value>, StatusCode> {
+    let _sess_guard = state.session_transition_mutex.lock().await;
     let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     if check_auth(&state, &headers, Role::Admin).is_err() {
         // H2: Idempotent repeat revoke using the previously revoked admin token.
@@ -4102,6 +4180,198 @@ mod session_atomicity_tests {
             .tokens
             .authenticate_bearer(Some("Bearer op_init"), Role::Operator)
             .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h2_rotate_commit_revoke_finalize_fail_keeps_session_revoked() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h2_interleave_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let audit_path = dir.join("strict_wal.jsonl");
+        let sess_path = dir.join("session.json");
+        let mut st = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st.audit = Arc::new(machdive_core::audit::AuditLog::new_strict(64, audit_path).unwrap());
+        st.strict_audit = true;
+        st.session_path = sess_path.clone();
+        st.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_h2_int".into(),
+            "obs_init".into(),
+            "op_init".into(),
+            "adm_init".into(),
+            "ref_init".into(),
+            3600,
+            7200,
+        ));
+        let init_sess = SessionInfo {
+            pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_exe: crate::daemon::session::current_daemon_exe(),
+            port: 17499,
+            session_id: "sid_h2_int".into(),
+            token: "op_init".into(),
+            tokens: SessionTokens {
+                observer: "obs_init".into(),
+                operator: "op_init".into(),
+            },
+            refresh_token: "ref_init".into(),
+            started_at: format_utc_rfc3339(now_epoch_secs()),
+            expires_at: format_utc_rfc3339(now_epoch_secs() + 3600),
+            max_session_expires_at: format_utc_rfc3339(now_epoch_secs() + 7200),
+            ttl_seconds: 3600,
+            privacy_mode: "blocklist".into(),
+            backend: "mock".into(),
+            ipc_path: None,
+        };
+        write_session_file_secure_to(&sess_path, &init_sess).unwrap();
+        let state = Arc::new(st);
+
+        // Deterministic hook right after rotate commit, BEFORE audit finalize:
+        // revoke the session and force audit finalize to fail!
+        let st_hook = state.clone();
+        let sp_hook = sess_path.clone();
+        *state.rotate_post_commit_hook.write() = Some(Arc::new(move || {
+            st_hook.tokens.revoke_all();
+            let _ = std::fs::remove_file(&sp_hook);
+            st_hook
+                .audit
+                .set_fault_mode(AuditFaultMode::FailFinalizeSync);
+        }));
+
+        let mut adm_hdr = HeaderMap::new();
+        adm_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_init"));
+        let resp = handle_session_rotate(
+            State(state.clone()),
+            adm_hdr.clone(),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            state.tokens.is_revoked(),
+            "session MUST stay revoked after skipped rollback"
+        );
+        assert!(
+            !sess_path.exists(),
+            "skipped rollback MUST NOT restore session.json over a revoked session"
+        );
+        assert!(state
+            .audit
+            .since(0, 50)
+            .iter()
+            .any(|e| e.outcome == "rollback_skipped_epoch_moved"));
+        assert!(state
+            .tokens
+            .authenticate_bearer(Some("Bearer adm_init"), Role::Admin)
+            .is_err());
+
+        // Subsequent refresh cannot revive a revoked session.
+        let ref_resp = handle_session_refresh(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(RefreshReq {
+                refresh_token: "ref_init".into(),
+            }),
+        )
+        .await;
+        assert_eq!(ref_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(state.tokens.is_revoked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h2_concurrent_rotates_and_queued_rotate_vs_revoke() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h2_conc_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sess_path = dir.join("session.json");
+        let mut st = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st.strict_audit = false;
+        st.session_path = sess_path.clone();
+        st.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_h2_c".into(),
+            "obs_1".into(),
+            "op_1".into(),
+            "adm_1".into(),
+            "ref_1".into(),
+            3600,
+            7200,
+        ));
+        let state = Arc::new(st);
+        let mut adm_hdr = HeaderMap::new();
+        adm_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_1"));
+
+        // 1. Two concurrent rotates synchronized on a Barrier -> at most one succeeds!
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let s1 = state.clone();
+        let h1 = adm_hdr.clone();
+        let b1 = barrier.clone();
+        let t1 = tokio::spawn(async move {
+            b1.wait().await;
+            handle_session_rotate(State(s1), h1, axum::body::Bytes::new())
+                .await
+                .status()
+        });
+        let s2 = state.clone();
+        let h2 = adm_hdr.clone();
+        let b2 = barrier.clone();
+        let t2 = tokio::spawn(async move {
+            b2.wait().await;
+            handle_session_rotate(State(s2), h2, axum::body::Bytes::new())
+                .await
+                .status()
+        });
+        let r1 = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+        let ok_count = [r1, r2].iter().filter(|s| s.is_success()).count();
+        assert_eq!(ok_count, 1, "expected strictly 1 rotate winner, got {r1:?} and {r2:?}");
+        assert!(
+            [r1, r2].iter().any(|s| *s == StatusCode::UNAUTHORIZED),
+            "expected losing rotate to return 401"
+        );
+
+        // 2. Queued rotate behind held session_transition_mutex during revoke -> fails 401 & mints nothing!
+        let mut st2 = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st2.strict_audit = false;
+        st2.session_path = dir.join("session2.json");
+        st2.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_h2_q".into(),
+            "obs_q".into(),
+            "op_q".into(),
+            "adm_q".into(),
+            "ref_q".into(),
+            3600,
+            7200,
+        ));
+        let state2 = Arc::new(st2);
+        let guard = state2.session_transition_mutex.lock().await;
+        let sq = state2.clone();
+        let mut hq = HeaderMap::new();
+        hq.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_q"));
+        let rot_task = tokio::spawn(async move {
+            handle_session_rotate(State(sq), hq, axum::body::Bytes::new())
+                .await
+                .status()
+        });
+        tokio::task::yield_now().await;
+        // Revoke executes before queued rotate can acquire the lock.
+        state2.tokens.revoke_all();
+        drop(guard);
+        let rot_status = rot_task.await.unwrap();
+        assert_eq!(rot_status, StatusCode::UNAUTHORIZED);
+        assert!(state2.tokens.is_revoked());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
