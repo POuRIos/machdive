@@ -215,12 +215,47 @@ pub fn bgra_to_bgra_scaled(bgra: &[u8], src_w: u32, src_h: u32, scale: f32) -> (
 }
 
 /// Encodes a BGRA buffer directly to JPEG using SIMD-accelerated `jpeg-encoder` without RGB swizzle.
-pub fn encode_bgra_jpeg_direct(
+pub fn checked_u16_dim(val: u32, label: &str) -> Result<u16, String> {
+    u16::try_from(val).map_err(|_| format!("{label} ({val}) exceeds JPEG u16 limit (65535)"))
+}
+
+static JPEG_PARALLEL_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static INJECT_STITCH_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Total number of times parallel JPEG encoding fell back to the direct encoder (M2).
+pub fn jpeg_parallel_fallbacks() -> u64 {
+    JPEG_PARALLEL_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn encode_rgb_jpeg_direct(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<(Vec<u8>, String), String> {
+    let w16 = checked_u16_dim(width, "JPEG width")?;
+    let h16 = checked_u16_dim(height, "JPEG height")?;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let q = quality.clamp(35, 95);
+    let mut enc = jpeg_encoder::Encoder::new(&mut buf, q);
+    enc.set_sampling_factor(if q < 90 {
+        jpeg_encoder::SamplingFactor::F_2_2
+    } else {
+        jpeg_encoder::SamplingFactor::F_1_1
+    });
+    enc.set_optimized_huffman_tables(false);
+    enc.encode(rgb, w16, h16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("jpeg rgb encode failed: {e}"))?;
+    Ok((buf, "image/jpeg".to_string()))
+}
+
+fn encode_bgra_jpeg_direct(
     bgra: &[u8],
     width: u32,
     height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, String), String> {
+    let w16 = checked_u16_dim(width, "JPEG width")?;
+    let h16 = checked_u16_dim(height, "JPEG height")?;
     let mut buf = Vec::with_capacity(64 * 1024);
     let q = quality.clamp(35, 95);
     let mut encoder = jpeg_encoder::Encoder::new(&mut buf, q);
@@ -231,12 +266,7 @@ pub fn encode_bgra_jpeg_direct(
     });
     encoder.set_optimized_huffman_tables(false);
     encoder
-        .encode(
-            bgra,
-            width as u16,
-            height as u16,
-            jpeg_encoder::ColorType::Bgra,
-        )
+        .encode(bgra, w16, h16, jpeg_encoder::ColorType::Bgra)
         .map_err(|e| format!("jpeg bgra encode failed: {e}"))?;
     Ok((buf, "image/jpeg".to_string()))
 }
@@ -513,10 +543,11 @@ fn parallel_strip_plan(width: u32, height: u32, quality: u8) -> Option<StripPlan
     if strips.len() < 2 {
         return None;
     }
+    let ri_u16 = u16::try_from(restart_interval).ok()?;
     Some(StripPlan {
         sampling,
         strips,
-        restart_interval: restart_interval as u16,
+        restart_interval: ri_u16,
     })
 }
 
@@ -528,22 +559,28 @@ fn encode_raw_strip(
     sampling: jpeg_encoder::SamplingFactor,
     color_type: jpeg_encoder::ColorType,
 ) -> Result<Vec<u8>, String> {
+    let w16 = checked_u16_dim(width, "JPEG strip width")?;
+    let h16 = checked_u16_dim(height, "JPEG strip height")?;
     let mut buf = Vec::with_capacity(32 * 1024);
     let mut enc = jpeg_encoder::Encoder::new(&mut buf, quality);
     enc.set_sampling_factor(sampling);
     enc.set_optimized_huffman_tables(false);
-    enc.encode(slice, width as u16, height as u16, color_type)
+    enc.encode(slice, w16, h16, color_type)
         .map_err(|e| format!("jpeg strip encode failed: {e}"))?;
     Ok(buf)
 }
 
 /// Encodes a BGRA buffer to Baseline JPEG using 4-thread parallel `DRI`/`RST` strips (AVX2).
+/// On strip worker or stitch error, increments `jpeg_parallel_fallbacks()` and falls back once
+/// to the direct single-shot JPEG encoder (M2).
 pub fn encode_bgra_jpeg_parallel(
     bgra: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, String), String> {
+    let _w16 = checked_u16_dim(width, "JPEG width")?;
+    let h16 = checked_u16_dim(height, "JPEG height")?;
     let needed = (width as usize)
         .checked_mul(height as usize)
         .and_then(|v| v.checked_mul(4))
@@ -566,34 +603,51 @@ pub fn encode_bgra_jpeg_parallel(
     let stride = width as usize * 4;
     let strip_ranges = Arc::new(strips);
     let n = strip_ranges.len();
-    let results = run_parallel_strips(n, move |idx| {
-        let (y0, y1) = strip_ranges[idx];
-        let start = y0 as usize * stride;
-        let end = y1 as usize * stride;
-        encode_raw_strip(
-            &bgra[start..end],
-            width,
-            y1 - y0,
-            q,
-            sampling,
-            jpeg_encoder::ColorType::Bgra,
-        )
-    })?;
-    let mut encoded = Vec::with_capacity(n);
-    for r in results {
-        encoded.push(r?);
+    let bgra_par = Arc::clone(&bgra);
+    let par_res: Result<Vec<u8>, String> = (|| {
+        let results = run_parallel_strips(n, move |idx| {
+            let (y0, y1) = strip_ranges[idx];
+            let start = y0 as usize * stride;
+            let end = y1 as usize * stride;
+            encode_raw_strip(
+                &bgra_par[start..end],
+                width,
+                y1 - y0,
+                q,
+                sampling,
+                jpeg_encoder::ColorType::Bgra,
+            )
+        })?;
+        let mut encoded = Vec::with_capacity(n);
+        for r in results {
+            encoded.push(r?);
+        }
+        #[cfg(test)]
+        if INJECT_STITCH_FAILURE.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("injected stitch failure".to_string());
+        }
+        stitch_dri_jpeg(&encoded, h16, ri)
+    })();
+    match par_res {
+        Ok(stitched) => Ok((stitched, "image/jpeg".to_string())),
+        Err(_) => {
+            JPEG_PARALLEL_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            encode_bgra_jpeg_direct(&bgra, width, height, q)
+        }
     }
-    let stitched = stitch_dri_jpeg(&encoded, height as u16, ri)?;
-    Ok((stitched, "image/jpeg".to_string()))
 }
 
 /// Encodes an RGB buffer to Baseline JPEG using 4-thread parallel `DRI`/`RST` strips (AVX2).
+/// On strip worker or stitch error, increments `jpeg_parallel_fallbacks()` and falls back once
+/// to the direct single-shot JPEG encoder (M2).
 pub fn encode_rgb_jpeg_parallel(
     rgb: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, String), String> {
+    let _w16 = checked_u16_dim(width, "JPEG width")?;
+    let h16 = checked_u16_dim(height, "JPEG height")?;
     let needed = (width as usize)
         .checked_mul(height as usize)
         .and_then(|v| v.checked_mul(3))
@@ -611,49 +665,49 @@ pub fn encode_rgb_jpeg_parallel(
         restart_interval: ri,
     }) = parallel_strip_plan(width, height, q)
     else {
-        let mut buf = Vec::with_capacity(64 * 1024);
-        let mut enc = jpeg_encoder::Encoder::new(&mut buf, q);
-        enc.set_sampling_factor(if q < 90 {
-            jpeg_encoder::SamplingFactor::F_2_2
-        } else {
-            jpeg_encoder::SamplingFactor::F_1_1
-        });
-        enc.set_optimized_huffman_tables(false);
-        enc.encode(
-            &rgb,
-            width as u16,
-            height as u16,
-            jpeg_encoder::ColorType::Rgb,
-        )
-        .map_err(|e| format!("jpeg rgb encode failed: {e}"))?;
-        return Ok((buf, "image/jpeg".to_string()));
+        return encode_rgb_jpeg_direct(&rgb, width, height, q);
     };
     let stride = width as usize * 3;
     let strip_ranges = Arc::new(strips);
     let n = strip_ranges.len();
-    let results = run_parallel_strips(n, move |idx| {
-        let (y0, y1) = strip_ranges[idx];
-        let start = y0 as usize * stride;
-        let end = y1 as usize * stride;
-        encode_raw_strip(
-            &rgb[start..end],
-            width,
-            y1 - y0,
-            q,
-            sampling,
-            jpeg_encoder::ColorType::Rgb,
-        )
-    })?;
-    let mut encoded = Vec::with_capacity(n);
-    for r in results {
-        encoded.push(r?);
+    let rgb_par = Arc::clone(&rgb);
+    let par_res: Result<Vec<u8>, String> = (|| {
+        let results = run_parallel_strips(n, move |idx| {
+            let (y0, y1) = strip_ranges[idx];
+            let start = y0 as usize * stride;
+            let end = y1 as usize * stride;
+            encode_raw_strip(
+                &rgb_par[start..end],
+                width,
+                y1 - y0,
+                q,
+                sampling,
+                jpeg_encoder::ColorType::Rgb,
+            )
+        })?;
+        let mut encoded = Vec::with_capacity(n);
+        for r in results {
+            encoded.push(r?);
+        }
+        #[cfg(test)]
+        if INJECT_STITCH_FAILURE.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("injected stitch failure".to_string());
+        }
+        stitch_dri_jpeg(&encoded, h16, ri)
+    })();
+    match par_res {
+        Ok(stitched) => Ok((stitched, "image/jpeg".to_string())),
+        Err(_) => {
+            JPEG_PARALLEL_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            encode_rgb_jpeg_direct(&rgb, width, height, q)
+        }
     }
-    let stitched = stitch_dri_jpeg(&encoded, height as u16, ri)?;
-    Ok((stitched, "image/jpeg".to_string()))
 }
 
 /// Fuses BGRA downscaling and 4-thread parallel `DRI`/`RST` Baseline JPEG encoding with zero
 /// full-frame intermediate allocation. Returns `(jpeg_bytes, mime_type, dst_width, dst_height)`.
+/// On strip worker or stitch error, increments `jpeg_parallel_fallbacks()` and falls back once
+/// to the direct single-shot JPEG encoder (M2).
 pub fn encode_bgra_scaled_jpeg_parallel(
     bgra: Arc<Vec<u8>>,
     src_w: u32,
@@ -664,6 +718,8 @@ pub fn encode_bgra_scaled_jpeg_parallel(
     let s = scale.clamp(0.1, 1.0);
     let dst_w = ((src_w as f32 * s).round() as u32).max(16);
     let dst_h = ((src_h as f32 * s).round() as u32).max(16);
+    let _dst_w16 = checked_u16_dim(dst_w, "JPEG scaled width")?;
+    let dst_h16 = checked_u16_dim(dst_h, "JPEG scaled height")?;
     let q = quality.clamp(35, 95);
     let Some(StripPlan {
         sampling,
@@ -703,58 +759,74 @@ pub fn encode_bgra_scaled_jpeg_parallel(
     };
     let strip_ranges = Arc::new(strips);
     let n = strip_ranges.len();
+    let bgra_par = Arc::clone(&bgra);
 
-    let results = run_parallel_strips(n, move |idx| {
-        let (y0, y1) = strip_ranges[idx];
-        let sh = (y1 - y0) as usize;
-        let needed = sh * dst_stride;
-        STRIP_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            if scratch.len() < needed {
-                scratch.resize(needed, 0);
-            }
-            let buf = &mut scratch[..needed];
-            if fast_half {
-                for row in 0..sh {
-                    let dy = y0 as usize + row;
-                    let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
-                    let srow = &bgra[sy * src_stride..];
-                    let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
-                    for (dx, dst_px) in drow.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let soff = dx * 8;
-                        dst_px.copy_from_slice(&srow[soff..soff + 4]);
+    let par_res: Result<Vec<u8>, String> = (|| {
+        let results = run_parallel_strips(n, move |idx| {
+            let (y0, y1) = strip_ranges[idx];
+            let sh = (y1 - y0) as usize;
+            let needed = sh * dst_stride;
+            STRIP_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < needed {
+                    scratch.resize(needed, 0);
+                }
+                let buf = &mut scratch[..needed];
+                if fast_half {
+                    for row in 0..sh {
+                        let dy = y0 as usize + row;
+                        let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
+                        let srow = &bgra_par[sy * src_stride..];
+                        let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
+                        for (dx, dst_px) in drow.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let soff = dx * 8;
+                            dst_px.copy_from_slice(&srow[soff..soff + 4]);
+                        }
+                    }
+                } else {
+                    for row in 0..sh {
+                        let dy = y0 as usize + row;
+                        let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
+                        let srow = &bgra_par[sy * src_stride..];
+                        let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
+                        for (dst_px, &soff) in
+                            drow.as_chunks_mut::<4>().0.iter_mut().zip(x_offsets.iter())
+                        {
+                            dst_px.copy_from_slice(&srow[soff..soff + 4]);
+                        }
                     }
                 }
-            } else {
-                for row in 0..sh {
-                    let dy = y0 as usize + row;
-                    let sy = ((dy as u64 * src_h_u64) / dst_h_u64).min(max_sy) as usize;
-                    let srow = &bgra[sy * src_stride..];
-                    let drow = &mut buf[row * dst_stride..(row + 1) * dst_stride];
-                    for (dst_px, &soff) in
-                        drow.as_chunks_mut::<4>().0.iter_mut().zip(x_offsets.iter())
-                    {
-                        dst_px.copy_from_slice(&srow[soff..soff + 4]);
-                    }
-                }
-            }
-            encode_raw_strip(
-                buf,
-                dst_w,
-                sh as u32,
-                q,
-                sampling,
-                jpeg_encoder::ColorType::Bgra,
-            )
-        })
-    })?;
+                encode_raw_strip(
+                    buf,
+                    dst_w,
+                    sh as u32,
+                    q,
+                    sampling,
+                    jpeg_encoder::ColorType::Bgra,
+                )
+            })
+        })?;
 
-    let mut encoded = Vec::with_capacity(n);
-    for r in results {
-        encoded.push(r?);
+        let mut encoded = Vec::with_capacity(n);
+        for r in results {
+            encoded.push(r?);
+        }
+        #[cfg(test)]
+        if INJECT_STITCH_FAILURE.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("injected stitch failure".to_string());
+        }
+        stitch_dri_jpeg(&encoded, dst_h16, ri)
+    })();
+
+    match par_res {
+        Ok(stitched) => Ok((stitched, "image/jpeg".to_string(), dst_w, dst_h)),
+        Err(_) => {
+            JPEG_PARALLEL_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (scaled, sw, sh) = bgra_to_bgra_scaled(&bgra, src_w, src_h, s);
+            let (bytes, mime) = encode_bgra_jpeg_direct(&scaled, sw, sh, q)?;
+            Ok((bytes, mime, sw, sh))
+        }
     }
-    let stitched = stitch_dri_jpeg(&encoded, dst_h as u16, ri)?;
-    Ok((stitched, "image/jpeg".to_string(), dst_w, dst_h))
 }
 
 /// Converts BGRA buffer to an `RgbImage` scaled by `scale` (fast precomputed x-LUT, direct slice write).
@@ -1754,7 +1826,8 @@ fn render_foveal_bgra_fast(
         for r in results {
             encoded.push(r?);
         }
-        let bytes = stitch_dri_jpeg(&encoded, out_h as u16, ri)?;
+        let out_h16 = checked_u16_dim(out_h, "JPEG foveal height")?;
+        let bytes = stitch_dri_jpeg(&encoded, out_h16, ri)?;
         return Ok(RenderedObservation {
             width: out_w,
             height: out_h,
@@ -2017,11 +2090,13 @@ pub fn encode_rgb(
         ImageFormat::Jpeg => {
             let mut buf = Vec::with_capacity(64 * 1024);
             let encoder = jpeg_encoder::Encoder::new(&mut buf, quality.clamp(35, 95));
+            let w16 = checked_u16_dim(img.width(), "JPEG width")?;
+            let h16 = checked_u16_dim(img.height(), "JPEG height")?;
             encoder
                 .encode(
                     img.as_raw(),
-                    img.width() as u16,
-                    img.height() as u16,
+                    w16,
+                    h16,
                     jpeg_encoder::ColorType::Rgb,
                 )
                 .map_err(|e| format!("jpeg encode failed: {e}"))?;
@@ -2876,5 +2951,39 @@ mod tests {
 
         let ok_res = run_parallel_strips(4, |idx| idx * 10).unwrap();
         assert_eq!(ok_res, vec![0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn m2_parallel_jpeg_falls_back_on_stitch_failure_and_rejects_u16_overflow() {
+        // 1. Dimensions > 65535 MUST return Err instead of truncating via `as u16`.
+        assert!(checked_u16_dim(65536, "test width").is_err());
+        assert!(encode_bgra_jpeg_parallel(Arc::new(vec![]), 65536, 16, 78).is_err());
+        assert!(encode_rgb_jpeg_parallel(Arc::new(vec![]), 16, 65536, 78).is_err());
+        assert!(encode_bgra_scaled_jpeg_parallel(Arc::new(vec![]), 65536, 16, 1.0, 78).is_err());
+
+        // 2. Injected stitch failure falls back to direct JPEG encoding and increments counter.
+        let (w, h) = (320u32, 240u32);
+        let bgra = Arc::new(vec![128u8; (w * h * 4) as usize]);
+        let rgb = Arc::new(vec![128u8; (w * h * 3) as usize]);
+        let before = jpeg_parallel_fallbacks();
+        INJECT_STITCH_FAILURE.store(true, std::sync::atomic::Ordering::Release);
+        let r1 = encode_bgra_jpeg_parallel(bgra.clone(), w, h, 78);
+        let r2 = encode_rgb_jpeg_parallel(rgb, w, h, 78);
+        let r3 = encode_bgra_scaled_jpeg_parallel(bgra, w, h, 1.0, 78);
+        INJECT_STITCH_FAILURE.store(false, std::sync::atomic::Ordering::Release);
+        let after = jpeg_parallel_fallbacks();
+
+        assert!(r1.is_ok(), "BGRA parallel fallback failed: {r1:?}");
+        assert!(r2.is_ok(), "RGB parallel fallback failed: {r2:?}");
+        assert!(r3.is_ok(), "Scaled BGRA parallel fallback failed: {r3:?}");
+        assert!(
+            after >= before + 3,
+            "expected >= 3 fallbacks, before={before} after={after}"
+        );
+        for bytes in [r1.unwrap().0, r2.unwrap().0, r3.unwrap().0] {
+            let dec = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                .expect("fallback JPEG must decode");
+            assert_eq!((dec.width(), dec.height()), (w, h));
+        }
     }
 }
