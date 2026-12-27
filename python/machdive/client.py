@@ -917,6 +917,7 @@ class MachDiveClient:
                 sys.executable,
                 "-m",
                 "machdive.fallback_daemon",
+                "--i-understand-no-security-guarantees",
                 "--port",
                 str(self.default_port),
                 "--fps",

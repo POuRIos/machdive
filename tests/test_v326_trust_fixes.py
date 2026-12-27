@@ -341,5 +341,22 @@ class TestH4KeyboardTargetGate(unittest.TestCase):
             self.assertIn("target_process", spec["props"], f"{op} must declare target_process")
 
 
+class TestL1FallbackStatus(unittest.TestCase):
+    """L1: fallback_daemon.py is explicitly non-production and requires opt-in flag."""
+
+    def test_fallback_daemon_refuses_start_without_warning_flag(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT / "python")
+        res = subprocess.run(
+            [sys.executable, "-m", "machdive.fallback_daemon", "--port", "17992"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(res.returncode, 2, f"expected exit code 2, got {res.returncode}")
+        self.assertIn("no-security-guarantees", res.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
