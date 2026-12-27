@@ -1,4 +1,4 @@
-"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.2 (Sentinel Velocity)."""
+"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.3 (Sentinel Velocity)."""
 
 from __future__ import annotations
 
@@ -60,8 +60,8 @@ def make_hero(gate: dict) -> None:
     f_val = load_font(38, bold=True, mono=True)
     f_lbl = load_font(16)
 
-    draw.text((88, 70), "MACHDIVE v3.2.2 SENTINEL VELOCITY  •  F-01–F-15 CLOSED, LOCAL IPC & 600s RELEASE GATE", fill=(0, 229, 255), font=f_mono)
-    draw.text((84, 114), "MachDive 3.2.2", fill=(248, 250, 252), font=f_title)
+    draw.text((88, 70), "MACHDIVE v3.2.3 SENTINEL VELOCITY  •  A-01–A-14 HARDENED, LOCAL IPC & 600s RELEASE GATE", fill=(0, 229, 255), font=f_mono)
+    draw.text((84, 114), "MachDive 3.2.3", fill=(248, 250, 252), font=f_title)
     draw.text((88, 212), "Owner-only local IPC, 8-core DRI/RST parallel JPEG, atomic sessions,", fill=(148, 163, 184), font=f_sub)
     draw.text((88, 252), "real speaker output, /ws/live v2, idempotent WAL & 600s verified gate.", fill=(148, 163, 184), font=f_sub)
 
@@ -108,7 +108,7 @@ def make_architecture() -> None:
     f_b = load_font(17)
     f_mono = load_font(16, bold=True, mono=True)
 
-    draw.text((72, 42), "MachDive v3.2.2 Sentinel Velocity Architecture", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 42), "MachDive v3.2.3 Sentinel Velocity Architecture", fill=(248, 250, 252), font=f_hdr)
     draw.text((72, 90), "Lazy WGC -> Atomic privacy epoch -> 8-core DRI/RST JPEG -> Owner-only IPC -> Idempotent WAL & Real Voice I/O", fill=(148, 163, 184), font=f_sub)
 
     top = [
@@ -213,7 +213,7 @@ def main() -> None:
     make_hero(gate)
     make_architecture()
     make_benchmarks(gate)
-    print("Regenerated v3.2.2 Sentinel Velocity PNG assets.")
+    print("Regenerated v3.2.3 Sentinel Velocity PNG assets.")
 
 
 if __name__ == "__main__":

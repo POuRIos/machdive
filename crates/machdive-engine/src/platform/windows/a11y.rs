@@ -125,17 +125,31 @@ impl A11yBackend for WindowsA11y {
                 if !IsWindowVisible(hwnd).as_bool() {
                     return BOOL(1);
                 }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let proc_name = query_process_name(pid);
+
                 let len = GetWindowTextLengthW(hwnd);
-                if len <= 0 {
+                let title = if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let copied = GetWindowTextW(hwnd, &mut buf);
+                    if copied > 0 {
+                        String::from_utf16_lossy(&buf[..copied as usize])
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                // Keep untitled visible windows when we know their owning process so
+                // borderless password-manager popups are still matched by process name.
+                if title.is_empty() && proc_name.is_empty() {
                     return BOOL(1);
                 }
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let copied = GetWindowTextW(hwnd, &mut buf);
-                if copied <= 0 {
+                if title == "MachDive HUD" && pid == std::process::id() {
                     return BOOL(1);
                 }
-                let title = String::from_utf16_lossy(&buf[..copied as usize]);
-                if title == "Program Manager" || title == "MachDive HUD" {
+                if title == "Program Manager" && proc_name.eq_ignore_ascii_case("explorer.exe") {
                     return BOOL(1);
                 }
 
@@ -156,9 +170,6 @@ impl A11yBackend for WindowsA11y {
                     return BOOL(1);
                 }
 
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                let proc_name = query_process_name(pid);
                 let is_minimized = IsIconic(hwnd).as_bool()
                     || ((GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_MINIMIZE.0) != 0;
 
@@ -211,14 +222,16 @@ impl A11yBackend for WindowsA11y {
                     auto.ElementFromHandle(HWND(win.id as *mut std::ffi::c_void))
                         .ok()
                 } else {
-                    auto.GetRootElement().ok()
+                    // Fail closed: never fall back to the desktop root element (which could
+                    // leak UIA text from unrelated sensitive windows).
+                    None
                 }
             } else {
                 let fg = GetForegroundWindow();
                 if !fg.is_invalid() {
                     auto.ElementFromHandle(fg).ok()
                 } else {
-                    auto.GetRootElement().ok()
+                    None
                 }
             };
 

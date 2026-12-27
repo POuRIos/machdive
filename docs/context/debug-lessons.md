@@ -145,3 +145,13 @@ Clean `$env:TEMP\machdive-link-shim` after builds during cache cleanup.
 ### 6.6 PowerShell `Get-Content -Raw | Select-String '^##...'` Multiline Anchor Bug
 - **Bug (`v3.2.2`):** In `.github/workflows/release.yml`, `Get-Content "CHANGELOG.md" -Raw | Select-String -Pattern "^##\s+..."` matched `^` only at byte 0 of the file (missing `v3.2.2` on line 3), silently falling back to the default codename.
 - **Fix:** Iterate line-by-line with `Get-Content "CHANGELOG.md"` (and extract the full section into `--notes-file` for `gh release create`).
+
+---
+
+## 7. v3.2.3 Ruthless Audit Hardening Lessons (`A-01`–`A-14`)
+
+- **Non-Reentrant Mutex Deadlock in Audio Sinks (`A-02`):** `WinMMWaveOutSink.write()` and `SubprocessAudioOutSink.write()` acquired `self._lock` and called `self.open()`, which tried to acquire `self._lock` again — instant deadlock whenever `write()` ran before `open()` or after `reset()`. Always split `open()` into `open()` + `_open_locked()`.
+- **UIA Desktop Root Leak (`A-01`):** Falling back to `auto.GetRootElement()` in `list_elements()` when `app_filter` missed or foreground HWND was invalid risks leaking UIA text from unrelated sensitive windows. Fail closed returning `[]`.
+- **Canceled-Future In-Flight Leaks (`A-06`):** Always wrap `idempotency.try_begin()` in an RAII drop guard (`TxCompletionGuard` / `VoiceTxGuard`) calling `abort_if_non_terminal()` and waking waiters on drop.
+- **Overlapped Win32 Named Pipe Timeouts (`A-08`):** Synchronous `ReadFile`/`WriteFile` on Windows Named Pipes can hang indefinitely on a stalled server; use `FILE_FLAG_OVERLAPPED`, a persistent manual-reset event, `WaitForSingleObject`, and `CancelIoEx`.
+- **Parallel JPEG Panic-Safety (`A-03`):** Always wrap worker closures in `catch_unwind` with an RAII `RemainingGuard` so a panic never deadlocks the caller on the condvar.

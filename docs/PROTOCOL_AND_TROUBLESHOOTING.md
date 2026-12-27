@@ -1,4 +1,4 @@
-# MachDive v3.2.2 ("Sentinel Velocity") — Protocol, Configuration, Migration & Troubleshooting Guide
+# MachDive v3.2.3 ("Sentinel Velocity") — Protocol, Configuration, Migration & Troubleshooting Guide
 
 This guide documents the `/ws/live` v2 protocol, action transaction lifecycle & idempotency, owner-only local IPC transport, voice/audio configuration, migration from `v3.2.1` to `v3.2.2`, and troubleshooting procedures.
 
@@ -59,7 +59,7 @@ Query status by `tx_id` or `idempotency_key`:
 - `GET /tx/status?tx_id=<id>`
 - `GET /tx/status?idempotency_key=<key>`
 
-Repeated or concurrent retries carrying the same `(role_scope, idempotency_key)` return the stable cached result without executing the desktop action again (`duplicate_hits` increments). Entries are bounded (`1024` max, `10`-minute TTL) and seeded from WAL recovery on startup.
+Repeated or concurrent retries carrying the same `(role_scope, idempotency_key)` and **matching payload hash** return the stable cached result without executing the desktop action again (`duplicate_hits` increments). Reusing the same key with a **different** payload returns HTTP `409 Conflict`. Queries to `GET /tx/status` require `Operator` minimum (`Observer` receives `403`); `Operator` cannot read `Admin`-scoped transactions. Entries are bounded (`1024` max, `10`-minute TTL, with `2x TTL` safety-valve eviction for stale non-terminal entries) and seeded from WAL recovery on startup.
 
 ---
 

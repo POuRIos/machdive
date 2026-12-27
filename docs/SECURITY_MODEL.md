@@ -1,4 +1,4 @@
-# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.2.2 "Sentinel Velocity")
+# Security, Threat Model, Privacy & Idle Lifecycle (MachDive v3.2.3 "Sentinel Velocity")
 
 ## 1. Explicit Threat Model
 - **Protected Assets:** Out-of-band `admin` control, human physical input authority, sensitive desktop window pixels/metadata, clip output paths, and executable launch integrity.

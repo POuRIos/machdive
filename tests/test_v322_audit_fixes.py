@@ -231,10 +231,13 @@ class TestV322AuditFixes(unittest.TestCase):
         self.assertTrue(all(r["ok"] for r in vresults))
         self.assertGreaterEqual(sum(1 for r in vresults if r["result"].get("idempotent_replay")), 5)
 
-        st = self.obs.tx_status(tx_id=tx_id)
+        st = self.op.tx_status(tx_id=tx_id)
         self.assertTrue(st["ok"])
         self.assertEqual(st["transaction"]["tx_id"], tx_id)
         self.assertTrue(st["transaction"]["action_executed"])
+        with self.assertRaises(Exception) as ctx:
+            self.obs.tx_status(tx_id=tx_id)
+        self.assertIn("403", str(ctx.exception))
 
     def test_f15_voice_health_endpoint_surfaces_in_voice_status(self) -> None:
         self.op.report_voice_health({"provider": "test_bridge", "degraded": False, "tools": {"failed": 0}})

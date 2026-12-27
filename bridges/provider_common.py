@@ -558,6 +558,7 @@ class BridgeHealth:
         self.transcript_written = 0
         self.transcript_failed = 0
         self.transcript_dropped = 0
+        self.transcript_required_failed = False
         self.transcript_last_error_class: Optional[str] = None
         self.transcript_last_error: Optional[str] = None
         self.video_frames_accepted = 0
@@ -573,9 +574,11 @@ class BridgeHealth:
             self.last_error_class = cls_name or type(exc_or_msg).__name__
             self.last_error = self._scrub(str(exc_or_msg))
 
-    def record_transcript_error(self, exc: Exception) -> None:
+    def record_transcript_error(self, exc: Exception, required: bool = False) -> None:
         with self._lock:
             self.transcript_failed += 1
+            if required:
+                self.transcript_required_failed = True
             self.transcript_last_error_class = type(exc).__name__
             self.transcript_last_error = self._scrub(str(exc))
 
@@ -584,6 +587,7 @@ class BridgeHealth:
             ah = audio_health or {}
             degraded = (
                 self.transcript_failed > 0
+                or self.transcript_required_failed
                 or ah.get("input_state") in ("error", "unavailable")
                 or ah.get("output_state") in ("error", "unavailable")
                 or not self.video_privacy_healthy
@@ -601,6 +605,7 @@ class BridgeHealth:
                     "written": self.transcript_written,
                     "failed": self.transcript_failed,
                     "dropped": self.transcript_dropped,
+                    "required_failed": self.transcript_required_failed,
                     "last_error_class": self.transcript_last_error_class,
                     "last_error": self.transcript_last_error,
                 },
@@ -651,7 +656,7 @@ class AsyncToolDispatcher:
         self._backoff_base = max(0.005, backoff_base_secs)
         self._dedup: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._in_flight: Dict[str, asyncio.Task[Dict[str, Any]]] = {}
-        self._sent_keys: Set[str] = set()
+        self._sent_keys: "OrderedDict[str, float]" = OrderedDict()
         self._lock = asyncio.Lock()
 
     async def _invoke_once(
@@ -741,7 +746,9 @@ class AsyncToolDispatcher:
                         if rem <= 0.01:
                             raise asyncio.TimeoutError(f"Tool '{name}' deadline exceeded")
                         if dedup_key:
-                            self._sent_keys.add(dedup_key)
+                            self._sent_keys[dedup_key] = time.monotonic()
+                            while len(self._sent_keys) > 512:
+                                self._sent_keys.popitem(last=False)
                         try:
                             res = await self._invoke_once(name, safe_args, dedup_key or None, rem)
                             return res
@@ -750,7 +757,18 @@ class AsyncToolDispatcher:
                         except MachDiveError as exc:
                             last_exc = exc
                             status = exc.status_code or 0
-                            retryable = safe_retry and status in (429, 502, 503, 504)
+                            payload = exc.payload if isinstance(exc.payload, dict) else {}
+                            msg_lc = str(exc).lower()
+                            non_retryable_503 = (
+                                status == 503
+                                and (
+                                    payload.get("tx_state") == "finalization_failed"
+                                    or bool(payload.get("audit_degraded"))
+                                    or "privacy" in msg_lc
+                                    or "finalization_failed" in msg_lc
+                                )
+                            )
+                            retryable = safe_retry and status in (429, 502, 503, 504) and not non_retryable_503
                             if not retryable or attempt >= self._max_retries:
                                 break
                             self._health.tool_retries += 1
@@ -971,7 +989,7 @@ class AsyncTranscriptWriter:
                 await self._write_one(speaker, text, intent)
                 self._health.transcript_written += 1
             except Exception as exc:
-                self._health.record_transcript_error(exc)
+                self._health.record_transcript_error(exc, required=(self.policy == "required"))
                 print(
                     json.dumps(
                         {
@@ -1187,41 +1205,70 @@ class WinMMWaveOutSink(AudioOutputSink):
                     return idx
         raise RuntimeError(f"waveOut output device matching '{dev}' not found")
 
-    def open(self, sample_rate: int, channels: int = 1) -> None:
+    def _configure_winmm(self, winmm: Any) -> None:
+        winmm.waveOutGetNumDevs.restype = ctypes.c_uint32
+        winmm.waveOutGetNumDevs.argtypes = []
+        winmm.waveOutGetDevCapsW.restype = ctypes.c_uint32
+        winmm.waveOutGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.c_void_p, ctypes.c_uint32]
+        winmm.waveOutOpen.restype = ctypes.c_uint32
+        winmm.waveOutOpen.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+        ]
+        winmm.waveOutPrepareHeader.restype = ctypes.c_uint32
+        winmm.waveOutPrepareHeader.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        winmm.waveOutWrite.restype = ctypes.c_uint32
+        winmm.waveOutWrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        winmm.waveOutUnprepareHeader.restype = ctypes.c_uint32
+        winmm.waveOutUnprepareHeader.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        winmm.waveOutReset.restype = ctypes.c_uint32
+        winmm.waveOutReset.argtypes = [ctypes.c_void_p]
+        winmm.waveOutClose.restype = ctypes.c_uint32
+        winmm.waveOutClose.argtypes = [ctypes.c_void_p]
+
+    def _open_locked(self, sample_rate: int, channels: int = 1) -> None:
         if sys.platform != "win32":
             self.state = "unavailable"
             self.last_error = "WinMMWaveOutSink is Windows-only"
             raise RuntimeError(self.last_error)
+        if self._hwo.value:
+            return
+        try:
+            winmm = ctypes.WinDLL("winmm")
+            self._configure_winmm(winmm)
+            dev_id = self._resolve_device_id(winmm)
+            self.sample_rate = sample_rate
+            self.channels = channels
+            block_align = channels * 2
+            wfx = _WAVEFORMATEX(
+                wFormatTag=self.WAVE_FORMAT_PCM,
+                nChannels=channels,
+                nSamplesPerSec=sample_rate,
+                nAvgBytesPerSec=sample_rate * block_align,
+                nBlockAlign=block_align,
+                wBitsPerSample=16,
+                cbSize=0,
+            )
+            hwo = ctypes.c_void_p()
+            rc = int(winmm.waveOutOpen(ctypes.byref(hwo), dev_id, ctypes.byref(wfx), 0, 0, 0))
+            if rc != 0:
+                raise RuntimeError(f"waveOutOpen failed with MMRESULT={rc}")
+            self._winmm = winmm
+            self._hwo = hwo
+            self.state = "ready"
+            self.last_error = None
+        except Exception as exc:
+            self.state = "error"
+            self.last_error = str(exc)
+            raise
+
+    def open(self, sample_rate: int, channels: int = 1) -> None:
         with self._lock:
-            if self._hwo.value:
-                return
-            try:
-                winmm = ctypes.windll.winmm
-                dev_id = self._resolve_device_id(winmm)
-                self.sample_rate = sample_rate
-                self.channels = channels
-                block_align = channels * 2
-                wfx = _WAVEFORMATEX(
-                    wFormatTag=self.WAVE_FORMAT_PCM,
-                    nChannels=channels,
-                    nSamplesPerSec=sample_rate,
-                    nAvgBytesPerSec=sample_rate * block_align,
-                    nBlockAlign=block_align,
-                    wBitsPerSample=16,
-                    cbSize=0,
-                )
-                hwo = ctypes.c_void_p()
-                rc = int(winmm.waveOutOpen(ctypes.byref(hwo), dev_id, ctypes.byref(wfx), 0, 0, 0))
-                if rc != 0:
-                    raise RuntimeError(f"waveOutOpen failed with MMRESULT={rc}")
-                self._winmm = winmm
-                self._hwo = hwo
-                self.state = "ready"
-                self.last_error = None
-            except Exception as exc:
-                self.state = "error"
-                self.last_error = str(exc)
-                raise
+            self._open_locked(sample_rate, channels)
 
     def _reap_locked(self, force_all: bool = False) -> None:
         if not self._hwo.value or self._winmm is None:
@@ -1231,7 +1278,13 @@ class WinMMWaveOutSink(AudioOutputSink):
         for hdr, buf in self._inflight:
             if force_all or (hdr.dwFlags & self.WHDR_DONE):
                 if hdr.dwFlags & self.WHDR_PREPARED:
-                    self._winmm.waveOutUnprepareHeader(self._hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    rc = int(
+                        self._winmm.waveOutUnprepareHeader(
+                            self._hwo, ctypes.byref(hdr), ctypes.sizeof(hdr)
+                        )
+                    )
+                    if rc == 33:  # WAVERR_STILLPLAYING: retain buffer to prevent UAF
+                        remaining.append((hdr, buf))
             else:
                 remaining.append((hdr, buf))
         self._inflight = remaining
@@ -1241,9 +1294,14 @@ class WinMMWaveOutSink(AudioOutputSink):
             return
         with self._lock:
             if not self._hwo.value:
-                self.open(self.sample_rate, self.channels)
+                self._open_locked(self.sample_rate, self.channels)
             self._reap_locked(force_all=False)
+            deadline = time.monotonic() + 2.0
             while len(self._inflight) >= self.max_inflight:
+                if time.monotonic() >= deadline:
+                    self.state = "error"
+                    self.last_error = "WinMM audio output stalled"
+                    raise RuntimeError(self.last_error)
                 self._lock.release()
                 time.sleep(0.004)
                 self._lock.acquire()
@@ -1341,35 +1399,38 @@ class SubprocessAudioOutSink(AudioOutputSink):
             ]
         raise RuntimeError("No supported audio playback binary found (pw-play, aplay, or ffplay)")
 
+    def _open_locked(self, sample_rate: int, channels: int = 1) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self.sample_rate = sample_rate
+        self.channels = channels
+        try:
+            cmd = self._build_cmd(sample_rate, channels)
+            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation,
+            )
+            self.state = "ready"
+            self.last_error = None
+        except Exception as exc:
+            self.state = "unavailable"
+            self.last_error = str(exc)
+            raise
+
     def open(self, sample_rate: int, channels: int = 1) -> None:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return
-            self.sample_rate = sample_rate
-            self.channels = channels
-            try:
-                cmd = self._build_cmd(sample_rate, channels)
-                creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=creation,
-                )
-                self.state = "ready"
-                self.last_error = None
-            except Exception as exc:
-                self.state = "unavailable"
-                self.last_error = str(exc)
-                raise
+            self._open_locked(sample_rate, channels)
 
     def write(self, pcm16: bytes) -> None:
         if not pcm16:
             return
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
-                self.open(self.sample_rate, self.channels)
+                self._open_locked(self.sample_rate, self.channels)
             assert self._proc is not None and self._proc.stdin is not None
             try:
                 self._proc.stdin.write(pcm16)
@@ -1683,7 +1744,7 @@ class FFmpegAudioIO(AudioBridgeIO):
         with self._gen_lock:
             gen = self._generation
         item = (gen, routed)
-        while True:
+        for _ in range(4):
             try:
                 self._out_queue.put_nowait(item)
                 self.output_bytes_queued += len(routed)
@@ -1694,7 +1755,7 @@ class FFmpegAudioIO(AudioBridgeIO):
                     self._out_queue.task_done()
                     self.output_chunks_dropped += 1
                 except queue.Empty:
-                    break
+                    continue
 
     def flush_output(self) -> None:
         self.flushes += 1

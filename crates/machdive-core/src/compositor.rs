@@ -290,15 +290,27 @@ fn global_strip_pool() -> &'static Arc<StripPoolInner> {
     })
 }
 
-fn run_parallel_strips<T, F>(count: usize, make_job: F) -> Vec<T>
+fn run_parallel_strips<T, F>(count: usize, make_job: F) -> Result<Vec<T>, String>
 where
     T: Send + 'static,
     F: Fn(usize) -> T + Send + Sync + 'static,
 {
+    struct RemainingGuard(Arc<(Mutex<usize>, Condvar)>);
+    impl Drop for RemainingGuard {
+        fn drop(&mut self) {
+            let mut r = self.0 .0.lock();
+            *r = r.saturating_sub(1);
+            if *r == 0 {
+                self.0 .1.notify_one();
+            }
+        }
+    }
+
     let pool = global_strip_pool();
-    let results: Arc<Vec<Mutex<Option<T>>>> =
+    type StripResultSlot<U> = Mutex<Option<Result<U, String>>>;
+    let results: Arc<Vec<StripResultSlot<T>>> =
         Arc::new((0..count).map(|_| Mutex::new(None)).collect());
-    let remaining = Arc::new((Mutex::new(count - 1), Condvar::new()));
+    let remaining = Arc::new((Mutex::new(count.saturating_sub(1)), Condvar::new()));
     let job_fn = Arc::new(make_job);
 
     if count > 1 {
@@ -308,13 +320,10 @@ where
             let rem_c = Arc::clone(&remaining);
             let fn_c = Arc::clone(&job_fn);
             q.push_back(Box::new(move || {
-                let out = fn_c(idx);
+                let _guard = RemainingGuard(rem_c);
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fn_c(idx)))
+                    .map_err(|_| format!("parallel JPEG strip {idx} panicked"));
                 *res_c[idx].lock() = Some(out);
-                let mut r = rem_c.0.lock();
-                *r = r.saturating_sub(1);
-                if *r == 0 {
-                    rem_c.1.notify_one();
-                }
             }));
         }
         drop(q);
@@ -322,7 +331,8 @@ where
     }
 
     // Main thread executes strip 0 directly (zero extra wakeup latency).
-    let out0 = job_fn(0);
+    let out0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job_fn(0)))
+        .map_err(|_| "parallel JPEG strip 0 panicked".to_string());
     *results[0].lock() = Some(out0);
 
     if count > 1 {
@@ -332,10 +342,15 @@ where
         }
     }
 
-    results
-        .iter()
-        .map(|slot| slot.lock().take().expect("strip job result missing"))
-        .collect()
+    let mut collected = Vec::with_capacity(count);
+    for (idx, slot) in results.iter().enumerate() {
+        let res = slot
+            .lock()
+            .take()
+            .unwrap_or_else(|| Err(format!("strip job {idx} result missing")))?;
+        collected.push(res);
+    }
+    Ok(collected)
 }
 
 fn find_jpeg_sos_data_start(data: &[u8]) -> Result<usize, String> {
@@ -529,6 +544,16 @@ pub fn encode_bgra_jpeg_parallel(
     height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, String), String> {
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BGRA buffer dimensions overflow".to_string())?;
+    if bgra.len() < needed {
+        return Err(format!(
+            "BGRA buffer too small: got {} bytes, expected at least {needed} for {width}x{height}",
+            bgra.len()
+        ));
+    }
     let q = quality.clamp(35, 95);
     let Some(StripPlan {
         sampling,
@@ -553,7 +578,7 @@ pub fn encode_bgra_jpeg_parallel(
             sampling,
             jpeg_encoder::ColorType::Bgra,
         )
-    });
+    })?;
     let mut encoded = Vec::with_capacity(n);
     for r in results {
         encoded.push(r?);
@@ -569,6 +594,16 @@ pub fn encode_rgb_jpeg_parallel(
     height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, String), String> {
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "RGB buffer dimensions overflow".to_string())?;
+    if rgb.len() < needed {
+        return Err(format!(
+            "RGB buffer too small: got {} bytes, expected at least {needed} for {width}x{height}",
+            rgb.len()
+        ));
+    }
     let q = quality.clamp(35, 95);
     let Some(StripPlan {
         sampling,
@@ -608,7 +643,7 @@ pub fn encode_rgb_jpeg_parallel(
             sampling,
             jpeg_encoder::ColorType::Rgb,
         )
-    });
+    })?;
     let mut encoded = Vec::with_capacity(n);
     for r in results {
         encoded.push(r?);
@@ -712,7 +747,7 @@ pub fn encode_bgra_scaled_jpeg_parallel(
                 jpeg_encoder::ColorType::Bgra,
             )
         })
-    });
+    })?;
 
     let mut encoded = Vec::with_capacity(n);
     for r in results {
@@ -1713,7 +1748,7 @@ fn render_foveal_bgra_fast(
                     jpeg_encoder::ColorType::Bgra,
                 )
             })
-        });
+        })?;
 
         let mut encoded = Vec::with_capacity(n);
         for r in results {
@@ -2820,5 +2855,26 @@ mod tests {
             render_region_observation(&slot, roi, 0.5, 80, ImageFormat::Jpeg, (0, 0), false)
                 .unwrap();
         assert_eq!((scaled.width, scaled.height), (320, 240));
+    }
+
+    #[test]
+    fn parallel_jpeg_rejects_truncated_buffers_and_survives_worker_panic() {
+        let short_bgra = Arc::new(vec![0u8; 64]);
+        assert!(encode_bgra_jpeg_parallel(short_bgra, 640, 480, 78).is_err());
+
+        let short_rgb = Arc::new(vec![0u8; 64]);
+        assert!(encode_rgb_jpeg_parallel(short_rgb, 640, 480, 78).is_err());
+
+        // Forced worker panic must return Err without deadlocking and leave the pool usable.
+        let panic_res: Result<Vec<usize>, String> = run_parallel_strips(4, |idx| {
+            if idx == 2 {
+                panic!("simulated strip panic");
+            }
+            idx
+        });
+        assert!(panic_res.is_err());
+
+        let ok_res = run_parallel_strips(4, |idx| idx * 10).unwrap();
+        assert_eq!(ok_res, vec![0, 10, 20, 30]);
     }
 }

@@ -311,7 +311,7 @@ def main() -> None:
             res = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "machdive", "version": "3.2.2"},
+                "serverInfo": {"name": "machdive", "version": "3.2.3"},
             }
             out = {"jsonrpc": "2.0", "id": req_id, "result": res}
         elif method in ("notifications/initialized", "ping"):

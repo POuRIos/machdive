@@ -48,11 +48,13 @@ fn validate_coord(x: i32, y: i32, bounds: Rect) -> Result<(), String> {
 }
 
 /// Error distinguishing RBAC/approval denial (HTTP 403), strict-audit fail-closed (HTTP 503),
-/// post-execution finalization failure (HTTP 503 with explicit tx metadata), and malformed input (HTTP 400).
+/// post-execution finalization failure (HTTP 503 with explicit tx metadata), idempotency conflict (HTTP 409),
+/// and malformed input (HTTP 400).
 #[derive(Debug, Clone)]
 pub enum ActValidationError {
     Forbidden(String),
     BadRequest(String),
+    Conflict(String),
     ServiceUnavailable(String),
     AuditFinalizationFailed {
         tx_id: String,
@@ -67,6 +69,7 @@ impl ActValidationError {
         match self {
             ActValidationError::Forbidden(m)
             | ActValidationError::BadRequest(m)
+            | ActValidationError::Conflict(m)
             | ActValidationError::ServiceUnavailable(m) => m,
             ActValidationError::AuditFinalizationFailed {
                 tx_id,
@@ -81,15 +84,23 @@ impl ActValidationError {
     }
 }
 
-struct IdemWaiterGuard<'a> {
+struct TxCompletionGuard<'a> {
     state: &'a AppState,
-    key: String,
+    tx_id: String,
+    waiter_key: Option<String>,
 }
 
-impl<'a> Drop for IdemWaiterGuard<'a> {
+impl<'a> Drop for TxCompletionGuard<'a> {
     fn drop(&mut self) {
-        if let Some(notify) = self.state.idempotency_waiters.lock().remove(&self.key) {
-            notify.notify_waiters();
+        self.state.idempotency.abort_if_non_terminal(
+            &self.tx_id,
+            503,
+            "Transaction aborted before completion (request cancelled)",
+        );
+        if let Some(ref wk) = self.waiter_key {
+            if let Some(notify) = self.state.idempotency_waiters.lock().remove(wk) {
+                notify.notify_waiters();
+            }
         }
     }
 }
@@ -117,15 +128,19 @@ fn replay_from_record(
             return Ok(resp);
         }
     }
-    Err(ActValidationError::ServiceUnavailable(
-        rec.error.unwrap_or_else(|| {
-            format!(
-                "Previous transaction {} ended in state {}",
-                rec.tx_id,
-                rec.state.as_str()
-            )
-        }),
-    ))
+    let msg = rec.error.unwrap_or_else(|| {
+        format!(
+            "Previous transaction {} ended in state {}",
+            rec.tx_id,
+            rec.state.as_str()
+        )
+    });
+    match rec.http_status {
+        400 => Err(ActValidationError::BadRequest(msg)),
+        403 => Err(ActValidationError::Forbidden(msg)),
+        409 => Err(ActValidationError::Conflict(msg)),
+        _ => Err(ActValidationError::ServiceUnavailable(msg)),
+    }
 }
 
 fn batch_has_destructive_step(steps: &[ActionStep]) -> bool {
@@ -344,6 +359,7 @@ pub async fn act_internal(
     role: Role,
 ) -> Result<ActBatchResponse, ActValidationError> {
     let idem_key = normalize_idempotency_key(req.idempotency_key.as_deref());
+    let req_hash = steps_fingerprint(&req.steps);
     let waiter_map_key = idem_key
         .as_ref()
         .map(|k| format!("{}:act:{k}", role.as_str()));
@@ -358,9 +374,15 @@ pub async fn act_internal(
         idem_key.as_deref(),
         proposed_tx_id,
         "act_batch",
+        Some(&req_hash),
     ) {
         BeginOutcome::Started(id) => id,
-        BeginOutcome::Completed(rec) => return replay_from_record(rec),
+        BeginOutcome::Completed(rec) => return replay_from_record(*rec),
+        BeginOutcome::Conflict(existing_tx_id) => {
+            return Err(ActValidationError::Conflict(format!(
+                "Idempotency key payload mismatch with existing tx_id={existing_tx_id}"
+            )));
+        }
         BeginOutcome::InFlight(existing_tx_id) => {
             if let Some(ref wk) = waiter_map_key {
                 let notify = {
@@ -390,17 +412,18 @@ pub async fn act_internal(
         }
     };
 
-    let _waiter_guard = waiter_map_key.as_ref().map(|wk| {
+    if let Some(ref wk) = waiter_map_key {
         state
             .idempotency_waiters
             .lock()
             .entry(wk.clone())
             .or_insert_with(|| std::sync::Arc::new(tokio::sync::Notify::new()));
-        IdemWaiterGuard {
-            state,
-            key: wk.clone(),
-        }
-    });
+    }
+    let _tx_completion_guard = TxCompletionGuard {
+        state,
+        tx_id: tx_id.clone(),
+        waiter_key: waiter_map_key,
+    };
 
     if state.input.is_desktop_locked() {
         state.safety.set_workstation_locked(true);
@@ -455,6 +478,29 @@ pub async fn act_internal(
 
     // Serialize all ReflexBus batches (and strict-audit WAL transactions for sensitive batches).
     let _serial = state.act_mutex.lock().await;
+    // Re-check desktop lock AFTER acquiring act_mutex to close lock TOCTOU (A-10).
+    if state.input.is_desktop_locked() {
+        state.safety.set_workstation_locked(true);
+        state.audit.record(
+            AuditCategory::Safety,
+            role.as_str(),
+            "blocked_locked",
+            "Desktop locked before batch execution",
+        );
+        let msg =
+            "Action blocked: workstation desktop is locked or on a secure desktop".to_string();
+        state.idempotency.complete(
+            &tx_id,
+            ActionTxLifecycle::Failed,
+            false,
+            0,
+            None,
+            403,
+            None,
+            Some(msg.clone()),
+        );
+        return Err(ActValidationError::Forbidden(msg));
+    }
     let _tx_guard = if state.strict_audit && has_sensitive {
         Some(state.strict_tx_mutex.lock().await)
     } else {
@@ -531,6 +577,46 @@ pub async fn act_internal(
     let mut results = Vec::with_capacity(req.steps.len());
 
     for (idx, step) in req.steps.iter().enumerate() {
+        if state.input.is_desktop_locked() {
+            state.safety.set_workstation_locked(true);
+            state.input.release_all_held();
+            let reason =
+                "Action halted: workstation desktop locked during batch execution".to_string();
+            state.audit.record(
+                AuditCategory::Safety,
+                role.as_str(),
+                "blocked_locked",
+                &reason,
+            );
+            if let Some(rc) = wal_receipt {
+                let _ = state.audit.finalize_transaction(rc, false, &reason);
+            }
+            let resp = ActBatchResponse {
+                ok: false,
+                executed_steps: idx,
+                total_duration_ms: t_batch.elapsed().as_secs_f32() * 1000.0,
+                paused_by_human: true,
+                blocked_reason: Some(reason.clone()),
+                results,
+                observation: None,
+                tx_id: Some(tx_id.clone()),
+                tx_state: Some(ActionTxLifecycle::Failed.as_str().to_string()),
+                wal_tx_id: wal_tx_id.clone(),
+                idempotent_replay: false,
+                action_executed: idx > 0,
+            };
+            state.idempotency.complete(
+                &tx_id,
+                ActionTxLifecycle::Failed,
+                idx > 0,
+                idx,
+                wal_tx_id,
+                403,
+                serde_json::to_value(&resp).ok(),
+                Some(reason),
+            );
+            return Ok(resp);
+        }
         let actual_cursor = state.input.get_cursor_pos();
         let esc_down = state.input.is_escape_pressed();
         if let Some(reason) = state.safety.check_takeover(actual_cursor, esc_down) {

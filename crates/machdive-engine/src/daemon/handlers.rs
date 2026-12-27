@@ -293,18 +293,26 @@ pub async fn handle_session_refresh(
         ipc_path: state.ipc_path.read().clone(),
     };
 
-    // Persist atomically BEFORE invalidating old in-memory tokens (F-02).
+    // Persist atomically BEFORE invalidating old in-memory tokens (F-02, A-11).
     if let Err(e) = write_session_file_secure_to(&state.session_path, &session) {
+        let disk_restored = if let Some(ref prev) = prev_session {
+            write_session_file_secure_to(&state.session_path, prev).is_ok()
+        } else {
+            false
+        };
         let _ = finalize_strict_tx_http(
             &state,
             receipt,
             false,
-            &format!("session.json write failed (prior credentials retained): {e}"),
+            &format!(
+                "session.json write failed (prior credentials retained, disk_restored={disk_restored}): {e}"
+            ),
         );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
                 "ok": false,
+                "disk_restored": disk_restored,
                 "error": "Failed to durably persist session.json; previous credentials remain valid"
             })),
         )
@@ -431,18 +439,26 @@ pub async fn handle_session_rotate(
         ipc_path: state.ipc_path.read().clone(),
     };
 
-    // Persist atomically BEFORE swapping live credentials (F-02).
+    // Persist atomically BEFORE swapping live credentials (F-02, A-11).
     if let Err(e) = write_session_file_secure_to(&state.session_path, &session) {
+        let disk_restored = if let Some(ref prev) = prev_session {
+            write_session_file_secure_to(&state.session_path, prev).is_ok()
+        } else {
+            false
+        };
         let _ = finalize_strict_tx_http(
             &state,
             receipt,
             false,
-            &format!("session.json write failed (prior credentials retained): {e}"),
+            &format!(
+                "session.json write failed (prior credentials retained, disk_restored={disk_restored}): {e}"
+            ),
         );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
                 "ok": false,
+                "disk_restored": disk_restored,
                 "error": "Failed to durably persist session.json; previous credentials remain valid"
             })),
         )
@@ -1072,7 +1088,11 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         };
         if let Some(c) = cached {
             let age_ms = state.ring.frame_age_ms(c.timestamp_us);
-            let same_or_clean = c.seq == latest.seq || last_dirty_seq <= c.seq;
+            let same_or_clean = c.seq == latest.seq
+                || (c.seq < latest.seq
+                    && last_dirty_seq > 0
+                    && last_dirty_seq <= c.seq
+                    && c.redacted_windows == latest.redacted_windows);
             if c.policy_epoch == cur_epoch
                 && (same_or_clean
                     || (age_ms <= STALE_FRAME_MS && latest.seq.saturating_sub(c.seq) <= 6))
@@ -1375,6 +1395,11 @@ pub async fn handle_act(
             .into_response(),
         Err(ActValidationError::BadRequest(e)) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(ActValidationError::Conflict(e)) => (
+            StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
@@ -2517,40 +2542,54 @@ pub struct TxStatusQuery {
     idempotency_key: Option<String>,
 }
 
-/// Queries explicit action/tool transaction lifecycle state by `tx_id` or `idempotency_key` (F-07, F-13).
+/// Queries explicit action/tool transaction lifecycle state by `tx_id` or `idempotency_key` (F-07, F-13, A-04).
 pub async fn handle_tx_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<TxStatusQuery>,
 ) -> Response {
-    let role = match check_auth(&state, &headers, Role::Observer) {
+    let role = match check_auth(&state, &headers, Role::Operator) {
         Ok(r) => r,
         Err(s) => {
             return (
                 s,
-                Json(json!({ "ok": false, "error": "Unauthorized or forbidden" })),
+                Json(json!({ "ok": false, "error": "Operator role required" })),
             )
                 .into_response()
         }
     };
+    let rkey = client_rate_key(&state, &headers, role, "/tx/status");
+    if let Err(resp) = check_rate_limit(&state, &rkey, 30.0, 60.0) {
+        return resp;
+    }
     let found = if let Some(ref tid) = q.tx_id {
-        state.idempotency.get_by_tx_id(tid.trim())
+        let rec = state.idempotency.get_by_tx_id(tid.trim());
+        if let Some(ref r) = rec {
+            if role != Role::Admin && r.role_scope != role.as_str() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Forbidden: transaction belongs to a different role scope" })),
+                )
+                    .into_response();
+            }
+        }
+        rec
     } else if let Some(ref key) = q.idempotency_key {
         let k = key.trim();
-        state
-            .idempotency
-            .get_by_key(role.as_str(), k)
-            .or_else(|| {
-                state
-                    .idempotency
-                    .get_by_key(role.as_str(), &format!("vtool:{k}"))
-            })
-            .or_else(|| state.idempotency.get_by_key("operator", k))
-            .or_else(|| {
+        let own = state.idempotency.get_by_key(role.as_str(), k).or_else(|| {
+            state
+                .idempotency
+                .get_by_key(role.as_str(), &format!("vtool:{k}"))
+        });
+        if own.is_some() || role != Role::Admin {
+            own
+        } else {
+            state.idempotency.get_by_key("operator", k).or_else(|| {
                 state
                     .idempotency
                     .get_by_key("operator", &format!("vtool:{k}"))
             })
+        }
     } else {
         return (
             StatusCode::BAD_REQUEST,
@@ -2596,7 +2635,12 @@ pub async fn handle_voice_health(
         )
             .into_response();
     }
+    let payload_clone = payload.clone();
     state.conversation.set_bridge_health(payload);
+    let _ = state.voice_tx.send(json!({
+        "type": "bridge_health",
+        "bridge_health": payload_clone
+    }));
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -2658,6 +2702,14 @@ pub struct ProviderEphemeralReq {
 
 fn validate_provider_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.len() > 256 {
+        return Err("Provider base URL exceeds 256 byte limit".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || !c.is_ascii() || matches!(c, '"' | '\'' | '\\')
+    }) {
+        return Err("Provider base URL contains forbidden characters".to_string());
+    }
     let lc = trimmed.to_ascii_lowercase();
     if lc.starts_with("https://")
         || lc.starts_with("http://127.0.0.1:")
@@ -2672,6 +2724,26 @@ fn validate_provider_base_url(raw: &str) -> Result<String, String> {
                 .to_string(),
         )
     }
+}
+
+fn validate_provider_ident(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("{field} must be 1..=128 characters"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        return Err(format!(
+            "{field} contains invalid characters (allowed: A-Z, a-z, 0-9, . _ : / -)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn escape_curl_config_value(val: &str) -> String {
+    val.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn scrub_secret(text: &str, secret: &str) -> String {
@@ -2691,14 +2763,28 @@ fn mint_ephemeral_via_curl(
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    if auth_header_name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+        || auth_header_value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+    {
+        return Err("Invalid characters in provider authorization header".to_string());
+    }
+
     // Pass URL, header (containing API key), and JSON body strictly over curl's stdin `--config -`
-    // so permanent credentials NEVER appear in process command-line arguments or URLs.
-    let mut cfg = String::new();
-    cfg.push_str(&format!("url = \"{url}\"\n"));
+    // so permanent credentials and request payloads NEVER appear in process command-line arguments or URLs.
+    let mut cfg = zeroize::Zeroizing::new(String::new());
+    cfg.push_str(&format!("url = \"{}\"\n", escape_curl_config_value(url)));
     cfg.push_str("request = \"POST\"\n");
     cfg.push_str("header = \"Content-Type: application/json\"\n");
     cfg.push_str(&format!(
         "header = \"{auth_header_name}: {auth_header_value}\"\n"
+    ));
+    cfg.push_str(&format!(
+        "data-raw = \"{}\"\n",
+        escape_curl_config_value(body_json)
     ));
 
     let mut cmd = Command::new("curl");
@@ -2710,8 +2796,6 @@ fn mint_ephemeral_via_curl(
         "15",
         "--config",
         "-",
-        "--data-binary",
-        body_json,
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -2794,14 +2878,28 @@ pub async fn handle_voice_provider_ephemeral(
                         .into_response()
                 }
             };
-            let model = req
+            let model_raw = req
                 .model
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "gpt-realtime".to_string());
-            let voice = req
+            let model = match validate_provider_ident(&model_raw, "model") {
+                Ok(m) => m,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        .into_response()
+                }
+            };
+            let voice_raw = req
                 .voice
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "alloy".to_string());
+            let voice = match validate_provider_ident(&voice_raw, "voice") {
+                Ok(v) => v,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        .into_response()
+                }
+            };
             let url = format!("{base}/v1/realtime/client_secrets");
             let body = json!({
                 "session": {
@@ -2881,10 +2979,17 @@ pub async fn handle_voice_provider_ephemeral(
                         .into_response()
                 }
             };
-            let model = req
+            let model_raw = req
                 .model
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string());
+            let model = match validate_provider_ident(&model_raw, "model") {
+                Ok(m) => m,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        .into_response()
+                }
+            };
             let url = format!("{base}/v1alpha/auth_tokens");
             let body = json!({ "uses": 1 }).to_string();
             let key_hdr = zeroize::Zeroizing::new((*api_key).clone());
@@ -2969,6 +3074,9 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
         return;
     }
 
+    let mut inbound_window_start = Instant::now();
+    let mut inbound_count = 0u32;
+
     loop {
         if state.shutdown.load(Ordering::Relaxed) || state.tokens.is_revoked() {
             break;
@@ -2990,10 +3098,42 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
             }
             msg = socket.recv() => {
                 match msg {
+                    Some(Ok(Message::Binary(_))) => {
+                        let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 1003,
+                            reason: "unsupported_binary".into(),
+                        }))).await;
+                        break;
+                    }
                     Some(Ok(Message::Text(txt))) => {
+                        if inbound_window_start.elapsed() >= Duration::from_secs(1) {
+                            inbound_window_start = Instant::now();
+                            inbound_count = 0;
+                        }
+                        inbound_count = inbound_count.saturating_add(1);
+                        if inbound_count > 20 || txt.len() > 8192 {
+                            let _ = socket.send(Message::Text(json!({
+                                "type": "voice_error",
+                                "status": 429,
+                                "error": "Inbound /ws/voice rate limit (20/s) or size limit (8192 bytes) exceeded"
+                            }).to_string())).await;
+                            let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 1008,
+                                reason: "policy_violation".into(),
+                            }))).await;
+                            break;
+                        }
                         let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                         match val["type"].as_str().unwrap_or("") {
                             "interrupt" => {
+                                if !role.satisfies(Role::Operator) {
+                                    let _ = socket.send(Message::Text(json!({
+                                        "type": "voice_error",
+                                        "status": 403,
+                                        "error": "Operator role required for interrupt"
+                                    }).to_string())).await;
+                                    continue;
+                                }
                                 let count = state.conversation.record_barge_in();
                                 let _ = state.voice_tx.send(json!({
                                     "type": "barge_in",
@@ -3002,6 +3142,14 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
                                 }));
                             }
                             "state" => {
+                                if !role.satisfies(Role::Operator) {
+                                    let _ = socket.send(Message::Text(json!({
+                                        "type": "voice_error",
+                                        "status": 403,
+                                        "error": "Operator role required to update voice state"
+                                    }).to_string())).await;
+                                    continue;
+                                }
                                 let st = match val["state"].as_str().unwrap_or("idle") {
                                     "listening" => machdive_core::voice::VoiceSessionState::Listening,
                                     "thinking" => machdive_core::voice::VoiceSessionState::Thinking,

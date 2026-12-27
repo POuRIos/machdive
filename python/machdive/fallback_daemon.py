@@ -1,4 +1,4 @@
-"""Restricted, experimental pure-Python fallback daemon (MachDive v3.2.0).
+"""Restricted, experimental pure-Python fallback daemon (MachDive v3.2.3).
 
 IMPORTANT:
 - This fallback does NOT provide native WGC 60 FPS capture, WH_KEYBOARD_LL/WH_MOUSE_LL
@@ -539,7 +539,7 @@ def main() -> None:
                     posture = "degraded" if (not state.privacy_healthy or not state.capture_healthy) else "restricted_experimental"
                     self._send_json(200, {
                         "ok": True,
-                        "version": "3.2.0-py",
+                        "version": "3.2.3-py",
                         "execution_mode": "experimental_restricted_fallback",
                         "pid": os.getpid(),
                         "port": state.port,

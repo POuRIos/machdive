@@ -1,4 +1,4 @@
-# MachDive v3.2.2 ("Sentinel Velocity") Benchmarks
+# MachDive v3.2.3 ("Sentinel Velocity") Benchmarks
 
 Self-measured, device-agnostic benchmark suites. All measurements are **not** independent third-party audits.
 

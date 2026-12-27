@@ -1,4 +1,4 @@
-# MachDive v3.2.2 ("Sentinel Velocity") Safety, Privacy & RBAC Reference
+# MachDive v3.2.3 ("Sentinel Velocity") Safety, Privacy & RBAC Reference
 
 - **Out-of-Band Admin Isolation & Failure-Atomic Sessions:** `~/.machdive/session.json` contains ONLY `observer`, `operator`, `refresh_token`, and optional `ipc_path` (owner-only ACLs). `admin_token` is never written to disk (`MACHDIVE_ADMIN_TOKEN` env var or `--print-admin-token`). Token refresh and rotation use transactional `prepare_refresh`/`prepare_rotate` -> atomic persist -> `commit_prepared` (with `rollback` on post-commit WAL failure), verified across 7 `SessionFaultMode` fault-injection tests.
 - **Owner-Only Local IPC:** `\\.\pipe\machdive-<port>` (Windows SDDL `D:P(A;;GA;;;<USER_SID>)`, `reject_remote_clients(true)`) and `~/.machdive/machdive-<port>.sock` (Unix `0600`, symlink-rejected) run the exact same Axum `Router` (all `host_origin_guard`, RBAC, rate limits, privacy redaction, and strict-audit WAL middleware identical to loopback TCP).

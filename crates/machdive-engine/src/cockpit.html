@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.2.2 — Sentinel Velocity Cockpit (Voice + Typed)</title>
+  <title>MachDive v3.2.3 — Sentinel Velocity Cockpit (Voice + Typed)</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -58,7 +58,7 @@
 <body>
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
-      <h2>MachDive v3.2.2 Session Sign-In</h2>
+      <h2>MachDive v3.2.3 Session Sign-In</h2>
       <p>Enter an <code>observer</code> or <code>operator</code> bearer token from <code>~/.machdive/session.json</code>, or an out-of-band <code>admin</code> token (<code>MACHDIVE_ADMIN_TOKEN</code> — never stored on disk). Tokens stay in memory only.</p>
       <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
       <div id="authErr" class="auth-err"></div>
@@ -68,7 +68,7 @@
   <header>
     <div class="brand">
       <div id="statusDot" class="dot warn"></div>
-      <span>MACHDIVE v3.2.2 SENTINEL VELOCITY</span>
+      <span>MACHDIVE v3.2.3 SENTINEL VELOCITY</span>
       <span id="backendTag" style="font-size:12px;color:#64748b;font-weight:500;">awaiting token...</span>
     </div>
     <div class="controls">
@@ -154,7 +154,7 @@
 
     let authToken = "";
     let authRole = "";
-    let paused = false, hudEnabled = false, wsFrames = 0, lastBbox = null, sw = 1920, sh = 1080;
+    let paused = false, hudEnabled = false, wsFrames = 0, lastBbox = null, lastPrivacyHealthy = true, sw = 1920, sh = 1080;
     let ws = null, voiceWs = null, reconnectDelayMs = 1000, reconnectTimer = null, statusTimer = null;
     let ttsEnabled = true, micActive = false, recognition = null, micStream = null, audioCtx = null, meterRaf = null;
     let providerActive = false, providerPc = null, providerDc = null, providerWs = null, providerPlayCtx = null, providerPlayTime = 0;
@@ -542,11 +542,18 @@
                 return;
               }
               if (m.privacy_healthy === false) {
+                lastPrivacyHealthy = false;
+                const canvas = document.getElementById("liveCanvas");
+                if (canvas) {
+                  const ctx = canvas.getContext("2d");
+                  if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+                }
                 badge.className = "badge disconnected";
                 badge.textContent = `PRIVACY FAIL-CLOSED • ${m.frame_missing_reason || "suppressed"}`;
                 return;
               }
               if (m.motion) {
+                lastPrivacyHealthy = true;
                 lastBbox = m.motion.dirty_bbox;
                 const age = m.frame_age_ms ?? 0;
                 const stale = Boolean(m.stale);
@@ -562,6 +569,7 @@
               }
             } catch {}
           } else {
+            if (!lastPrivacyHealthy) return;
             wsFrames++;
             const bmp = await createImageBitmap(ev.data);
             const canvas = document.getElementById("liveCanvas");
@@ -780,11 +788,16 @@
       } catch {}
     }
 
-    async function callVoiceTool(name, args) {
+    async function callVoiceTool(name, args, callId) {
+      const payload = { name, arguments: args || {} };
+      if (callId) {
+        payload.call_id = callId;
+        payload.idempotency_key = callId;
+      }
       const res = await fetch("/voice/tool-call", {
         method: "POST",
         headers: voiceAuthHeaders(),
-        body: JSON.stringify({ name, arguments: args || {} })
+        body: JSON.stringify(payload)
       });
       return await res.json();
     }
@@ -852,7 +865,7 @@
           } else if (msg.type === "response.function_call_arguments.done") {
             let args = {};
             try { args = JSON.parse(msg.arguments || "{}"); } catch {}
-            const out = await callVoiceTool(msg.name, args);
+            const out = await callVoiceTool(msg.name, args, msg.call_id);
             providerDc.send(JSON.stringify({
               type: "conversation.item.create",
               item: { type: "function_call_output", call_id: msg.call_id, output: JSON.stringify(out) }
@@ -908,7 +921,7 @@
           if (d.toolCall?.functionCalls) {
             const functionResponses = [];
             for (const fc of d.toolCall.functionCalls) {
-              const out = await callVoiceTool(fc.name, fc.args || {});
+              const out = await callVoiceTool(fc.name, fc.args || {}, fc.id);
               functionResponses.push({ id: fc.id, name: fc.name, response: out });
             }
             providerWs.send(JSON.stringify({ toolResponse: { functionResponses } }));
@@ -939,6 +952,12 @@
             if (m.type === "voice_hello") {
               (m.recent_turns || []).forEach(appendConvTurn);
               const bh = m.status?.bridge_health;
+              const bhEl = document.getElementById("bridgeHealthLine");
+              if (bhEl && bh) {
+                bhEl.textContent = `bridge: ${bh.provider || "?"} | ${bh.degraded ? "DEGRADED" : "OK"} | tools_fail=${bh.tools?.failed || 0} | tr_fail=${bh.transcript?.failed || 0}`;
+              }
+            } else if (m.type === "bridge_health") {
+              const bh = m.bridge_health;
               const bhEl = document.getElementById("bridgeHealthLine");
               if (bhEl && bh) {
                 bhEl.textContent = `bridge: ${bh.provider || "?"} | ${bh.degraded ? "DEGRADED" : "OK"} | tools_fail=${bh.tools?.failed || 0} | tr_fail=${bh.transcript?.failed || 0}`;

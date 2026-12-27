@@ -1,4 +1,4 @@
-# MachDive v3.2.2 ("Sentinel Velocity") MCP Tools Reference (12 Tools)
+# MachDive v3.2.3 ("Sentinel Velocity") MCP Tools Reference (12 Tools)
 
 All 12 tools are exposed identically over `stdio` (`machdive mcp`) and Streamable HTTP (`POST /mcp`).
 

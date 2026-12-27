@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         env:
           MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
-        run: python -m unittest tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py -v
+        run: python -m unittest tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py -v
 
   python-and-integrity:
     strategy:

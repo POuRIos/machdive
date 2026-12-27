@@ -55,6 +55,8 @@ pub struct ActionTransactionRecord {
     pub tx_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
     pub role_scope: String,
     pub operation: String,
     pub state: ActionTxLifecycle,
@@ -77,7 +79,8 @@ pub struct ActionTransactionRecord {
 pub enum BeginOutcome {
     Started(String),
     InFlight(String),
-    Completed(ActionTransactionRecord),
+    Completed(Box<ActionTransactionRecord>),
+    Conflict(String),
 }
 
 struct StoreInner {
@@ -156,7 +159,18 @@ impl IdempotencyStore {
                 .iter()
                 .filter(|(_, r)| r.state.is_terminal())
                 .min_by_key(|(_, r)| r.updated_at_ms)
-                .map(|(id, _)| id.clone());
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    // Safety valve: evict abandoned non-terminal entries older than 2x TTL
+                    // so leaked callers cannot bypass max_entries.
+                    let stale_cutoff = ttl.saturating_mul(2);
+                    inner
+                        .by_tx_id
+                        .iter()
+                        .filter(|(_, r)| now.saturating_sub(r.updated_at_ms) >= stale_cutoff)
+                        .min_by_key(|(_, r)| r.updated_at_ms)
+                        .map(|(id, _)| id.clone())
+                });
             let Some(id) = oldest else {
                 break;
             };
@@ -172,12 +186,15 @@ impl IdempotencyStore {
     }
 
     /// Registers a new transaction (or returns the existing in-flight/completed record if deduplicated).
+    /// Returns `BeginOutcome::Conflict(existing_tx_id)` if the same `(role_scope, idempotency_key)`
+    /// is reused with a different `request_hash`.
     pub fn try_begin(
         &self,
         role_scope: &str,
         idempotency_key: Option<&str>,
         tx_id: String,
         operation: &str,
+        request_hash: Option<&str>,
     ) -> BeginOutcome {
         let now = now_ms();
         let mut inner = self.inner.lock();
@@ -187,10 +204,16 @@ impl IdempotencyStore {
             let sk = scoped_key(role_scope, key);
             if let Some(existing_tx_id) = inner.by_key.get(&sk).cloned() {
                 if let Some(rec) = inner.by_tx_id.get_mut(&existing_tx_id) {
+                    if let (Some(prev_h), Some(cur_h)) = (rec.request_hash.as_deref(), request_hash)
+                    {
+                        if prev_h != cur_h {
+                            return BeginOutcome::Conflict(existing_tx_id);
+                        }
+                    }
                     rec.duplicate_hits = rec.duplicate_hits.saturating_add(1);
                     rec.updated_at_ms = now;
                     return if rec.state.is_terminal() {
-                        BeginOutcome::Completed(rec.clone())
+                        BeginOutcome::Completed(Box::new(rec.clone()))
                     } else {
                         BeginOutcome::InFlight(existing_tx_id)
                     };
@@ -202,6 +225,7 @@ impl IdempotencyStore {
         let rec = ActionTransactionRecord {
             tx_id: tx_id.clone(),
             idempotency_key: idempotency_key.map(ToOwned::to_owned),
+            request_hash: request_hash.map(ToOwned::to_owned),
             role_scope: role_scope.to_string(),
             operation: operation.to_string(),
             state: ActionTxLifecycle::Prepared,
@@ -217,6 +241,20 @@ impl IdempotencyStore {
         };
         inner.by_tx_id.insert(tx_id.clone(), rec);
         BeginOutcome::Started(tx_id)
+    }
+
+    /// Transitions a non-terminal transaction to `Failed` when aborted or cancelled before completion.
+    pub fn abort_if_non_terminal(&self, tx_id: &str, http_status: u16, error: &str) {
+        let mut inner = self.inner.lock();
+        if let Some(rec) = inner.by_tx_id.get_mut(tx_id) {
+            if !rec.state.is_terminal() {
+                rec.state = ActionTxLifecycle::Failed;
+                rec.action_executed = false;
+                rec.http_status = http_status;
+                rec.error = Some(error.to_string());
+                rec.updated_at_ms = now_ms();
+            }
+        }
     }
 
     /// Transitions a transaction to `Executing` immediately before running mutating steps.
@@ -299,6 +337,7 @@ impl IdempotencyStore {
         let rec = ActionTransactionRecord {
             tx_id: wal_tx_id.to_string(),
             idempotency_key: Some(key.to_string()),
+            request_hash: None,
             role_scope: role_scope.to_string(),
             operation: "recovered_wal_tx".to_string(),
             state,
@@ -341,11 +380,33 @@ mod tests {
     #[test]
     fn deduplicates_replays_and_preserves_finalization_failed() {
         let store = IdempotencyStore::new(64, 60_000);
-        let b1 = store.try_begin("operator", Some("call-1"), "tx-1".into(), "act_batch");
+        let b1 = store.try_begin(
+            "operator",
+            Some("call-1"),
+            "tx-1".into(),
+            "act_batch",
+            Some("hash-a"),
+        );
         assert!(matches!(b1, BeginOutcome::Started(ref id) if id == "tx-1"));
 
+        // Mismatched payload hash with same key returns Conflict without touching duplicate_hits.
+        let bc = store.try_begin(
+            "operator",
+            Some("call-1"),
+            "tx-x".into(),
+            "act_batch",
+            Some("hash-b"),
+        );
+        assert!(matches!(bc, BeginOutcome::Conflict(ref id) if id == "tx-1"));
+
         // Concurrent replay sees InFlight
-        let b2 = store.try_begin("operator", Some("call-1"), "tx-2".into(), "act_batch");
+        let b2 = store.try_begin(
+            "operator",
+            Some("call-1"),
+            "tx-2".into(),
+            "act_batch",
+            Some("hash-a"),
+        );
         assert!(matches!(b2, BeginOutcome::InFlight(ref id) if id == "tx-1"));
 
         store.mark_executing("tx-1", Some("wal-1"));
@@ -360,7 +421,13 @@ mod tests {
             Some("disk full on finalize".into()),
         );
 
-        let b3 = store.try_begin("operator", Some("call-1"), "tx-3".into(), "act_batch");
+        let b3 = store.try_begin(
+            "operator",
+            Some("call-1"),
+            "tx-3".into(),
+            "act_batch",
+            Some("hash-a"),
+        );
         match b3 {
             BeginOutcome::Completed(rec) => {
                 assert_eq!(rec.tx_id, "tx-1");
@@ -371,6 +438,68 @@ mod tests {
             }
             other => panic!("Expected Completed replay, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn abort_if_non_terminal_clears_inflight_and_evicts_stale_entries() {
+        let store = IdempotencyStore::new(32, 1_000);
+        let b = store.try_begin(
+            "operator",
+            Some("abort-key"),
+            "tx-abort".into(),
+            "act_batch",
+            Some("h1"),
+        );
+        assert!(matches!(b, BeginOutcome::Started(_)));
+        store.abort_if_non_terminal("tx-abort", 503, "cancelled");
+        let rec = store.get_by_tx_id("tx-abort").unwrap();
+        assert_eq!(rec.state, ActionTxLifecycle::Failed);
+        assert_eq!(rec.http_status, 503);
+        assert!(!rec.action_executed);
+
+        // Calling abort on a terminal record must NOT overwrite it.
+        store.complete(
+            "tx-abort",
+            ActionTxLifecycle::Committed,
+            true,
+            1,
+            None,
+            200,
+            None,
+            None,
+        );
+        store.abort_if_non_terminal("tx-abort", 500, "should not apply");
+        let rec2 = store.get_by_tx_id("tx-abort").unwrap();
+        assert_eq!(rec2.state, ActionTxLifecycle::Committed);
+        assert!(rec2.action_executed);
+
+        // Verify stale non-terminal entries older than 2x TTL can be evicted at capacity.
+        let mut inner = store.inner.lock();
+        for i in 0..32 {
+            let tid = format!("tx-stale-{i}");
+            inner.by_tx_id.insert(
+                tid.clone(),
+                ActionTransactionRecord {
+                    tx_id: tid,
+                    idempotency_key: None,
+                    request_hash: None,
+                    role_scope: "operator".into(),
+                    operation: "stuck".into(),
+                    state: ActionTxLifecycle::Executing,
+                    action_executed: false,
+                    executed_steps: 0,
+                    wal_tx_id: None,
+                    http_status: 0,
+                    result: None,
+                    error: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    duplicate_hits: 0,
+                },
+            );
+        }
+        IdempotencyStore::prune_locked(&mut inner, 10_000);
+        assert!(inner.by_tx_id.len() < 32);
     }
 
     #[test]

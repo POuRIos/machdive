@@ -103,6 +103,30 @@ fn reject_unknown_keys(
     Ok(())
 }
 
+struct VoiceTxGuard<'a> {
+    state: &'a AppState,
+    tx_id: String,
+    waiter_key: String,
+}
+
+impl<'a> Drop for VoiceTxGuard<'a> {
+    fn drop(&mut self) {
+        self.state.idempotency.abort_if_non_terminal(
+            &self.tx_id,
+            503,
+            "Voice tool transaction aborted before completion",
+        );
+        if let Some(notify) = self
+            .state
+            .idempotency_waiters
+            .lock()
+            .remove(&self.waiter_key)
+        {
+            notify.notify_waiters();
+        }
+    }
+}
+
 /// Executes a validated tool call emitted by a real-time voice provider (OpenAI Realtime GA
 /// or Gemini Live). Never trusts model parameters, strips `allow_destructive`, caps authority
 /// at `Role::Operator`, deduplicates replays via `idempotency_key`, and routes destructive or
@@ -130,10 +154,17 @@ pub async fn execute_voice_tool_call_with_id(
         "machdive_act" | "machdive_interact" | "machdive_hud" | "machdive_safety"
     );
     let mut tracked_tx_id: Option<String> = None;
-    let mut waiter_guard_key: Option<String> = None;
+    let mut _voice_tx_guard: Option<VoiceTxGuard<'_>> = None;
     if is_stateful {
         if let Some(ref key) = idem_key {
             let scoped_wait = format!("{}:vtool:{key}", eff_role.as_str());
+            let req_hash = machdive_core::security::sha256_hex(
+                format!(
+                    "{tool_name}:{}",
+                    serde_json::to_string(&args).unwrap_or_default()
+                )
+                .as_bytes(),
+            );
             let proposed = format!(
                 "vtc-{}-{}",
                 std::process::id(),
@@ -144,6 +175,7 @@ pub async fn execute_voice_tool_call_with_id(
                 Some(&format!("vtool:{key}")),
                 proposed,
                 tool_name,
+                Some(&req_hash),
             ) {
                 BeginOutcome::Started(id) => {
                     state
@@ -151,8 +183,20 @@ pub async fn execute_voice_tool_call_with_id(
                         .lock()
                         .entry(scoped_wait.clone())
                         .or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
-                    tracked_tx_id = Some(id);
-                    waiter_guard_key = Some(scoped_wait);
+                    tracked_tx_id = Some(id.clone());
+                    _voice_tx_guard = Some(VoiceTxGuard {
+                        state,
+                        tx_id: id,
+                        waiter_key: scoped_wait,
+                    });
+                }
+                BeginOutcome::Conflict(existing_id) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Idempotency key payload mismatch with existing tx_id={existing_id}"
+                        ),
+                    ));
                 }
                 BeginOutcome::Completed(rec) => {
                     if let Some(mut val) = rec.result {
@@ -282,7 +326,15 @@ pub async fn execute_voice_tool_call_with_id(
                 .await
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
             let include_image = args["include_image"].as_bool().unwrap_or(false);
-            let mut req: ObserveRequest = serde_json::from_value(args).unwrap_or_default();
+            if let Some(obj) = args.as_object_mut() {
+                obj.remove("include_image");
+            }
+            let mut req: ObserveRequest = serde_json::from_value(args).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid observe args: {e}"),
+                )
+            })?;
             // Avoid redundant JPEG+base64 encoding when callers only read telemetry fields.
             if !include_image {
                 req.mode = ObserveMode::TelemetryOnly;
@@ -466,6 +518,7 @@ pub async fn execute_voice_tool_call_with_id(
                             (StatusCode::SERVICE_UNAVAILABLE, m)
                         }
                         ActValidationError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+                    ActValidationError::Conflict(m) => (StatusCode::CONFLICT, m),
                         ActValidationError::AuditFinalizationFailed {
                             tx_id,
                             wal_tx_id,
@@ -559,12 +612,6 @@ pub async fn execute_voice_tool_call_with_id(
             }
         }
     }
-    if let Some(wk) = waiter_guard_key {
-        if let Some(notify) = state.idempotency_waiters.lock().remove(&wk) {
-            notify.notify_waiters();
-        }
-    }
-
     exec_res
 }
 
@@ -859,6 +906,9 @@ pub async fn interact_internal(
                     }
                     Err(ActValidationError::BadRequest(e)) => {
                         return Err((StatusCode::BAD_REQUEST, e));
+                    }
+                    Err(ActValidationError::Conflict(e)) => {
+                        return Err((StatusCode::CONFLICT, e));
                     }
                     Err(ActValidationError::AuditFinalizationFailed {
                         tx_id,

@@ -14,20 +14,40 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 
-fn serve_router_over_stream<S>(stream: S, app: Router)
-where
+const MAX_IPC_CONNECTIONS: usize = 64;
+
+fn serve_router_over_stream<S>(
+    stream: S,
+    app: Router,
+    shutdown_notify: Arc<Notify>,
+    conn_sem: Arc<Semaphore>,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let Ok(permit) = conn_sem.try_acquire_owned() else {
+        return;
+    };
     tokio::spawn(async move {
+        let _permit = permit;
         let svc = app.map_request(|req: Request<Incoming>| req.map(Body::new));
         let hyper_svc = TowerToHyperService::new(svc);
-        let _ = hyper::server::conn::http1::Builder::new()
+        let conn = hyper::server::conn::http1::Builder::new()
             .keep_alive(true)
-            .serve_connection(TokioIo::new(stream), hyper_svc)
-            .await;
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(10))
+            .serve_connection(TokioIo::new(stream), hyper_svc);
+        tokio::pin!(conn);
+        tokio::select! {
+            _ = conn.as_mut() => {}
+            _ = shutdown_notify.notified() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
+            }
+        }
     });
 }
 
@@ -131,6 +151,7 @@ pub fn spawn_local_ipc_server(
     let raw_sd_ptr = psd.0 as usize;
 
     let pipe_ret = pipe_name.clone();
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     tokio::spawn(async move {
         let _keep_sd = sd_guard;
         let mut server = first_server;
@@ -144,16 +165,30 @@ pub fn spawn_local_ipc_server(
                     let connected = server;
                     // Create the next listening instance BEFORE spawning the handler so
                     // concurrent clients do not hit ERROR_PIPE_BUSY.
-                    let next_psd = windows::Win32::Security::PSECURITY_DESCRIPTOR(raw_sd_ptr as *mut _);
-                    match create_owner_pipe(&pipe_name, false, next_psd) {
-                        Ok(next_srv) => {
-                            server = next_srv;
-                            serve_router_over_stream(connected, app.clone());
+                    let mut next_server = None;
+                    for _attempt in 0..5 {
+                        let next_psd =
+                            windows::Win32::Security::PSECURITY_DESCRIPTOR(raw_sd_ptr as *mut _);
+                        match create_owner_pipe(&pipe_name, false, next_psd) {
+                            Ok(next_srv) => {
+                                next_server = Some(next_srv);
+                                break;
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
                         }
-                        Err(_) => {
-                            serve_router_over_stream(connected, app.clone());
-                            break;
-                        }
+                    }
+                    serve_router_over_stream(
+                        connected,
+                        app.clone(),
+                        shutdown_notify.clone(),
+                        conn_sem.clone(),
+                    );
+                    if let Some(next_srv) = next_server {
+                        server = next_srv;
+                    } else {
+                        break;
                     }
                 }
             }
@@ -173,6 +208,11 @@ pub fn spawn_local_ipc_server(
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
+    if machdive_core::security::restrict_owner_only(&dir, true).is_err()
+        || machdive_core::security::verify_owner_only_acl(&dir).is_err()
+    {
+        return None;
+    }
     let path = dir.join(format!("machdive-{port}.sock"));
     if path.symlink_metadata().is_ok() {
         if machdive_core::security::is_reparse_or_symlink(&path) {
@@ -190,13 +230,19 @@ pub fn spawn_local_ipc_server(
     }
 
     let path_str = path.to_string_lossy().to_string();
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = shutdown_notify.notified() => break,
                 res = listener.accept() => {
                     match res {
-                        Ok((stream, _)) => serve_router_over_stream(stream, app.clone()),
+                        Ok((stream, _)) => serve_router_over_stream(
+                            stream,
+                            app.clone(),
+                            shutdown_notify.clone(),
+                            conn_sem.clone(),
+                        ),
                         Err(_) => break,
                     }
                 }

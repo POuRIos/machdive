@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.2."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.3."""
 
 from __future__ import annotations
 
@@ -24,6 +24,11 @@ class _LocalIpcUnavailable(OSError):
     """Raised when the local owner-only IPC endpoint does not exist (triggers TCP fallback)."""
 
 
+def _validate_http_token(value: str, label: str) -> None:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Forbidden control character in HTTP {label}")
+
+
 class _LocalIpcHttpConn:
     """Persistent pure-stdlib HTTP/1.1 keep-alive connection over Windows Named Pipe or AF_UNIX."""
 
@@ -34,6 +39,7 @@ class _LocalIpcHttpConn:
         self._buf = bytearray()
         self._closed = False
         self._handle: Any = None
+        self._event: Any = None
         self._sock: Optional[socket.socket] = None
         self._k32: Any = None
         if os.name == "nt":
@@ -42,7 +48,17 @@ class _LocalIpcHttpConn:
             self._connect_unix_sock(timeout)
 
     def _connect_win_pipe(self, timeout: float) -> None:
-        k32 = ctypes.windll.kernel32
+        class _OVERLAPPED(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_size_t),
+                ("InternalHigh", ctypes.c_size_t),
+                ("Offset", ctypes.c_uint32),
+                ("OffsetHigh", ctypes.c_uint32),
+                ("hEvent", ctypes.c_void_p),
+            ]
+
+        self._overlapped_cls = _OVERLAPPED
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateFileW.restype = ctypes.c_void_p
         k32.CreateFileW.argtypes = [
             ctypes.c_wchar_p,
@@ -53,6 +69,11 @@ class _LocalIpcHttpConn:
             ctypes.c_uint32,
             ctypes.c_void_p,
         ]
+        k32.CreateEventW.restype = ctypes.c_void_p
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+        k32.ResetEvent.restype = ctypes.c_int
+        k32.ResetEvent.argtypes = [ctypes.c_void_p]
+        k32.ReadFile.restype = ctypes.c_int
         k32.ReadFile.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -60,6 +81,7 @@ class _LocalIpcHttpConn:
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_void_p,
         ]
+        k32.WriteFile.restype = ctypes.c_int
         k32.WriteFile.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -67,22 +89,49 @@ class _LocalIpcHttpConn:
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_void_p,
         ]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.GetOverlappedResult.restype = ctypes.c_int
+        k32.GetOverlappedResult.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+        ]
+        k32.CancelIoEx.restype = ctypes.c_int
+        k32.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.WaitNamedPipeW.restype = ctypes.c_int
         k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
         self._k32 = k32
 
         generic_rw = 0xC0000000
         open_existing = 3
+        file_flag_overlapped = 0x40000000
         invalid = ctypes.c_void_p(-1).value
         error_file_not_found = 2
         error_pipe_busy = 231
         deadline = time.monotonic() + max(0.5, min(timeout, 5.0))
         while True:
-            handle = k32.CreateFileW(self.ipc_path, generic_rw, 0, None, open_existing, 0, None)
+            handle = k32.CreateFileW(
+                self.ipc_path,
+                generic_rw,
+                0,
+                None,
+                open_existing,
+                file_flag_overlapped,
+                None,
+            )
             if handle and handle != invalid:
+                ev = k32.CreateEventW(None, 1, 0, None)
+                if not ev:
+                    k32.CloseHandle(ctypes.c_void_p(handle))
+                    raise OSError(f"CreateEventW failed: WinError {ctypes.get_last_error()}")
                 self._handle = handle
+                self._event = ev
                 return
-            err = ctypes.GetLastError()
+            err = ctypes.get_last_error()
             if err == error_file_not_found:
                 raise _LocalIpcUnavailable(f"Named pipe not found: {self.ipc_path}")
             if err == error_pipe_busy and time.monotonic() < deadline:
@@ -102,65 +151,129 @@ class _LocalIpcHttpConn:
             raise _LocalIpcUnavailable(f"Unix socket connect failed: {exc}") from exc
         self._sock = sock
 
-    def _write_all(self, data: bytes) -> None:
+    def _write_all(self, data: bytes, timeout: Optional[float] = None) -> None:
         if self._closed:
             raise ConnectionError("IPC connection closed")
+        eff_timeout = self.timeout if timeout is None else max(0.05, timeout)
         if self._k32 is not None:
             view = memoryview(data)
             sent = 0
             nwrit = ctypes.c_uint32(0)
             total = len(data)
+            timeout_ms = max(50, int(eff_timeout * 1000))
             while sent < total:
                 chunk = bytes(view[sent:])
+                self._k32.ResetEvent(ctypes.c_void_p(self._event))
+                ov = self._overlapped_cls(hEvent=self._event)
                 ok = self._k32.WriteFile(
                     ctypes.c_void_p(self._handle),
                     chunk,
                     len(chunk),
                     ctypes.byref(nwrit),
-                    None,
+                    ctypes.byref(ov),
                 )
-                if not ok or nwrit.value == 0:
-                    raise ConnectionError(f"Pipe write failed: WinError {ctypes.GetLastError()}")
+                if not ok:
+                    err = ctypes.get_last_error()
+                    if err == 997:  # ERROR_IO_PENDING
+                        wait_rc = int(
+                            self._k32.WaitForSingleObject(ctypes.c_void_p(self._event), timeout_ms)
+                        )
+                        if wait_rc == 258:  # WAIT_TIMEOUT
+                            self._k32.CancelIoEx(ctypes.c_void_p(self._handle), ctypes.byref(ov))
+                            self._k32.GetOverlappedResult(
+                                ctypes.c_void_p(self._handle),
+                                ctypes.byref(ov),
+                                ctypes.byref(nwrit),
+                                1,
+                            )
+                            raise TimeoutError("Named pipe write timed out")
+                        if not self._k32.GetOverlappedResult(
+                            ctypes.c_void_p(self._handle),
+                            ctypes.byref(ov),
+                            ctypes.byref(nwrit),
+                            0,
+                        ):
+                            raise ConnectionError(
+                                f"Pipe write completion failed: WinError {ctypes.get_last_error()}"
+                            )
+                    else:
+                        raise ConnectionError(f"Pipe write failed: WinError {err}")
+                if nwrit.value == 0:
+                    raise ConnectionError("Pipe write transferred 0 bytes")
                 sent += nwrit.value
         elif self._sock is not None:
+            self._sock.settimeout(eff_timeout)
             self._sock.sendall(data)
 
-    def _read_some(self, n: int = 65536) -> bytes:
+    def _read_some(self, n: int = 65536, timeout: Optional[float] = None) -> bytes:
         if self._closed:
             return b""
+        eff_timeout = self.timeout if timeout is None else max(0.05, timeout)
         if self._k32 is not None:
             buf = ctypes.create_string_buffer(n)
             nread = ctypes.c_uint32(0)
+            timeout_ms = max(50, int(eff_timeout * 1000))
+            self._k32.ResetEvent(ctypes.c_void_p(self._event))
+            ov = self._overlapped_cls(hEvent=self._event)
             ok = self._k32.ReadFile(
                 ctypes.c_void_p(self._handle),
                 buf,
                 n,
                 ctypes.byref(nread),
-                None,
+                ctypes.byref(ov),
             )
-            if not ok or nread.value == 0:
+            if not ok:
+                err = ctypes.get_last_error()
+                if err == 997:  # ERROR_IO_PENDING
+                    wait_rc = int(
+                        self._k32.WaitForSingleObject(ctypes.c_void_p(self._event), timeout_ms)
+                    )
+                    if wait_rc == 258:  # WAIT_TIMEOUT
+                        self._k32.CancelIoEx(ctypes.c_void_p(self._handle), ctypes.byref(ov))
+                        self._k32.GetOverlappedResult(
+                            ctypes.c_void_p(self._handle),
+                            ctypes.byref(ov),
+                            ctypes.byref(nread),
+                            1,
+                        )
+                        raise TimeoutError("Named pipe read timed out")
+                    if not self._k32.GetOverlappedResult(
+                        ctypes.c_void_p(self._handle),
+                        ctypes.byref(ov),
+                        ctypes.byref(nread),
+                        0,
+                    ):
+                        return b""
+                else:
+                    return b""
+            if nread.value == 0:
                 return b""
             return buf.raw[: nread.value]
         if self._sock is not None:
+            self._sock.settimeout(eff_timeout)
             return self._sock.recv(n)
         return b""
 
-    def _read_until(self, sep: bytes) -> bytes:
+    def _read_until(self, sep: bytes, timeout: Optional[float] = None, max_bytes: int = 0) -> bytes:
         while True:
             idx = self._buf.find(sep)
             if idx != -1:
                 end = idx + len(sep)
+                if max_bytes and end > max_bytes:
+                    raise ConnectionError("IPC HTTP header exceeds limit")
                 out = bytes(self._buf[:end])
                 del self._buf[:end]
                 return out
-            chunk = self._read_some(65536)
+            if max_bytes and len(self._buf) > max_bytes:
+                raise ConnectionError("IPC HTTP header exceeds limit")
+            chunk = self._read_some(65536, timeout=timeout)
             if not chunk:
                 raise ConnectionError("EOF reading IPC HTTP header")
             self._buf.extend(chunk)
 
-    def _read_exact(self, n: int) -> bytes:
+    def _read_exact(self, n: int, timeout: Optional[float] = None) -> bytes:
         while len(self._buf) < n:
-            chunk = self._read_some(max(65536, n - len(self._buf)))
+            chunk = self._read_some(max(65536, n - len(self._buf)), timeout=timeout)
             if not chunk:
                 raise ConnectionError("EOF reading IPC HTTP body")
             self._buf.extend(chunk)
@@ -168,19 +281,23 @@ class _LocalIpcHttpConn:
         del self._buf[:n]
         return out
 
-    def _read_line(self) -> bytes:
-        return self._read_until(b"\n")
+    def _read_line(self, timeout: Optional[float] = None) -> bytes:
+        return self._read_until(b"\n", timeout=timeout)
 
-    def _read_chunked(self) -> bytes:
+    def _read_chunked(self, timeout: Optional[float] = None) -> bytes:
         parts: List[bytes] = []
         while True:
-            line = self._read_line()
+            line = self._read_line(timeout=timeout)
             size = int(line.split(b";", 1)[0].strip(), 16)
             if size == 0:
-                self._read_line()
+                # Drain optional trailer lines until the terminating empty line.
+                while True:
+                    trailer = self._read_line(timeout=timeout)
+                    if trailer in (b"\r\n", b"\n"):
+                        break
                 break
-            parts.append(self._read_exact(size))
-            self._read_exact(2)
+            parts.append(self._read_exact(size, timeout=timeout))
+            self._read_exact(2, timeout=timeout)
         return b"".join(parts)
 
     def request(
@@ -189,9 +306,15 @@ class _LocalIpcHttpConn:
         path: str,
         body: Optional[bytes],
         headers: Dict[str, str],
+        timeout: Optional[float] = None,
     ) -> Tuple[int, Dict[str, str], bytes, bool]:
+        _validate_http_token(method, "method")
+        _validate_http_token(path, "path")
+        eff_timeout = self.timeout if timeout is None else max(0.05, timeout)
         lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{self.port}"]
         for k, v in headers.items():
+            _validate_http_token(k, "header name")
+            _validate_http_token(str(v), "header value")
             if k.lower() == "host":
                 continue
             lines.append(f"{k}: {v}")
@@ -200,9 +323,11 @@ class _LocalIpcHttpConn:
         raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         if body:
             raw_req += body
-        self._write_all(raw_req)
+        self._write_all(raw_req, timeout=eff_timeout)
 
-        header_block = self._read_until(b"\r\n\r\n").decode("latin-1")
+        header_block = self._read_until(b"\r\n\r\n", timeout=eff_timeout, max_bytes=65536).decode(
+            "latin-1"
+        )
         h_lines = header_block.split("\r\n")
         status_parts = h_lines[0].split(" ", 2)
         status = int(status_parts[1]) if len(status_parts) >= 2 else 500
@@ -212,16 +337,18 @@ class _LocalIpcHttpConn:
                 k, v = hl.split(":", 1)
                 resp_headers[k.strip().lower()] = v.strip()
 
-        if resp_headers.get("transfer-encoding", "").lower() == "chunked":
-            raw_body = self._read_chunked()
+        if method.upper() == "HEAD" or status in (204, 304):
+            raw_body = b""
+        elif "chunked" in resp_headers.get("transfer-encoding", "").lower():
+            raw_body = self._read_chunked(timeout=eff_timeout)
         elif "content-length" in resp_headers:
             cl = int(resp_headers["content-length"])
-            raw_body = self._read_exact(cl) if cl > 0 else b""
+            raw_body = self._read_exact(cl, timeout=eff_timeout) if cl > 0 else b""
         else:
             chunks: List[bytes] = [bytes(self._buf)]
             self._buf.clear()
             while True:
-                c = self._read_some(65536)
+                c = self._read_some(65536, timeout=eff_timeout)
                 if not c:
                     break
                 chunks.append(c)
@@ -236,12 +363,19 @@ class _LocalIpcHttpConn:
         if self._closed:
             return
         self._closed = True
-        if self._k32 is not None and self._handle:
-            try:
-                self._k32.CloseHandle(ctypes.c_void_p(self._handle))
-            except Exception:
-                pass
-            self._handle = None
+        if self._k32 is not None:
+            if self._event:
+                try:
+                    self._k32.CloseHandle(ctypes.c_void_p(self._event))
+                except Exception:
+                    pass
+                self._event = None
+            if self._handle:
+                try:
+                    self._k32.CloseHandle(ctypes.c_void_p(self._handle))
+                except Exception:
+                    pass
+                self._handle = None
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -296,7 +430,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.2 (Sentinel Velocity).
+    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.3 (Sentinel Velocity).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
@@ -607,7 +741,9 @@ class MachDiveClient:
                 ipc_keep = False
                 try:
                     ipc = self._checkout_ipc_conn(timeout=timeout)
-                    status, resp_headers, raw, ipc_keep = ipc.request(method, path, body=body, headers=headers)
+                    status, resp_headers, raw, ipc_keep = ipc.request(
+                        method, path, body=body, headers=headers, timeout=timeout
+                    )
                     retry_hdr = resp_headers.get("retry-after")
                     if status == 401 and not refreshed and self.role != "admin" and token_override is None:
                         refreshed = True
@@ -925,7 +1061,7 @@ class MachDiveClient:
         return self._request("GET", "/windows")
 
     def elements(self, app: Optional[str] = None) -> Dict[str, Any]:
-        q = f"?app={app}" if app else ""
+        q = f"?{urlencode({'app': app})}" if app else ""
         return self._request("GET", f"/elements{q}")
 
     def hud(self, action: str, **kwargs: Any) -> Dict[str, Any]:
@@ -1166,7 +1302,10 @@ class AsyncMachDiveClient:
             size_str = size_line.split(b";", 1)[0].strip()
             size = int(size_str, 16)
             if size == 0:
-                await reader.readline()
+                while True:
+                    trailer = await reader.readline()
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
                 break
             chunks.append(await reader.readexactly(size))
             await reader.readexactly(2)
@@ -1195,9 +1334,12 @@ class AsyncMachDiveClient:
         if not token:
             raise MachDiveError(f"Missing bearer token for role='{self._sync.role}'")
 
+        _validate_http_token(method, "method")
+        _validate_http_token(path, "path")
         body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
 
         async def _do_once(use_tok: str) -> tuple[int, Dict[str, str], bytes]:
+            _validate_http_token(use_tok, "authorization token")
             reader, writer, port = await self._acquire()
             keep = False
             try:
@@ -1220,8 +1362,12 @@ class AsyncMachDiveClient:
                 parts = status_line.decode("ascii", "replace").strip().split(" ", 2)
                 status = int(parts[1]) if len(parts) >= 2 else 500
                 resp_headers: Dict[str, str] = {}
+                header_bytes = len(status_line)
                 while True:
                     line = await reader.readline()
+                    header_bytes += len(line)
+                    if header_bytes > 65536:
+                        raise MachDiveError(f"Response headers exceeded 64 KB on {path}")
                     if not line or line in (b"\r\n", b"\n"):
                         break
                     decoded = line.decode("latin-1").strip()
@@ -1229,7 +1375,9 @@ class AsyncMachDiveClient:
                         k, v = decoded.split(":", 1)
                         resp_headers[k.strip().lower()] = v.strip()
 
-                if resp_headers.get("transfer-encoding", "").lower() == "chunked":
+                if method.upper() == "HEAD" or status in (204, 304):
+                    raw_body = b""
+                elif "chunked" in resp_headers.get("transfer-encoding", "").lower():
                     raw_body = await self._read_chunked(reader)
                 elif "content-length" in resp_headers:
                     cl = int(resp_headers["content-length"])
@@ -1239,7 +1387,15 @@ class AsyncMachDiveClient:
                     keep = False
 
                 conn_hdr = resp_headers.get("connection", "").lower()
-                keep = "close" not in conn_hdr and status < 500 and "content-length" in resp_headers
+                keep = (
+                    "close" not in conn_hdr
+                    and status < 500
+                    and (
+                        "content-length" in resp_headers
+                        or "chunked" in resp_headers.get("transfer-encoding", "").lower()
+                        or status in (204, 304)
+                    )
+                )
                 return status, resp_headers, raw_body
             finally:
                 self._release(reader, writer, keep)

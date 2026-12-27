@@ -1,4 +1,4 @@
-"""OpenAI Realtime GA bidirectional audio & live-vision bridge for MachDive v3.2.2.
+"""OpenAI Realtime GA bidirectional audio & live-vision bridge for MachDive v3.2.3.
 
 Protocol summary (GA — no legacy `OpenAI-Beta` header):
 - Endpoint: `wss://api.openai.com/v1/realtime?model=gpt-realtime`
@@ -198,10 +198,10 @@ class OpenAIRealtimeBridge:
 
         async def local_video_reader() -> None:
             delay = 1.0
-            local_ws_url = self.client.ws_live_url(frames=True, fps=self.fps, mode=self.mode)
-            last_tel: Dict[str, Any] = {}
             while not self._stopped:
+                last_tel: Dict[str, Any] = {}
                 try:
+                    local_ws_url = self.client.ws_live_url(frames=True, fps=self.fps, mode=self.mode)
                     async with websockets.connect(
                         local_ws_url,
                         additional_headers=self.client.ws_auth_headers(),
@@ -222,9 +222,11 @@ class OpenAIRealtimeBridge:
                                     self.health.video_privacy_healthy = bool(tel.get("privacy_healthy", True))
                                 continue
                             if isinstance(msg, bytes):
-                                # Safeguard (F-12): never forward stale or privacy-suppressed pixels.
-                                if last_tel and (
-                                    last_tel.get("stale")
+                                # Safeguard (F-12, A-13): fail closed — never forward frames without
+                                # current healthy telemetry or when stale / privacy-suppressed.
+                                if (
+                                    not last_tel
+                                    or last_tel.get("stale")
                                     or not last_tel.get("privacy_healthy", True)
                                     or not last_tel.get("frame_available", True)
                                 ):
@@ -244,8 +246,20 @@ class OpenAIRealtimeBridge:
                     safe_err = redact_secrets(str(exc), [self._api_key])
                     self.health.set_error(safe_err)
                     print(json.dumps({"bridge": "openai_ga", "event": "video_reconnect", "error": safe_err}))
+                    try:
+                        await asyncio.to_thread(self.client.refresh_session)
+                    except Exception:
+                        pass
                     await asyncio.sleep(delay)
                     delay = min(delay * 2.0, 10.0)
+
+        async def report_health_loop() -> None:
+            while not self._stopped:
+                try:
+                    await asyncio.to_thread(self.client.report_voice_health, self.health_snapshot())
+                except Exception:
+                    pass
+                await asyncio.sleep(5.0)
 
         try:
             async with websockets.connect(
@@ -321,6 +335,7 @@ class OpenAIRealtimeBridge:
 
                 tasks.append(asyncio.create_task(pump_audio()))
                 tasks.append(asyncio.create_task(recv_loop()))
+                tasks.append(asyncio.create_task(report_health_loop()))
                 if enable_video:
                     tasks.append(asyncio.create_task(local_video_reader()))
                     tasks.append(asyncio.create_task(pump_video()))
@@ -345,6 +360,10 @@ class OpenAIRealtimeBridge:
             await self.dispatcher.close()
             await self.transcripts.flush_and_close()
             await self.audio_io.close()
+            try:
+                await asyncio.to_thread(self.client.report_voice_health, self.health_snapshot())
+            except Exception:
+                pass
 
 
 async def run_openai_realtime(goal: str, fps: int = 4, mode: str = "delta") -> None:
