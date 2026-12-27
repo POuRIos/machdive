@@ -961,6 +961,58 @@ pub async fn handle_audit_reconcile(
             .into_response()
         }
         Err(err) => {
+            if err.contains("not found") {
+                if !matches!(
+                    req.confirmed_outcome.as_str(),
+                    "committed" | "rolled_back" | "aborted" | "not_executed"
+                ) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": format!("Invalid confirmed_outcome '{}'; expected committed, rolled_back, aborted, or not_executed", req.confirmed_outcome),
+                            "audit_sink": state.audit.sink_status()
+                        })),
+                    )
+                        .into_response();
+                }
+                match state
+                    .idempotency
+                    .reconcile_outcome_unknown(&req.tx_id, &req.confirmed_outcome)
+                {
+                    Ok(true) => {
+                        let _ = state.audit.record(
+                            AuditCategory::Safety,
+                            "admin",
+                            "audit_reconcile_idempotency",
+                            format!(
+                                "tx_id={} outcome={} note={}",
+                                req.tx_id, req.confirmed_outcome, req.note
+                            ),
+                        );
+                        let sink = state.audit.sink_status();
+                        return Json(json!({
+                            "ok": true,
+                            "reconciled_idempotency_tx": req.tx_id,
+                            "confirmed_outcome": req.confirmed_outcome,
+                            "audit_sink": sink
+                        }))
+                        .into_response();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "ok": false,
+                                "error": e,
+                                "audit_sink": state.audit.sink_status()
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             let status = if err.contains("Invalid confirmed_outcome") {
                 StatusCode::BAD_REQUEST
             } else if err.contains("not found") {
@@ -1817,7 +1869,7 @@ pub async fn watch_internal(state: &AppState, req: WatchRequest) -> Result<Watch
 pub async fn handle_reflex(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ReflexRequest>,
+    Json(mut req): Json<ReflexRequest>,
 ) -> Response {
     let role = match check_auth(&state, &headers, Role::Operator) {
         Ok(r) => r,
@@ -1829,6 +1881,12 @@ pub async fn handle_reflex(
                 .into_response()
         }
     };
+    let idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/reflex");
     if let Err(resp) = check_rate_limit(&state, &rkey, 5.0, 10.0) {
         return resp;
@@ -4336,7 +4394,7 @@ mod session_atomicity_tests {
         let ok_count = [r1, r2].iter().filter(|s| s.is_success()).count();
         assert_eq!(ok_count, 1, "expected strictly 1 rotate winner, got {r1:?} and {r2:?}");
         assert!(
-            [r1, r2].iter().any(|s| *s == StatusCode::UNAUTHORIZED),
+            [r1, r2].contains(&StatusCode::UNAUTHORIZED),
             "expected losing rotate to return 401"
         );
 

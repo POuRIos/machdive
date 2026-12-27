@@ -720,7 +720,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                     "POST",
                     "/mcp",
                     op_tok,
-                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "machdive_safety", "arguments": {"action": "add_blocklist", "blocklist": ["secretapp"]}}},
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "machdive_safety", "arguments": {"action": "add_blocklist", "blocklist": ["secretapp"], "idempotency_key": "test-18-blocklist-1"}}},
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(mcp_res["result"].get("isError"), "MCP add_blocklist must fail closed while WAL degraded")

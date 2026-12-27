@@ -111,6 +111,14 @@ async fn execute_mcp_tool(
             }
             let mut req: ActBatchRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid act args: {e}"))?;
+            let idem_key = machdive_core::idempotency::normalize_idempotency_key(
+                req.idempotency_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                "idempotency_key_required: machdive_act requires a non-empty idempotency_key"
+                    .to_string()
+            })?;
+            req.idempotency_key = Some(idem_key);
             // Security invariant: agents calling MCP can NEVER self-approve destructive actions.
             req.allow_destructive = false;
             let _lease = if act_requires_capture(&req) {
@@ -148,10 +156,18 @@ async fn execute_mcp_tool(
             if !role.satisfies(Role::Operator) {
                 return Err("Forbidden: operator role required for machdive_reflex".to_string());
             }
-            let _lease = ensure_capture_active(state, 4000).await?;
             let mut req: ReflexRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid reflex args: {e}"))?;
+            let idem_key = machdive_core::idempotency::normalize_idempotency_key(
+                req.idempotency_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                "idempotency_key_required: machdive_reflex requires a non-empty idempotency_key"
+                    .to_string()
+            })?;
+            req.idempotency_key = Some(idem_key);
             req.allow_destructive = false;
+            let _lease = ensure_capture_active(state, 4000).await?;
             let resp = reflex_internal(state, req, role).await?;
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&resp).unwrap_or_default() }]
@@ -188,12 +204,15 @@ async fn execute_mcp_tool(
             if !role.satisfies(Role::Operator) {
                 return Err("Forbidden: operator role required for machdive_clip".to_string());
             }
-            let req: ClipRequest = serde_json::from_value(args).unwrap_or(ClipRequest {
-                seconds: 2.0,
-                out_path: None,
-                fps: 30,
-                idempotency_key: None,
-            });
+            let req: ClipRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid clip args: {e}"))?;
+            let _idem_key = machdive_core::idempotency::normalize_idempotency_key(
+                req.idempotency_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                "idempotency_key_required: machdive_clip requires a non-empty idempotency_key"
+                    .to_string()
+            })?;
             let tmp_root = std::env::temp_dir();
             let target_path = validate_clip_path(
                 req.out_path.as_deref(),
@@ -257,6 +276,13 @@ async fn execute_mcp_tool(
             if !role.satisfies(Role::Operator) {
                 return Err("Forbidden: operator role required for machdive_hud".to_string());
             }
+            let _idem_key = machdive_core::idempotency::normalize_idempotency_key(
+                args["idempotency_key"].as_str(),
+            )
+            .ok_or_else(|| {
+                "idempotency_key_required: machdive_hud requires a non-empty idempotency_key"
+                    .to_string()
+            })?;
             let action = args["action"].as_str().unwrap_or("status");
             match action {
                 "on" => state.hud.set_enabled(true),
@@ -284,6 +310,15 @@ async fn execute_mcp_tool(
         }
         "machdive_safety" => {
             let action = args["action"].as_str().unwrap_or("status");
+            if action != "status" {
+                let _idem_key = machdive_core::idempotency::normalize_idempotency_key(
+                    args["idempotency_key"].as_str(),
+                )
+                .ok_or_else(|| {
+                    "idempotency_key_required: mutating machdive_safety requires a non-empty idempotency_key"
+                        .to_string()
+                })?;
+            }
             let blocklist = serde_json::from_value::<Vec<String>>(args["blocklist"].clone()).ok();
             let allowlist = serde_json::from_value::<Vec<String>>(args["allowlist"].clone()).ok();
             let privacy_mode = args["privacy_mode"].as_str().map(ToOwned::to_owned);
@@ -303,8 +338,16 @@ async fn execute_mcp_tool(
             }))
         }
         "machdive_interact" => {
-            let req: machdive_core::voice::InteractRequest =
+            let mut req: machdive_core::voice::InteractRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid interact args: {e}"))?;
+            let idem_key = machdive_core::idempotency::normalize_idempotency_key(
+                req.idempotency_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                "idempotency_key_required: machdive_interact requires a non-empty idempotency_key"
+                    .to_string()
+            })?;
+            req.idempotency_key = Some(idem_key);
             let resp = interact_internal(state, req, role)
                 .await
                 .map_err(|(_, msg)| msg)?;
@@ -313,5 +356,51 @@ async fn execute_mcp_tool(
             }))
         }
         other => Err(format!("Unknown MCP tool: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::actions::tests::test_state_for_privacy;
+
+    #[tokio::test]
+    async fn h3_3b_mcp_rejects_missing_idempotency_key_on_all_mutating_tools() {
+        let state = Arc::new(test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        )));
+        let cases = [
+            ("machdive_act", json!({ "steps": [{ "op": "hud_clear" }] })),
+            ("machdive_clip", json!({ "seconds": 1.0 })),
+            ("machdive_hud", json!({ "action": "clear" })),
+            ("machdive_safety", json!({ "action": "pause" })),
+            (
+                "machdive_reflex",
+                json!({
+                    "trigger": { "kind": "motion" },
+                    "then_steps": [{ "op": "hud_clear" }]
+                }),
+            ),
+            ("machdive_interact", json!({ "text": "hello" })),
+        ];
+        for (tool, args) in cases {
+            let req = JsonRpcRequest {
+                jsonrpc: Some("2.0".to_string()),
+                id: Some(json!(1)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": tool,
+                    "arguments": args
+                }),
+            };
+            let resp = dispatch_mcp_request(&state, req, Role::Admin).await;
+            let result = resp.result.expect("tools/call must return result");
+            assert_eq!(result["isError"], json!(true), "{tool} must reject missing idempotency_key");
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.contains("idempotency_key_required"),
+                "{tool} error must mention idempotency_key_required, got: {text}"
+            );
+        }
     }
 }

@@ -128,7 +128,7 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions in a single call with hardware human-takeover protection. Destructive actions cannot be self-approved by agents; pass an out-of-band human approval_token when required.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["steps"],
+                    "required": ["steps", "idempotency_key"],
                     "properties": {
                         "steps": {
                             "type": "array",
@@ -146,7 +146,7 @@ pub fn mcp_tools_list() -> Value {
                         "settle_after": { "type": "boolean", "default": true },
                         "settle_quiet_ms": { "type": "integer", "default": 90 },
                         "return_observation": { "type": "boolean", "default": true },
-                        "idempotency_key": { "type": "string", "maxLength": 128 },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
                         "target_process": { "type": "string", "maxLength": 256 },
                         "target_app": { "type": "string", "maxLength": 256 }
                     },
@@ -158,11 +158,12 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Encode an H.264 MP4 micro-clip directly from the RAM video ring buffer (last N seconds) for multimodal video inspection or debugging.",
                 "inputSchema": {
                     "type": "object",
+                    "required": ["idempotency_key"],
                     "properties": {
                         "seconds": { "type": "number", "default": 2.0 },
                         "fps": { "type": "integer", "default": 30 },
                         "out_path": { "type": "string" },
-                        "idempotency_key": { "type": "string", "maxLength": 128 }
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                     },
                     "additionalProperties": false
                 }
@@ -184,7 +185,7 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Control the transparent click-through MachHUD desktop overlay (toggle on/off, draw target bounding box & label, or clear).",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["action"],
+                    "required": ["action", "idempotency_key"],
                     "properties": {
                         "action": {
                             "type": "string",
@@ -202,7 +203,7 @@ pub fn mcp_tools_list() -> Value {
                         "label": { "type": "string" },
                         "color": { "type": "string", "default": "#00E5FF" },
                         "ttl_ms": { "type": "integer", "default": 2500 },
-                        "idempotency_key": { "type": "string", "maxLength": 128 }
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                     },
                     "additionalProperties": false
                 }
@@ -212,7 +213,7 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Inspect, pause, resume, or update MachDive privacy policy atomically under WAL strict audit (resume, set_blocklist, set_allowlist, and set_privacy_mode require admin role; operators may pause or add_blocklist).",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["action"],
+                    "required": ["action", "idempotency_key"],
                     "properties": {
                         "action": {
                             "type": "string",
@@ -230,7 +231,7 @@ pub fn mcp_tools_list() -> Value {
                             "type": "string",
                             "enum": ["blocklist", "allowlist"]
                         },
-                        "idempotency_key": { "type": "string", "maxLength": 128 }
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                     },
                     "additionalProperties": false
                 }
@@ -240,7 +241,7 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Single-shot closed-loop visual reflex: watches the live 60 FPS GPU stream for a trigger (motion, settle, region_change, popup, window_appear) and fires safe non-destructive then_steps immediately inside the daemon with zero LLM round-trip. Destructive, close_window, and launch steps are unconditionally rejected.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["trigger", "then_steps"],
+                    "required": ["trigger", "then_steps", "idempotency_key"],
                     "properties": {
                         "trigger": {
                             "type": "object",
@@ -256,7 +257,8 @@ pub fn mcp_tools_list() -> Value {
                         "then_steps": { "type": "array", "items": { "type": "object" } },
                         "timeout_ms": { "type": "integer", "default": 5000 },
                         "max_fires": { "type": "integer", "default": 1 },
-                        "return_observation": { "type": "boolean", "default": false }
+                        "return_observation": { "type": "boolean", "default": false },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                     },
                     "additionalProperties": false
                 }
@@ -290,14 +292,14 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Unified typed or voice conversational turn operating on the exact same MachDive session, task context, RBAC permissions, approval store, and safety controls. Destructive intents automatically route to out-of-band human approval.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["text"],
+                    "required": ["text", "idempotency_key"],
                     "properties": {
                         "text": { "type": "string" },
                         "mode": { "type": "string", "enum": ["typed", "voice"], "default": "typed" },
                         "execute": { "type": "boolean", "default": true },
                         "observe_context": { "type": "boolean", "default": true },
                         "approval_token": { "type": "string" },
-                        "idempotency_key": { "type": "string", "maxLength": 128 }
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                     },
                     "additionalProperties": false
                 }
@@ -357,5 +359,48 @@ mod tests {
             .find(|t| t["name"] == "machdive_interact")
             .unwrap();
         assert!(interact_tool["inputSchema"]["properties"]["idempotency_key"].is_object());
+
+        // H3 (3b): all 6 mutating tools MUST require idempotency_key with minLength >= 1.
+        for req_tool in [
+            "machdive_act",
+            "machdive_clip",
+            "machdive_hud",
+            "machdive_safety",
+            "machdive_reflex",
+            "machdive_interact",
+        ] {
+            let t = tools
+                .iter()
+                .find(|t| t["name"] == req_tool)
+                .unwrap_or_else(|| panic!("missing tool {req_tool}"));
+            let req = t["inputSchema"]["required"].as_array().unwrap();
+            assert!(
+                req.iter().any(|v| v.as_str() == Some("idempotency_key")),
+                "{req_tool} must require idempotency_key"
+            );
+            assert_eq!(
+                t["inputSchema"]["properties"]["idempotency_key"]["minLength"],
+                json!(1),
+                "{req_tool} must set minLength: 1 on idempotency_key"
+            );
+        }
+        for ro_tool in [
+            "machdive_status",
+            "machdive_observe",
+            "machdive_watch",
+            "machdive_windows",
+            "machdive_events",
+            "machdive_audit",
+        ] {
+            let t = tools
+                .iter()
+                .find(|t| t["name"] == ro_tool)
+                .unwrap_or_else(|| panic!("missing tool {ro_tool}"));
+            let has_req = t["inputSchema"]["required"]
+                .as_array()
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("idempotency_key")))
+                .unwrap_or(false);
+            assert!(!has_req, "{ro_tool} must not require idempotency_key");
+        }
     }
 }

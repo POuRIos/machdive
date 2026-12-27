@@ -63,7 +63,7 @@ TOOLS = [
         "description": "Execute a multi-step ReflexBus batch of mouse, keyboard, clipboard paste, window, HUD, and visual-wait actions. Destructive actions cannot be self-approved; supply an out-of-band human approval_token when required.",
         "inputSchema": {
             "type": "object",
-            "required": ["steps"],
+            "required": ["steps", "idempotency_key"],
             "properties": {
                 "steps": {"type": "array", "items": {"type": "object"}},
                 "verify_change": {"type": "boolean", "default": False},
@@ -71,8 +71,11 @@ TOOLS = [
                 "settle_after": {"type": "boolean", "default": False},
                 "settle_quiet_ms": {"type": "integer", "default": 90},
                 "return_observation": {"type": "boolean", "default": False},
-                "idempotency_key": {"type": "string", "maxLength": 128},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+                "target_process": {"type": "string", "maxLength": 256},
+                "target_app": {"type": "string", "maxLength": 256},
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -80,14 +83,16 @@ TOOLS = [
         "description": "Single-shot closed-loop visual reflex: watches live GPU video for a trigger and fires safe non-destructive then_steps immediately inside the daemon.",
         "inputSchema": {
             "type": "object",
-            "required": ["trigger", "then_steps"],
+            "required": ["trigger", "then_steps", "idempotency_key"],
             "properties": {
                 "trigger": {"type": "object"},
                 "then_steps": {"type": "array", "items": {"type": "object"}},
                 "timeout_ms": {"type": "integer", "default": 5000},
                 "max_fires": {"type": "integer", "default": 1},
                 "return_observation": {"type": "boolean", "default": False},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -117,11 +122,14 @@ TOOLS = [
         "description": "Encode a fast H.264 MP4 micro-clip from the ingress-redacted RAM video ring buffer (operator role required).",
         "inputSchema": {
             "type": "object",
+            "required": ["idempotency_key"],
             "properties": {
                 "seconds": {"type": "number", "default": 2.0},
                 "fps": {"type": "integer", "default": 30},
                 "out_path": {"type": "string"},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -140,14 +148,16 @@ TOOLS = [
         "description": "Control the transparent click-through MachHUD desktop overlay (operator role required).",
         "inputSchema": {
             "type": "object",
-            "required": ["action"],
+            "required": ["action", "idempotency_key"],
             "properties": {
                 "action": {"type": "string", "enum": ["on", "off", "clear", "annotate"]},
                 "rect": {"type": "object"},
                 "label": {"type": "string"},
                 "color": {"type": "string"},
                 "ttl_ms": {"type": "integer"},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -155,7 +165,7 @@ TOOLS = [
         "description": "Inspect, pause, resume, or update MachDive privacy policy (resume, set_blocklist, set_allowlist, and set_privacy_mode require out-of-band admin role; operators may use pause or add_blocklist).",
         "inputSchema": {
             "type": "object",
-            "required": ["action"],
+            "required": ["action", "idempotency_key"],
             "properties": {
                 "action": {
                     "type": "string",
@@ -172,7 +182,9 @@ TOOLS = [
                 "blocklist": {"type": "array", "items": {"type": "string"}},
                 "allowlist": {"type": "array", "items": {"type": "string"}},
                 "privacy_mode": {"type": "string", "enum": ["blocklist", "allowlist"]},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -180,20 +192,31 @@ TOOLS = [
         "description": "Unified typed or voice conversational turn operating on the exact same MachDive session, task context, RBAC permissions, approval store, and safety controls. Destructive intents automatically route to out-of-band human approval.",
         "inputSchema": {
             "type": "object",
-            "required": ["text"],
+            "required": ["text", "idempotency_key"],
             "properties": {
                 "text": {"type": "string"},
                 "mode": {"type": "string", "enum": ["typed", "voice"], "default": "typed"},
                 "execute": {"type": "boolean", "default": True},
                 "observe_context": {"type": "boolean", "default": True},
                 "approval_token": {"type": "string"},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            "additionalProperties": False,
         },
     },
 ]
 
 _ALLOWED_KEYS: Dict[str, Set[str]] = {
     t["name"]: set(t["inputSchema"].get("properties", {}).keys()) for t in TOOLS
+}
+
+
+_MUTATING_TOOLS: Set[str] = {
+    "machdive_act",
+    "machdive_reflex",
+    "machdive_clip",
+    "machdive_hud",
+    "machdive_interact",
 }
 
 
@@ -206,6 +229,13 @@ def _filter_args(name: str, args: Any) -> Dict[str, Any]:
     unknown = set(args.keys()) - allowed
     if unknown:
         raise ValueError(f"Unexpected argument(s) for {name}: {sorted(unknown)}")
+    needs_key = name in _MUTATING_TOOLS or (
+        name == "machdive_safety" and args.get("action", "status") != "status"
+    )
+    if needs_key:
+        idem = args.get("idempotency_key")
+        if not isinstance(idem, str) or not idem.strip() or len(idem.strip()) > 128:
+            raise ValueError(f"idempotency_key_required: {name} requires a non-empty idempotency_key")
     return args
 
 

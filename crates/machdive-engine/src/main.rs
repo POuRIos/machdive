@@ -143,84 +143,65 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// Structured outcome distinguishing pre-send unreachable/identity failures from
+/// post-send ambiguity so mutating CLI commands NEVER re-execute locally (H3 3c).
+#[derive(Debug)]
+enum DaemonHttpResult {
+    Ok(Value),
+    HttpError { status: u16, body: String },
+    Unreachable,
+    IdentityMismatch(String),
+    AmbiguousAfterSend(String),
+}
+
 /// Sends a fast localhost HTTP/1.1 request with TCP_NODELAY to the warm daemon if running.
 /// Admin operations strictly require the out-of-band `MACHDIVE_ADMIN_TOKEN` env var (never read from disk).
+fn send_daemon_http_result(
+    method: &str,
+    path: &str,
+    body_json: Option<&str>,
+    prefer_admin: bool,
+) -> DaemonHttpResult {
+    let Some(session) = read_session_file() else {
+        return DaemonHttpResult::Unreachable;
+    };
+    send_daemon_http_with_session(&session, method, path, body_json, prefer_admin)
+}
+
 fn send_daemon_http(
     method: &str,
     path: &str,
     body_json: Option<&str>,
     prefer_admin: bool,
 ) -> Option<Value> {
-    let session = read_session_file()?;
-    let env_admin = std::env::var("MACHDIVE_ADMIN_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let tok: String = if prefer_admin {
-        env_admin?
-    } else if !session.tokens.operator.is_empty() {
-        session.tokens.operator.clone()
-    } else {
-        session.token.clone()
-    };
-    let addr = format!("127.0.0.1:{}", session.port);
-    // H1: Verify unauthenticated /session/whoami matches session.json BEFORE sending bearer tokens.
-    if !session.session_id.is_empty() {
-        let mut probe = TcpStream::connect(&addr).ok()?;
-        let _ = probe.set_nodelay(true);
-        let _ = probe.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = probe.set_write_timeout(Some(Duration::from_secs(3)));
-        let whoami_req = format!(
-            "GET /session/whoami HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            session.port
-        );
-        probe.write_all(whoami_req.as_bytes()).ok()?;
-        let mut whoami_resp = Vec::with_capacity(2048);
-        probe.read_to_end(&mut whoami_resp).ok()?;
-        let wpos = whoami_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let wjson: Value = serde_json::from_slice(&whoami_resp[wpos + 4..]).ok()?;
-        let got_sid = wjson
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let got_pid = wjson
-            .get("daemon_pid")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        if got_sid != session.session_id {
-            return None;
+    match send_daemon_http_result(method, path, body_json, prefer_admin) {
+        DaemonHttpResult::Ok(v) => Some(v),
+        DaemonHttpResult::IdentityMismatch(msg) => {
+            eprintln!("machdive: refusing daemon connection: {msg}");
+            None
         }
-        if session.daemon_pid > 0 && got_pid != session.daemon_pid {
-            return None;
+        _ => None,
+    }
+}
+
+/// H3 (3c): Reconciles an ambiguous mutating CLI call by querying `GET /tx/status` instead of
+/// ever falling back to local execution.
+fn reconcile_ambiguous_cli_tx(idem_key: &str, reason: &str) -> Result<Value, String> {
+    let tx_path = format!("/tx/status?idempotency_key={idem_key}");
+    if let DaemonHttpResult::Ok(st) = send_daemon_http_result("GET", &tx_path, None, false) {
+        let tx = &st["transaction"];
+        let state = tx["state"].as_str().unwrap_or("");
+        if matches!(state, "committed" | "result_delivered") && tx["result"].is_object() {
+            return Ok(tx["result"].clone());
         }
+        return Err(format!(
+            "outcome_unknown: {reason} (tx_id={} state={state}); refusing unsafe local fallback",
+            tx["tx_id"].as_str().unwrap_or("none")
+        ));
     }
-    let mut stream = TcpStream::connect(&addr).ok()?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let body = body_json.unwrap_or("");
-    let req = if body_json.is_some() {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            session.port,
-            body.len()
-        )
-    } else {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n",
-            session.port
-        )
-    };
-    stream.write_all(req.as_bytes()).ok()?;
-
-    let mut resp = Vec::with_capacity(64 * 1024);
-    stream.read_to_end(&mut resp).ok()?;
-    let pos = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let header_str = std::str::from_utf8(&resp[..pos]).ok()?;
-    if !header_str.starts_with("HTTP/1.1 200") && !header_str.starts_with("HTTP/1.0 200") {
-        return None;
-    }
-    serde_json::from_slice(&resp[pos + 4..]).ok()
+    Err(format!(
+        "outcome_unknown: {reason}; /tx/status unreachable, refusing unsafe local fallback"
+    ))
 }
 
 fn parse_hide_wgc_border(args: &[String]) -> bool {
@@ -913,11 +894,34 @@ async fn cmd_reflex_client(args: &[String]) -> Result<(), String> {
     } else {
         json_arg.to_string()
     };
-    if let Some(v) = send_daemon_http("POST", "/reflex", Some(&raw), false) {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-        return Ok(());
+    let mut req: ReflexRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let idem_key = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    req.idempotency_key = Some(idem_key.clone());
+    let body = serde_json::to_string(&req).unwrap_or_default();
+    match send_daemon_http_result("POST", "/reflex", Some(&body), false) {
+        DaemonHttpResult::Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return Ok(());
+        }
+        DaemonHttpResult::HttpError { status, body } => {
+            return Err(format!("Daemon rejected /reflex (HTTP {status}): {body}"));
+        }
+        DaemonHttpResult::IdentityMismatch(e) => {
+            return Err(e);
+        }
+        DaemonHttpResult::AmbiguousAfterSend(e) => {
+            let v = reconcile_ambiguous_cli_tx(&idem_key, &e)?;
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return Ok(());
+        }
+        DaemonHttpResult::Unreachable => {}
     }
-    let req: ReflexRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let st = make_oneshot_state()?;
     let resp = reflex_internal(&st, req, Role::Operator).await?;
     println!(
@@ -1167,15 +1171,28 @@ fn cmd_clip_client(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2.0);
     let out_path = get_arg(args, "--out").map(|s| s.to_string());
+    let idem_key = uuid::Uuid::new_v4().to_string();
     let payload = json!({
         "seconds": seconds,
         "fps": 30,
         "out_path": out_path,
-        "idempotency_key": uuid::Uuid::new_v4().to_string(),
+        "idempotency_key": idem_key,
     });
-    if let Some(v) = send_daemon_http("POST", "/clip", Some(&payload.to_string()), false) {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-        return Ok(());
+    match send_daemon_http_result("POST", "/clip", Some(&payload.to_string()), false) {
+        DaemonHttpResult::Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return Ok(());
+        }
+        DaemonHttpResult::HttpError { status, body } => {
+            return Err(format!("Daemon rejected /clip (HTTP {status}): {body}"));
+        }
+        DaemonHttpResult::IdentityMismatch(e) => return Err(e),
+        DaemonHttpResult::AmbiguousAfterSend(e) => {
+            let v = reconcile_ambiguous_cli_tx(&idem_key, &e)?;
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return Ok(());
+        }
+        DaemonHttpResult::Unreachable => {}
     }
     let st = make_oneshot_state()?;
     let tmp = std::env::temp_dir();
@@ -1227,24 +1244,35 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
     } else {
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
-    if req
+    let idem_key = req
         .idempotency_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        req.idempotency_key = Some(uuid::Uuid::new_v4().to_string());
-    }
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    req.idempotency_key = Some(idem_key.clone());
 
-    if let Some(v) = send_daemon_http(
+    match send_daemon_http_result(
         "POST",
         "/act",
         Some(&serde_json::to_string(&req).unwrap_or_default()),
         false,
     ) {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-        return Ok(());
+        DaemonHttpResult::Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return Ok(());
+        }
+        DaemonHttpResult::HttpError { status, body } => {
+            return Err(format!("Daemon rejected /act (HTTP {status}): {body}"));
+        }
+        DaemonHttpResult::IdentityMismatch(e) => return Err(e),
+        DaemonHttpResult::AmbiguousAfterSend(e) => {
+            let v = reconcile_ambiguous_cli_tx(&idem_key, &e)?;
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return Ok(());
+        }
+        DaemonHttpResult::Unreachable => {}
     }
     let st = make_oneshot_state()?;
     let resp = act_internal(&st, req, Role::Operator)
@@ -1333,4 +1361,228 @@ fn cmd_stop_client() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn send_daemon_http_with_session(
+    session: &crate::daemon::session::SessionInfo,
+    method: &str,
+    path: &str,
+    body_json: Option<&str>,
+    prefer_admin: bool,
+) -> DaemonHttpResult {
+    let env_admin = std::env::var("MACHDIVE_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tok: String = if prefer_admin {
+        let Some(adm) = env_admin else {
+            return DaemonHttpResult::IdentityMismatch(
+                "MACHDIVE_ADMIN_TOKEN env var is required for admin CLI commands".to_string(),
+            );
+        };
+        adm
+    } else if !session.tokens.operator.is_empty() {
+        session.tokens.operator.clone()
+    } else {
+        session.token.clone()
+    };
+    let addr = format!("127.0.0.1:{}", session.port);
+    // H1: Verify unauthenticated /session/whoami matches session.json BEFORE sending bearer tokens.
+    if session.session_id.is_empty() || session.daemon_pid == 0 {
+        return DaemonHttpResult::IdentityMismatch(
+            "tcp_server_identity_mismatch: session.json missing session_id or daemon_pid"
+                .to_string(),
+        );
+    }
+    {
+        let mut probe = match TcpStream::connect(&addr) {
+            Ok(s) => s,
+            Err(_) => return DaemonHttpResult::Unreachable,
+        };
+        let _ = probe.set_nodelay(true);
+        let _ = probe.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = probe.set_write_timeout(Some(Duration::from_secs(3)));
+        let whoami_req = format!(
+            "GET /session/whoami HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            session.port
+        );
+        if let Err(e) = probe.write_all(whoami_req.as_bytes()) {
+            return DaemonHttpResult::IdentityMismatch(format!(
+                "tcp_server_identity_mismatch: whoami write failed: {e}"
+            ));
+        }
+        let mut whoami_resp = Vec::with_capacity(2048);
+        if let Err(e) = probe.read_to_end(&mut whoami_resp) {
+            return DaemonHttpResult::IdentityMismatch(format!(
+                "tcp_server_identity_mismatch: whoami read failed: {e}"
+            ));
+        }
+        let Some(wpos) = whoami_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return DaemonHttpResult::IdentityMismatch(
+                "tcp_server_identity_mismatch: malformed whoami HTTP response".to_string(),
+            );
+        };
+        let Ok(wjson) = serde_json::from_slice::<Value>(&whoami_resp[wpos + 4..]) else {
+            return DaemonHttpResult::IdentityMismatch(
+                "tcp_server_identity_mismatch: invalid whoami JSON".to_string(),
+            );
+        };
+        let got_sid = wjson
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let got_pid = wjson
+            .get("daemon_pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if got_sid != session.session_id {
+            return DaemonHttpResult::IdentityMismatch(
+                "tcp_server_identity_mismatch: whoami session_id does not match session.json"
+                    .to_string(),
+            );
+        }
+        if got_pid != session.daemon_pid {
+            return DaemonHttpResult::IdentityMismatch(format!(
+                "tcp_server_identity_mismatch: whoami daemon_pid {got_pid} != expected {}",
+                session.daemon_pid
+            ));
+        }
+    }
+    let mut stream = match TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(_) => return DaemonHttpResult::Unreachable,
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let body = body_json.unwrap_or("");
+    let req = if body_json.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            session.port,
+            body.len()
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n",
+            session.port
+        )
+    };
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        return DaemonHttpResult::AmbiguousAfterSend(format!("request write error: {e}"));
+    }
+
+    let mut resp = Vec::with_capacity(64 * 1024);
+    if let Err(e) = stream.read_to_end(&mut resp) {
+        return DaemonHttpResult::AmbiguousAfterSend(format!("response read error: {e}"));
+    }
+    let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return DaemonHttpResult::AmbiguousAfterSend("truncated HTTP response".to_string());
+    };
+    let Ok(header_str) = std::str::from_utf8(&resp[..pos]) else {
+        return DaemonHttpResult::AmbiguousAfterSend("non-UTF8 HTTP response headers".to_string());
+    };
+    let first_line = header_str.lines().next().unwrap_or("");
+    let status = first_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let body_bytes = &resp[pos + 4..];
+    if status >= 400 {
+        return DaemonHttpResult::HttpError {
+            status,
+            body: String::from_utf8_lossy(body_bytes).to_string(),
+        };
+    }
+    match serde_json::from_slice(body_bytes) {
+        Ok(val) => DaemonHttpResult::Ok(val),
+        Err(e) => DaemonHttpResult::AmbiguousAfterSend(format!("invalid JSON response: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn h3_3c_cli_http_returns_http_error_and_ambiguous_never_unreachable_after_send() {
+        // Test 1: HTTP 503 on /act returns HttpError (not Unreachable)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            // Connection 1: /session/whoami
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = r#"{"session_id":"sid-h3","daemon_pid":4242}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+            // Connection 2: /act -> 503
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = r#"{"ok":false,"error":"busy"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let session = crate::daemon::session::SessionInfo {
+            pid: 4242,
+            daemon_pid: 4242,
+            port,
+            session_id: "sid-h3".into(),
+            token: "tok-op".into(),
+            ..Default::default()
+        };
+        let res = send_daemon_http_with_session(&session, "POST", "/act", Some("{}"), false);
+        handle.join().unwrap();
+        assert!(
+            matches!(res, DaemonHttpResult::HttpError { status: 503, .. }),
+            "expected HttpError(503), got {res:?}"
+        );
+
+        // Test 2: connection drop after sending /act returns AmbiguousAfterSend (not Unreachable)
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let handle2 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener2.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = r#"{"session_id":"sid-h3","daemon_pid":4242}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+            if let Ok((mut s, _)) = listener2.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                // Drop connection without sending HTTP response
+            }
+        });
+        let session2 = crate::daemon::session::SessionInfo {
+            pid: 4242,
+            daemon_pid: 4242,
+            port: port2,
+            session_id: "sid-h3".into(),
+            token: "tok-op".into(),
+            ..Default::default()
+        };
+        let res2 = send_daemon_http_with_session(&session2, "POST", "/act", Some("{}"), false);
+        handle2.join().unwrap();
+        assert!(
+            matches!(res2, DaemonHttpResult::AmbiguousAfterSend(_)),
+            "expected AmbiguousAfterSend, got {res2:?}"
+        );
+    }
 }

@@ -19,7 +19,7 @@ pub struct SessionTokens {
     pub operator: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub pid: u32,
     #[serde(default)]

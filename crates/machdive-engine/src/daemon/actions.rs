@@ -219,7 +219,7 @@ pub fn validate_batch_steps(
     // Perform READ-ONLY verification here so a failed pre-mutation strict-audit INTENT never
     // consumes a single-use approval_token!
     let effective_allow_destructive = role == Role::Admin && req.allow_destructive;
-    let approval_fp = act_request_fingerprint(&req, false);
+    let approval_fp = act_request_fingerprint(req, false);
     let destructive_authorized = if effective_allow_destructive {
         true
     } else if let Some(ref tok) = req.approval_token {
@@ -720,9 +720,31 @@ pub async fn act_internal_with_epoch(
         );
     }
 
-    state
-        .idempotency
-        .mark_executing(&tx_id, wal_tx_id.as_deref());
+    // H3 (3a): Durably persist an fsynced in-flight Executing marker BEFORE the first injected
+    // effect even in non-strict mode so a mid-batch crash converts to OutcomeUnknown (409).
+    let has_injected_effect = req.steps.iter().any(is_mutating_step);
+    if let Err(err) =
+        state
+            .idempotency
+            .mark_executing_durable(&tx_id, wal_tx_id.as_deref(), has_injected_effect)
+    {
+        if let Some(rc) = wal_receipt {
+            let _ = state.audit.finalize_transaction(rc, false, &err);
+        }
+        state.idempotency.complete(
+            &tx_id,
+            ActionTxLifecycle::Failed,
+            false,
+            0,
+            wal_tx_id,
+            503,
+            None,
+            Some(err.clone()),
+        );
+        return Err(ActValidationError::ServiceUnavailable(format!(
+            "Failed to durably record in-flight idempotency marker: {err}"
+        )));
+    }
     state.safety.set_batch_active(true);
     let _active_guard = BatchActiveGuard(&state.safety);
 
@@ -2823,6 +2845,166 @@ pub(crate) mod tests {
             Some("chrome.exe")
         );
         assert!(!voice_sum.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h3_3d_mid_batch_crash_becomes_outcome_unknown_without_reexecution() {
+        use crate::platform::InputBackend;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingInput {
+            calls: Arc<AtomicUsize>,
+        }
+        impl InputBackend for CountingInput {
+            fn get_cursor_pos(&self) -> (i32, i32) {
+                (100, 100)
+            }
+            fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn mouse_button(
+                &self,
+                _x: i32,
+                _y: i32,
+                _button: &str,
+                _down: bool,
+            ) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn click(&self, _x: i32, _y: i32, _button: &str, _count: u32) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn scroll(&self, _x: i32, _y: i32, _delta: i32) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn type_text(&self, _text: &str) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn press_combo(&self, _combo: &str) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn key_event(&self, _key: &str, _down: bool) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn get_clipboard_text(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_clipboard_text(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn is_escape_pressed(&self) -> bool {
+                false
+            }
+            fn release_all_held(&self) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h3_3d_actions_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let idem_path = dir.join("idempotency.jsonl");
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Phase 1: Simulate daemon beginning a non-strict mutating batch, durably marking
+        // in-flight, injecting step 1 (calls == 1), then crashing (dropping state without complete).
+        {
+            let mut st = test_state_for_privacy(Arc::new(crate::platform::create_a11y_backend()));
+            st.input = Arc::new(Box::new(CountingInput {
+                calls: calls.clone(),
+            }));
+            st.idempotency = Arc::new(
+                machdive_core::idempotency::IdempotencyStore::with_persistence(
+                    64,
+                    60_000,
+                    idem_path.clone(),
+                ),
+            );
+            let began = st.idempotency.try_begin_in_epoch(
+                "operator",
+                Some("k-crash-3d"),
+                "tx-crash-3d-1".into(),
+                "act_batch",
+                Some("hash-3d"),
+                st.tokens.token_epoch(),
+            );
+            assert!(matches!(
+                began,
+                machdive_core::idempotency::BeginOutcome::Started(_)
+            ));
+            st.idempotency
+                .mark_executing_durable("tx-crash-3d-1", None, true)
+                .unwrap();
+            st.input.click(10, 10, "left", 1).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            // Crash: drop without calling complete().
+        }
+
+        // Phase 2: Restart daemon pointing at the same idempotency.jsonl & counting injector.
+        let mut st2 = test_state_for_privacy(Arc::new(crate::platform::create_a11y_backend()));
+        st2.input = Arc::new(Box::new(CountingInput {
+            calls: calls.clone(),
+        }));
+        st2.idempotency = Arc::new(
+            machdive_core::idempotency::IdempotencyStore::with_persistence(
+                64,
+                60_000,
+                idem_path.clone(),
+            ),
+        );
+        let state_arc = Arc::new(st2);
+        let retry_req = ActBatchRequest {
+            steps: vec![ActionStep::Click { x: 10, y: 10 }],
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: None,
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("k-crash-3d".into()),
+            target_process: None,
+            target_app: None,
+        };
+        let res = act_internal(&state_arc, retry_req, Role::Operator).await;
+        match res {
+            Err(ActValidationError::Conflict(msg)) => {
+                assert!(
+                    msg.contains("outcome_unknown"),
+                    "expected outcome_unknown message, got: {msg}"
+                );
+            }
+            other => panic!("expected Conflict(outcome_unknown) after mid-batch crash, got {other:?}"),
+        }
+        // Fake injector MUST NOT have been invoked a second time.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Phase 3: Admin reconciles the non-strict OutcomeUnknown marker and restarts again.
+        let reconciled = state_arc
+            .idempotency
+            .reconcile_outcome_unknown("tx-crash-3d-1", "committed")
+            .unwrap();
+        assert!(reconciled);
+        let st3 = machdive_core::idempotency::IdempotencyStore::with_persistence(
+            64,
+            60_000,
+            idem_path.clone(),
+        );
+        let rec = st3.get_by_key("operator", "k-crash-3d").unwrap();
+        assert_eq!(rec.state, ActionTxLifecycle::ResultDelivered);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

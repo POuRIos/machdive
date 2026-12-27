@@ -172,6 +172,9 @@ impl Default for DaemonConfig {
     }
 }
 
+#[cfg(test)]
+pub type RotatePostCommitHook = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 pub struct AppState {
     pub started_at: Instant,
     pub port: u16,
@@ -186,7 +189,7 @@ pub struct AppState {
     /// Total-order serializer for session rotate, refresh, revoke, and conditional rollback (H2).
     pub session_transition_mutex: Arc<AsyncMutex<()>>,
     #[cfg(test)]
-    pub rotate_post_commit_hook: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    pub rotate_post_commit_hook: RotatePostCommitHook,
     pub conversation: Arc<ConversationStore>,
     pub voice_tx: broadcast::Sender<serde_json::Value>,
     pub ws_voice_subscribers: Arc<AtomicUsize>,

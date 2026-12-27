@@ -58,7 +58,7 @@ impl ActionTxLifecycle {
     }
 }
 
-/// Compact durable tombstone retained for 24h after completion or eviction (H3).
+/// Compact durable tombstone / in-flight marker retained for 24h (H3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdempotencyTombstone {
     pub role_scope: String,
@@ -71,6 +71,8 @@ pub struct IdempotencyTombstone {
     pub wal_tx_id: Option<String>,
     #[serde(default)]
     pub created_epoch: u64,
+    #[serde(default)]
+    pub timestamp_ms: u64,
     pub expires_at_ms: u64,
 }
 
@@ -150,23 +152,38 @@ fn scoped_hash_key(role_scope: &str, key_hash: &str) -> String {
     format!("{role_scope}:h:{key_hash}")
 }
 
-fn append_tombstone_file(path: &Path, ts: &IdempotencyTombstone) {
+fn append_tombstone_file_durable(path: &Path, ts: &IdempotencyTombstone, sync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("idempotency dir create failed: {e}"))?;
     }
     let is_new = !path.exists();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        if is_new {
-            let _ = crate::security::restrict_owner_only(path, false);
-        }
-        if let Ok(line) = serde_json::to_string(ts) {
-            let _ = writeln!(f, "{line}");
-        }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("idempotency file open failed: {e}"))?;
+    if is_new {
+        let _ = crate::security::restrict_owner_only(path, false);
     }
+    let line = serde_json::to_string(ts)
+        .map_err(|e| format!("idempotency serialize failed: {e}"))?;
+    writeln!(f, "{line}").map_err(|e| format!("idempotency write failed: {e}"))?;
+    if sync {
+        f.flush()
+            .map_err(|e| format!("idempotency flush failed: {e}"))?;
+        f.sync_data()
+            .map_err(|e| format!("idempotency sync_data failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn append_tombstone_file(path: &Path, ts: &IdempotencyTombstone) {
+    let _ = append_tombstone_file_durable(path, ts, false);
 }
 
 fn load_tombstones_file(path: &Path, now: u64) -> HashMap<String, IdempotencyTombstone> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, IdempotencyTombstone> = HashMap::new();
     let Ok(f) = File::open(path) else {
         return map;
     };
@@ -176,10 +193,17 @@ fn load_tombstones_file(path: &Path, now: u64) -> HashMap<String, IdempotencyTom
             continue;
         }
         if let Ok(ts) = serde_json::from_str::<IdempotencyTombstone>(&line) {
-            if ts.expires_at_ms > now {
+            if ts.expires_at_ms > now || ts.state == ActionTxLifecycle::Executing || ts.state == ActionTxLifecycle::OutcomeUnknown {
                 let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
                 map.insert(sk, ts);
             }
+        }
+    }
+    // H3 (3a): Any in-flight Executing marker left behind without a terminal record across restart
+    // becomes OutcomeUnknown (HTTP 409) until explicitly reconciled by an Admin.
+    for ts in map.values_mut() {
+        if ts.state == ActionTxLifecycle::Executing {
+            ts.state = ActionTxLifecycle::OutcomeUnknown;
         }
     }
     map
@@ -248,6 +272,7 @@ impl IdempotencyStore {
             tx_id: rec.tx_id.clone(),
             wal_tx_id: rec.wal_tx_id.clone(),
             created_epoch: rec.created_epoch,
+            timestamp_ms: now,
             expires_at_ms: now.saturating_add(TOMBSTONE_TTL_MS),
         };
         if inner.tombstones.len() >= MAX_TOMBSTONES {
@@ -398,9 +423,16 @@ impl IdempotencyStore {
                 }
             }
             // H3: Refuse replay of any evicted/expired/persisted key present in tombstones.
+            // Surviving in-flight markers converted on startup MUST return OutcomeUnknown (409).
             let kh = hash_key(key);
             let tk = scoped_hash_key(role_scope, &kh);
             if let Some(ts) = inner.tombstones.get(&tk).cloned() {
+                if ts.state == ActionTxLifecycle::OutcomeUnknown {
+                    return BeginOutcome::OutcomeUnknown {
+                        tx_id: ts.tx_id,
+                        wal_tx_id: ts.wal_tx_id,
+                    };
+                }
                 if ts.expires_at_ms > now {
                     return BeginOutcome::Tombstoned(ts);
                 }
@@ -465,14 +497,52 @@ impl IdempotencyStore {
 
     /// Transitions a transaction to `Executing` immediately before running mutating steps.
     pub fn mark_executing(&self, tx_id: &str, wal_tx_id: Option<&str>) {
+        let _ = self.mark_executing_durable(tx_id, wal_tx_id, false);
+    }
+
+    /// Transitions a transaction to `Executing` and (when `durable_marker` is true) synchronously
+    /// persists an fsynced in-flight marker to the idempotency JSONL store BEFORE the first
+    /// injected effect so a mid-batch crash in non-strict mode becomes `outcome_unknown` (H3 3a).
+    pub fn mark_executing_durable(
+        &self,
+        tx_id: &str,
+        wal_tx_id: Option<&str>,
+        durable_marker: bool,
+    ) -> Result<(), String> {
+        let now = now_ms();
         let mut inner = self.inner.lock();
-        if let Some(rec) = inner.by_tx_id.get_mut(tx_id) {
+        let (path_opt, marker_opt) = {
+            let Some(rec) = inner.by_tx_id.get_mut(tx_id) else {
+                return Ok(());
+            };
             rec.state = ActionTxLifecycle::Executing;
             if let Some(wid) = wal_tx_id {
                 rec.wal_tx_id = Some(wid.to_string());
             }
-            rec.updated_at_ms = now_ms();
+            rec.updated_at_ms = now;
+            let m = if durable_marker {
+                rec.idempotency_key.as_ref().map(|k| IdempotencyTombstone {
+                    role_scope: rec.role_scope.clone(),
+                    key_hash: hash_key(k),
+                    payload_hash: rec.request_hash.clone(),
+                    state: ActionTxLifecycle::Executing,
+                    tx_id: rec.tx_id.clone(),
+                    wal_tx_id: rec.wal_tx_id.clone(),
+                    created_epoch: rec.created_epoch,
+                    timestamp_ms: now,
+                    expires_at_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                })
+            } else {
+                None
+            };
+            (inner.persist_path.clone(), m)
+        };
+        if let (Some(path), Some(ts)) = (path_opt, marker_opt) {
+            append_tombstone_file_durable(&path, &ts, true)?;
+            let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+            inner.tombstones.insert(sk, ts);
         }
+        Ok(())
     }
 
     /// Records a terminal outcome for `tx_id` so subsequent duplicate retries return the same result.
@@ -513,8 +583,8 @@ impl IdempotencyStore {
         }
     }
 
-    /// Transitions an `OutcomeUnknown` WAL-recovered transaction to `ResultDelivered`
-    /// once Admin reconciles it via `POST /audit/reconcile` (H3).
+    /// Transitions an `OutcomeUnknown` WAL-recovered transaction (and any matching persisted
+    /// tombstone) to `ResultDelivered` once Admin reconciles it via `POST /audit/reconcile` (H3).
     pub fn mark_wal_reconciled(&self, wal_tx_id: &str) {
         let now = now_ms();
         let mut inner = self.inner.lock();
@@ -530,6 +600,100 @@ impl IdempotencyStore {
                 rec.updated_at_ms = now;
             }
         }
+        let persist_path = inner.persist_path.clone();
+        let mut updated: Vec<IdempotencyTombstone> = Vec::new();
+        for ts in inner.tombstones.values_mut() {
+            if (ts.wal_tx_id.as_deref() == Some(wal_tx_id) || ts.tx_id == wal_tx_id)
+                && matches!(
+                    ts.state,
+                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                )
+            {
+                ts.state = ActionTxLifecycle::ResultDelivered;
+                ts.timestamp_ms = now;
+                ts.expires_at_ms = now.saturating_add(TOMBSTONE_TTL_MS);
+                updated.push(ts.clone());
+            }
+        }
+        if let Some(ref path) = persist_path {
+            for ts in &updated {
+                let _ = append_tombstone_file_durable(path, ts, true);
+            }
+        }
+    }
+
+    /// Reconciles a non-strict `OutcomeUnknown` transaction or persisted tombstone via
+    /// `POST /audit/reconcile` (H3 3a). Persists the reconciled tombstone durably so a subsequent
+    /// restart does not resurrect `OutcomeUnknown`.
+    pub fn reconcile_outcome_unknown(
+        &self,
+        tx_id: &str,
+        confirmed_outcome: &str,
+    ) -> Result<bool, String> {
+        let next_state = if confirmed_outcome == "committed" {
+            ActionTxLifecycle::ResultDelivered
+        } else {
+            ActionTxLifecycle::Failed
+        };
+        let now = now_ms();
+        let mut inner = self.inner.lock();
+        let mut found = false;
+        let mut updated_ts: Vec<IdempotencyTombstone> = Vec::new();
+
+        for rec in inner.by_tx_id.values_mut() {
+            if (rec.tx_id == tx_id || rec.wal_tx_id.as_deref() == Some(tx_id))
+                && matches!(
+                    rec.state,
+                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                )
+            {
+                rec.state = next_state;
+                rec.error = None;
+                rec.http_status = if next_state == ActionTxLifecycle::ResultDelivered {
+                    200
+                } else {
+                    409
+                };
+                rec.updated_at_ms = now;
+                found = true;
+                if let Some(ref k) = rec.idempotency_key {
+                    updated_ts.push(IdempotencyTombstone {
+                        role_scope: rec.role_scope.clone(),
+                        key_hash: hash_key(k),
+                        payload_hash: rec.request_hash.clone(),
+                        state: next_state,
+                        tx_id: rec.tx_id.clone(),
+                        wal_tx_id: rec.wal_tx_id.clone(),
+                        created_epoch: rec.created_epoch,
+                        timestamp_ms: now,
+                        expires_at_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                    });
+                }
+            }
+        }
+        for ts in inner.tombstones.values_mut() {
+            if (ts.tx_id == tx_id || ts.wal_tx_id.as_deref() == Some(tx_id))
+                && matches!(
+                    ts.state,
+                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                )
+            {
+                ts.state = next_state;
+                ts.timestamp_ms = now;
+                ts.expires_at_ms = now.saturating_add(TOMBSTONE_TTL_MS);
+                updated_ts.push(ts.clone());
+                found = true;
+            }
+        }
+        let persist_path = inner.persist_path.clone();
+        if let Some(ref path) = persist_path {
+            for ts in &updated_ts {
+                append_tombstone_file_durable(path, ts, true)?;
+                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+                inner.tombstones.insert(sk, ts.clone());
+            }
+        }
+        Ok(found)
     }
 
     /// Marks a committed transaction as having had its response delivered.
@@ -545,14 +709,27 @@ impl IdempotencyStore {
 
     pub fn get_by_tx_id(&self, tx_id: &str) -> Option<ActionTransactionRecord> {
         let inner = self.inner.lock();
-        inner.by_tx_id.get(tx_id).cloned()
+        if let Some(rec) = inner.by_tx_id.get(tx_id) {
+            return Some(rec.clone());
+        }
+        inner
+            .tombstones
+            .values()
+            .find(|ts| ts.tx_id == tx_id)
+            .map(record_from_tombstone)
     }
 
     pub fn get_by_key(&self, role_scope: &str, key: &str) -> Option<ActionTransactionRecord> {
         let sk = scoped_key(role_scope, key);
         let inner = self.inner.lock();
-        let tx_id = inner.by_key.get(&sk)?;
-        inner.by_tx_id.get(tx_id).cloned()
+        if let Some(tx_id) = inner.by_key.get(&sk) {
+            if let Some(rec) = inner.by_tx_id.get(tx_id) {
+                return Some(rec.clone());
+            }
+        }
+        let kh = hash_key(key);
+        let tk = scoped_hash_key(role_scope, &kh);
+        inner.tombstones.get(&tk).map(record_from_tombstone)
     }
 
     /// Seeds a recovered idempotency key discovered in the durable WAL on startup.
@@ -600,6 +777,38 @@ impl IdempotencyStore {
         };
         inner.by_key.insert(sk, wal_tx_id.to_string());
         inner.by_tx_id.insert(wal_tx_id.to_string(), rec);
+    }
+}
+
+fn record_from_tombstone(ts: &IdempotencyTombstone) -> ActionTransactionRecord {
+    ActionTransactionRecord {
+        tx_id: ts.tx_id.clone(),
+        idempotency_key: None,
+        request_hash: ts.payload_hash.clone(),
+        role_scope: ts.role_scope.clone(),
+        operation: "persisted_tombstone".to_string(),
+        state: ts.state,
+        action_executed: matches!(
+            ts.state,
+            ActionTxLifecycle::Committed | ActionTxLifecycle::FinalizationFailed
+        ),
+        executed_steps: 0,
+        wal_tx_id: ts.wal_tx_id.clone(),
+        http_status: if ts.state == ActionTxLifecycle::OutcomeUnknown {
+            409
+        } else {
+            200
+        },
+        result: None,
+        error: if ts.state == ActionTxLifecycle::OutcomeUnknown {
+            Some("outcome_unknown: in-flight marker survived daemon restart; admin reconcile required".to_string())
+        } else {
+            None
+        },
+        created_at_ms: ts.timestamp_ms,
+        updated_at_ms: ts.timestamp_ms,
+        duplicate_hits: 0,
+        created_epoch: ts.created_epoch,
     }
 }
 
@@ -863,6 +1072,55 @@ mod tests {
         restarted.mark_wal_reconciled("wal-unk-1");
         let rec = restarted.get_by_tx_id("wal-unk-1").unwrap();
         assert_eq!(rec.state, ActionTxLifecycle::ResultDelivered);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h3_3a_inflight_marker_survives_restart_as_outcome_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h3_3a_crash_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("idempotency.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = IdempotencyStore::with_persistence(32, 60_000, path.clone());
+        let b1 = store.try_begin_in_epoch(
+            "operator",
+            Some("k-mid-batch-crash"),
+            "tx-crash-1".into(),
+            "act_batch",
+            Some("h-crash"),
+            1,
+        );
+        assert!(matches!(b1, BeginOutcome::Started(_)));
+        // Write durable in-flight marker before first injected effect, then simulate crash (drop without complete).
+        store
+            .mark_executing_durable("tx-crash-1", None, true)
+            .unwrap();
+        drop(store);
+
+        // Restart store from same JSONL file -> key MUST be OutcomeUnknown (409), NOT re-executable!
+        let restarted = IdempotencyStore::with_persistence(32, 60_000, path.clone());
+        let b2 = restarted.try_begin_in_epoch(
+            "operator",
+            Some("k-mid-batch-crash"),
+            "tx-crash-2".into(),
+            "act_batch",
+            Some("h-crash"),
+            1,
+        );
+        assert!(
+            matches!(b2, BeginOutcome::OutcomeUnknown { ref tx_id, .. } if tx_id == "tx-crash-1"),
+            "expected OutcomeUnknown after mid-batch crash, got {b2:?}"
+        );
+        let status = restarted
+            .get_by_key("operator", "k-mid-batch-crash")
+            .expect("tx/status must surface persisted OutcomeUnknown");
+        assert_eq!(status.state, ActionTxLifecycle::OutcomeUnknown);
+        assert_eq!(status.http_status, 409);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
