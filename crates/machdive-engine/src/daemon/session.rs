@@ -25,6 +25,8 @@ pub struct SessionInfo {
     #[serde(default)]
     pub daemon_pid: u32,
     #[serde(default)]
+    pub daemon_start_time: u64,
+    #[serde(default)]
     pub daemon_exe: String,
     pub port: u16,
     #[serde(default)]
@@ -56,6 +58,60 @@ pub fn machdive_home_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     home.join(".machdive")
+}
+
+/// Returns the OS creation time for `pid` (Windows FILETIME 100ns ticks; Linux /proc/<pid>/stat starttime).
+pub fn query_process_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: Valid Win32 API calls with initialized stack FILETIME structs; handle closed unconditionally.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let res = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+            let _ = CloseHandle(handle);
+            res.ok()?;
+            let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            if ticks == 0 {
+                None
+            } else {
+                Some(ticks)
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = txt.rsplit_once(')')?.1;
+        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+        // Field 22 in /proc/<pid>/stat is index 19 after splitting past comm + ')'.
+        let start = fields.get(19)?.parse::<u64>().ok()?;
+        if start == 0 {
+            None
+        } else {
+            Some(start)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns the current daemon process start time for PID-reuse defense (H1).
+pub fn current_process_start_time() -> u64 {
+    query_process_start_time(std::process::id()).unwrap_or(0)
 }
 
 /// Returns the canonical absolute path of the current daemon executable for IPC server identity checks.
@@ -315,6 +371,7 @@ mod tests {
         let sess = SessionInfo {
             pid: std::process::id(),
             daemon_pid: std::process::id(),
+            daemon_start_time: current_process_start_time(),
             daemon_exe: current_daemon_exe(),
             port: 17499,
             session_id: "sid".into(),
@@ -364,6 +421,7 @@ mod tests {
         let original = SessionInfo {
             pid: std::process::id(),
             daemon_pid: std::process::id(),
+            daemon_start_time: current_process_start_time(),
             daemon_exe: current_daemon_exe(),
             port: 17499,
             session_id: "sid".into(),

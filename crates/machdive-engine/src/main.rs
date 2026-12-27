@@ -1434,6 +1434,10 @@ fn send_daemon_http_with_session(
             .get("daemon_pid")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
+        let got_start = wjson
+            .get("daemon_start_time")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         if got_sid != session.session_id {
             return DaemonHttpResult::IdentityMismatch(
                 "tcp_server_identity_mismatch: whoami session_id does not match session.json"
@@ -1445,6 +1449,29 @@ fn send_daemon_http_with_session(
                 "tcp_server_identity_mismatch: whoami daemon_pid {got_pid} != expected {}",
                 session.daemon_pid
             ));
+        }
+        if session.daemon_start_time > 0 && got_start != session.daemon_start_time {
+            return DaemonHttpResult::IdentityMismatch(format!(
+                "tcp_server_identity_mismatch: whoami daemon_start_time {got_start} != expected {}",
+                session.daemon_start_time
+            ));
+        }
+        if session.daemon_start_time > 0 {
+            if let Some(live_start) =
+                crate::daemon::session::query_process_start_time(session.daemon_pid)
+            {
+                if live_start != session.daemon_start_time {
+                    return DaemonHttpResult::IdentityMismatch(format!(
+                        "tcp_server_identity_mismatch: live OS start_time {live_start} != session.json daemon_start_time {}",
+                        session.daemon_start_time
+                    ));
+                }
+            } else {
+                return DaemonHttpResult::IdentityMismatch(
+                    "tcp_server_identity_mismatch: unable to verify live daemon process start time"
+                        .to_string(),
+                );
+            }
         }
     }
     let mut stream = match TcpStream::connect(&addr) {
@@ -1584,5 +1611,92 @@ mod tests {
             matches!(res2, DaemonHttpResult::AmbiguousAfterSend(_)),
             "expected AmbiguousAfterSend, got {res2:?}"
         );
+    }
+
+    #[test]
+    fn h1_cli_refuses_to_send_bearer_token_on_whoami_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let auth_requests = Arc::new(AtomicUsize::new(0));
+        let auth_clone = auth_requests.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _ = listener.set_nonblocking(false);
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            if txt.to_ascii_lowercase().contains("authorization:") {
+                auth_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            let body = r#"{"session_id":"wrong-sid","daemon_pid":9999,"daemon_start_time":123}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let my_start = crate::daemon::session::current_process_start_time();
+        let session = crate::daemon::session::SessionInfo {
+            pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_start_time: my_start,
+            port,
+            session_id: "expected-sid".into(),
+            token: "secret-bearer-token".into(),
+            ..Default::default()
+        };
+        let res = send_daemon_http_with_session(&session, "GET", "/status", None, false);
+        handle.join().unwrap();
+        assert!(
+            matches!(res, DaemonHttpResult::IdentityMismatch(_)),
+            "expected IdentityMismatch, got {res:?}"
+        );
+        assert_eq!(auth_requests.load(Ordering::SeqCst), 0);
+
+        // Also reject rewritten session.json with wrong daemon_start_time even when whoami matches.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let auth2 = Arc::new(AtomicUsize::new(0));
+        let auth2_clone = auth2.clone();
+        let handle2 = std::thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            if txt.to_ascii_lowercase().contains("authorization:") {
+                auth2_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            let body = format!(
+                r#"{{"session_id":"expected-sid","daemon_pid":{},"daemon_start_time":1}}"#,
+                std::process::id()
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let session2 = crate::daemon::session::SessionInfo {
+            pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_start_time: 1,
+            port: port2,
+            session_id: "expected-sid".into(),
+            token: "secret-bearer-token".into(),
+            ..Default::default()
+        };
+        let res2 = send_daemon_http_with_session(&session2, "GET", "/status", None, false);
+        handle2.join().unwrap();
+        if my_start > 1 {
+            assert!(
+                matches!(res2, DaemonHttpResult::IdentityMismatch(_)),
+                "expected IdentityMismatch for spoofed start_time, got {res2:?}"
+            );
+            assert_eq!(auth2.load(Ordering::SeqCst), 0);
+        }
     }
 }

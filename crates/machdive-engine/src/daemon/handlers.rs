@@ -173,6 +173,7 @@ pub async fn handle_session_whoami(State(state): State<Arc<AppState>>) -> Json<V
         "ok": true,
         "session_id": state.tokens.session_id(),
         "daemon_pid": std::process::id(),
+        "daemon_start_time": crate::daemon::session::current_process_start_time(),
     }))
 }
 
@@ -309,6 +310,7 @@ pub async fn handle_session_refresh(
     let session = SessionInfo {
         pid: std::process::id(),
         daemon_pid: std::process::id(),
+        daemon_start_time: crate::daemon::session::current_process_start_time(),
         daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
@@ -537,6 +539,7 @@ pub async fn handle_session_rotate(
     let session = SessionInfo {
         pid: std::process::id(),
         daemon_pid: std::process::id(),
+        daemon_start_time: crate::daemon::session::current_process_start_time(),
         daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
@@ -4117,6 +4120,7 @@ mod session_atomicity_tests {
         let init_sess = SessionInfo {
             pid: std::process::id(),
             daemon_pid: std::process::id(),
+            daemon_start_time: crate::daemon::session::current_process_start_time(),
             daemon_exe: crate::daemon::session::current_daemon_exe(),
             port: 17499,
             session_id: "sid_atom".into(),
@@ -4269,6 +4273,7 @@ mod session_atomicity_tests {
         let init_sess = SessionInfo {
             pid: std::process::id(),
             daemon_pid: std::process::id(),
+            daemon_start_time: crate::daemon::session::current_process_start_time(),
             daemon_exe: crate::daemon::session::current_daemon_exe(),
             port: 17499,
             session_id: "sid_h2_int".into(),

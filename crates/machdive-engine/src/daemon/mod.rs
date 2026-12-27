@@ -473,6 +473,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let session_info = session::SessionInfo {
         pid: std::process::id(),
         daemon_pid: std::process::id(),
+        daemon_start_time: session::current_process_start_time(),
         daemon_exe: session::current_daemon_exe(),
         port: actual_port,
         session_id,

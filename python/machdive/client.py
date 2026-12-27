@@ -143,11 +143,66 @@ def _query_process_image_win(pid: int) -> str:
         k32.CloseHandle(ctypes.c_void_p(proc))
 
 
+def _query_process_start_time(pid: int) -> Optional[int]:
+    """Returns OS process creation time for `pid` (Windows FILETIME 100ns ticks; Linux /proc/<pid>/stat starttime)."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.GetProcessTimes.restype = ctypes.c_int
+        k32.GetProcessTimes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        proc = k32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not proc:
+            return None
+        try:
+            creation = _FILETIME()
+            exit_t = _FILETIME()
+            kernel_t = _FILETIME()
+            user_t = _FILETIME()
+            if not k32.GetProcessTimes(
+                ctypes.c_void_p(proc),
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return None
+            ticks = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            return ticks if ticks > 0 else None
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(proc))
+    stat_path = Path(f"/proc/{int(pid)}/stat")
+    if stat_path.is_file():
+        try:
+            txt = stat_path.read_text(encoding="ascii", errors="replace")
+            after_comm = txt.rsplit(")", 1)[1]
+            fields = after_comm.split()
+            val = int(fields[19])
+            return val if val > 0 else None
+        except Exception:
+            return None
+    return None
+
+
 def _verify_win_pipe_server(
     k32: Any,
     handle: Any,
     expected_pid: Optional[int],
     expected_exe: Optional[str],
+    expected_start_time: Optional[int] = None,
 ) -> None:
     """Verifies Windows named-pipe server PID, token user SID, and executable path before auth."""
     k32.GetNamedPipeServerProcessId.restype = ctypes.c_int
@@ -175,6 +230,12 @@ def _verify_win_pipe_server(
             raise MachDiveError(
                 f"ipc_server_identity_mismatch: server exe '{srv_exe}' != expected daemon_exe '{exp_exe}'"
             )
+    if expected_start_time and expected_start_time > 0:
+        live_start = _query_process_start_time(server_pid)
+        if live_start is None or int(live_start) != int(expected_start_time):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: server start_time {live_start} != expected {expected_start_time}"
+            )
 
 
 class _LocalIpcHttpConn:
@@ -187,12 +248,14 @@ class _LocalIpcHttpConn:
         timeout: float = 15.0,
         expected_pid: Optional[int] = None,
         expected_exe: Optional[str] = None,
+        expected_start_time: Optional[int] = None,
     ) -> None:
         self.ipc_path = ipc_path
         self.port = port
         self.timeout = timeout
         self.expected_pid = expected_pid
         self.expected_exe = expected_exe
+        self.expected_start_time = expected_start_time
         self._buf = bytearray()
         self._closed = False
         self._handle: Any = None
@@ -286,7 +349,13 @@ class _LocalIpcHttpConn:
             if handle and handle != invalid:
                 # H1: Verify server PID, token user SID, and executable image path BEFORE sending any credentials.
                 try:
-                    _verify_win_pipe_server(k32, handle, self.expected_pid, self.expected_exe)
+                    _verify_win_pipe_server(
+                        k32,
+                        handle,
+                        self.expected_pid,
+                        self.expected_exe,
+                        self.expected_start_time,
+                    )
                 except Exception:
                     k32.CloseHandle(ctypes.c_void_p(handle))
                     raise
@@ -672,6 +741,7 @@ class MachDiveClient:
         self._session_port: Optional[int] = None
         self._session_id: Optional[str] = None
         self._daemon_pid: Optional[int] = None
+        self._daemon_start_time: Optional[int] = None
         self._daemon_exe: Optional[str] = None
         self._ipc_path: Optional[str] = None
         self._tcp_verified_port: Optional[int] = None
@@ -726,6 +796,7 @@ class MachDiveClient:
             timeout=timeout,
             expected_pid=self._daemon_pid,
             expected_exe=self._daemon_exe,
+            expected_start_time=self._daemon_start_time,
         )
 
     def _checkin_ipc_conn(self, ipc: _LocalIpcHttpConn) -> None:
@@ -797,6 +868,8 @@ class MachDiveClient:
             self._session_id = str(data["session_id"]) if data.get("session_id") else None
             raw_pid = data.get("daemon_pid") or data.get("pid")
             self._daemon_pid = int(raw_pid) if raw_pid else None
+            raw_start = data.get("daemon_start_time")
+            self._daemon_start_time = int(raw_start) if raw_start else None
             self._daemon_exe = str(data["daemon_exe"]) if data.get("daemon_exe") else None
             self._ipc_path = str(data["ipc_path"]) if data.get("ipc_path") else None
             if data.get("refresh_token"):
@@ -853,6 +926,18 @@ class MachDiveClient:
             raise MachDiveError(
                 "tcp_server_identity_mismatch: /session/whoami daemon_pid does not match session.json"
             )
+        if self._daemon_start_time and self._daemon_start_time > 0:
+            got_start = int(info.get("daemon_start_time", 0) or 0)
+            if got_start != self._daemon_start_time:
+                raise MachDiveError(
+                    "tcp_server_identity_mismatch: /session/whoami daemon_start_time does not match session.json"
+                )
+            if self._daemon_pid:
+                live_start = _query_process_start_time(self._daemon_pid)
+                if live_start is None or int(live_start) != self._daemon_start_time:
+                    raise MachDiveError(
+                        "tcp_server_identity_mismatch: live OS daemon start_time does not match session.json"
+                    )
         self._tcp_verified_port = self._port
 
     def _health_ok(self) -> bool:
@@ -948,10 +1033,12 @@ class MachDiveClient:
         raise MachDiveError("Timed out waiting for MachDive daemon to become healthy")
 
     def refresh_session(self) -> Dict[str, Any]:
-        """Renews non-admin tokens via POST /session/refresh using refresh_token from session.json."""
+        """Renews non-admin tokens via POST /session/refresh using verified server identity (H1)."""
         self._load_session()
         if not self._port or not self._refresh_token:
             raise MachDiveError("No refresh_token available in session.json")
+        # H1: Always verify /session/whoami (session_id, daemon_pid, daemon_start_time) before transmitting refresh_token.
+        self._verify_tcp_whoami(timeout=3.0)
         body = json.dumps({"refresh_token": self._refresh_token}).encode("utf-8")
         conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=5.0)
         try:
@@ -1238,6 +1325,8 @@ class MachDiveClient:
 
     def ws_auth_headers(self) -> Dict[str, str]:
         self.ensure_running()
+        if not self._ipc_path:
+            self._verify_tcp_whoami(timeout=3.0)
         return {"Authorization": f"Bearer {self._token}"}
 
     def create_ws_ticket(self) -> Dict[str, Any]:
