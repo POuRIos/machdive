@@ -1268,12 +1268,26 @@ class MachDiveClient:
         reason: str = "",
         ttl_secs: int = 60,
         idempotency_key: Optional[str] = None,
+        target_process: Optional[str] = None,
+        target_app: Optional[str] = None,
+        verify_change: bool = False,
     ) -> Dict[str, Any]:
         idem = idempotency_key or str(uuid.uuid4())
+        payload: Dict[str, Any] = {
+            "steps": steps,
+            "reason": reason,
+            "ttl_secs": ttl_secs,
+            "idempotency_key": idem,
+            "verify_change": verify_change,
+        }
+        if target_process is not None:
+            payload["target_process"] = target_process
+        if target_app is not None:
+            payload["target_app"] = target_app
         return self._request(
             "POST",
             "/approval/request",
-            {"steps": steps, "reason": reason, "ttl_secs": ttl_secs, "idempotency_key": idem},
+            payload,
             idempotency_key=idem,
         )
 
@@ -1378,6 +1392,8 @@ class MachDiveClient:
         settle_quiet_ms: int = 90,
         return_observation: bool = False,
         idempotency_key: Optional[str] = None,
+        target_process: Optional[str] = None,
+        target_app: Optional[str] = None,
     ) -> Dict[str, Any]:
         idem = idempotency_key or str(uuid.uuid4())
         payload: Dict[str, Any] = {
@@ -1391,6 +1407,10 @@ class MachDiveClient:
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
+        if target_process is not None:
+            payload["target_process"] = target_process
+        if target_app is not None:
+            payload["target_app"] = target_app
         return self._request("POST", "/act", payload, timeout=30.0, idempotency_key=idem)
 
     def clip(

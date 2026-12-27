@@ -29,8 +29,8 @@ use machdive_core::protocol::{
     ObserveRequest, ObserveResponse, Rect, ReflexRequest, WatchEvent, WatchRequest, WatchResponse,
 };
 use machdive_core::security::{
-    steps_fingerprint, validate_clip_path, validate_host_header, validate_origin_header,
-    verify_canonical_clip_target, AuthError, Role,
+    approval_request_fingerprint, canonical_approval_steps, validate_clip_path,
+    validate_host_header, validate_origin_header, verify_canonical_clip_target, AuthError, Role,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -912,11 +912,18 @@ pub struct ApprovalRequestBody {
     ttl_secs: Option<u64>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    target_process: Option<String>,
+    #[serde(default)]
+    target_app: Option<String>,
+    #[serde(default)]
+    verify_change: bool,
 }
 
-/// Shared approval registration helper used by BOTH HTTP `/approval/request` and voice/interact
-/// so every approval request carries `token_epoch`, `summary_hash`, `requires_physical`, and HUD
-/// display binding (H2, H5).
+/// Shared approval registration helper used by HTTP `/approval/request` and voice/interact
+/// so every approval request carries `token_epoch`, canonical `machdive/approval/v2` fingerprint,
+/// `summary_hash`, `requires_physical`, and HUD display binding (H2, H5).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_approval_request(
     state: &Arc<AppState>,
     steps: &[ActionStep],
@@ -924,15 +931,25 @@ pub(crate) fn register_approval_request(
     ttl_secs: u64,
     role: Role,
     source: &str,
+    batch_target_process: Option<&str>,
+    batch_target_app: Option<&str>,
+    verify_change: bool,
 ) -> Result<(machdive_core::security::PendingApprovalView, bool, String), String> {
-    let steps_hash = steps_fingerprint(steps);
-    let steps_preview = preview_action_steps(steps);
+    let canonical_steps = canonical_approval_steps(steps, batch_target_process, batch_target_app);
+    let steps_hash = approval_request_fingerprint(
+        steps,
+        batch_target_process,
+        batch_target_app,
+        verify_change,
+        false,
+    );
+    let steps_preview = preview_action_steps(&canonical_steps);
     let summary = summarize_approval_steps(&steps_preview);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let auth_epoch = state.tokens.token_epoch();
     let ttl_secs = ttl_secs.clamp(10, 300);
     let policy = state.approvals.physical_approval_policy();
-    let batch_is_sensitive = steps.iter().any(|s| {
+    let batch_is_sensitive = canonical_steps.iter().any(|s| {
         matches!(
             s,
             ActionStep::Type { .. }
@@ -981,16 +998,42 @@ pub(crate) fn register_approval_request(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let batch_tag = batch_target_process
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" target={}", s.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let app_tag = batch_target_app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" app={s}"))
+        .unwrap_or_default();
     let hud_label = format!(
-        "id={} {} fp={} role={} ttl={}s",
+        "id={} {}{}{} fp={} verify={} role={} ttl={}s",
         &req_id[..req_id.len().min(8)],
         redacted_hud_summary,
+        batch_tag,
+        app_tag,
         &steps_hash[..12],
+        verify_change,
         role.as_str(),
         ttl_secs
     );
     let summary_hash = machdive_core::security::sha256_hex(
-        format!("{req_id}|{steps_hash}|{hud_label}|{}", role.as_str()).as_bytes(),
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            machdive_core::security::APPROVAL_FINGERPRINT_DOMAIN,
+            req_id,
+            steps_hash,
+            hud_label,
+            batch_target_process
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+            batch_target_app.map(str::trim).unwrap_or_default(),
+            verify_change,
+            role.as_str()
+        )
+        .as_bytes(),
     );
     let view = state.approvals.request_with_epoch(
         req_id.clone(),
@@ -1065,6 +1108,9 @@ pub async fn handle_approval_request(
         req.ttl_secs.unwrap_or(60),
         role,
         "http",
+        req.target_process.as_deref(),
+        req.target_app.as_deref(),
+        req.verify_change,
     ) {
         Ok((view, requires_physical, summary_hash)) => Json(json!({
             "ok": true,

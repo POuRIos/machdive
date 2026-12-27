@@ -463,6 +463,8 @@ pub async fn execute_voice_tool_call_with_id(
                     "settle_quiet_ms",
                     "return_observation",
                     "idempotency_key",
+                    "target_process",
+                    "target_app",
                 ],
                 tool_name,
             )?;
@@ -905,6 +907,9 @@ pub async fn interact_internal(
                         60,
                         eff_role,
                         req.mode.as_str(),
+                        None,
+                        None,
+                        false,
                     )
                     .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e))?;
                 let req_id = view.request_id.clone();

@@ -45,10 +45,128 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Deterministic SHA-256 hex digest binding a human approval token to the exact action batch.
+pub const APPROVAL_FINGERPRINT_DOMAIN: &str = "machdive/approval/v2";
+
+fn normalize_target_process(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn normalize_target_app(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Resolves the effective `target_process` and `target_app` on every keyboard step
+/// so the canonical approval payload matches exactly what executes (H5).
+pub fn canonical_approval_steps(
+    steps: &[ActionStep],
+    batch_target_process: Option<&str>,
+    batch_target_app: Option<&str>,
+) -> Vec<ActionStep> {
+    let batch_proc = normalize_target_process(batch_target_process);
+    let batch_app = normalize_target_app(batch_target_app);
+    steps
+        .iter()
+        .cloned()
+        .map(|mut step| {
+            match &mut step {
+                ActionStep::Type {
+                    target_process,
+                    target_app,
+                    ..
+                }
+                | ActionStep::Paste {
+                    target_process,
+                    target_app,
+                    ..
+                }
+                | ActionStep::Press {
+                    target_process,
+                    target_app,
+                    ..
+                }
+                | ActionStep::KeyDown {
+                    target_process,
+                    target_app,
+                    ..
+                }
+                | ActionStep::KeyUp {
+                    target_process,
+                    target_app,
+                    ..
+                } => {
+                    let eff_proc =
+                        normalize_target_process(target_process.as_deref()).or(batch_proc.clone());
+                    let eff_app =
+                        normalize_target_app(target_app.as_deref()).or(batch_app.clone());
+                    *target_process = eff_proc;
+                    *target_app = eff_app;
+                }
+                _ => {}
+            }
+            step
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct CanonicalApprovalEnvelope<'a> {
+    domain: &'a str,
+    steps: Vec<ActionStep>,
+    target_process: Option<String>,
+    target_app: Option<String>,
+    verify_change: bool,
+    allow_destructive: bool,
+}
+
+/// Deterministic, versioned, domain-separated SHA-256 hex digest binding a human approval token
+/// to the entire executable request: resolved per-step effective targets, batch-level targets,
+/// and behavior-changing flags (`machdive/approval/v2`).
+pub fn approval_request_fingerprint(
+    steps: &[ActionStep],
+    batch_target_process: Option<&str>,
+    batch_target_app: Option<&str>,
+    verify_change: bool,
+    allow_destructive: bool,
+) -> String {
+    let envelope = CanonicalApprovalEnvelope {
+        domain: APPROVAL_FINGERPRINT_DOMAIN,
+        steps: canonical_approval_steps(steps, batch_target_process, batch_target_app),
+        target_process: normalize_target_process(batch_target_process),
+        target_app: normalize_target_app(batch_target_app),
+        verify_change,
+        allow_destructive,
+    };
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(APPROVAL_FINGERPRINT_DOMAIN.as_bytes());
+    payload.push(0);
+    if let Ok(json_bytes) = serde_json::to_vec(&envelope) {
+        payload.extend_from_slice(&json_bytes);
+    }
+    sha256_hex(&payload)
+}
+
+/// Computes the canonical `machdive/approval/v2` fingerprint for an `ActBatchRequest`.
+pub fn act_request_fingerprint(
+    req: &crate::protocol::ActBatchRequest,
+    effective_allow_destructive: bool,
+) -> String {
+    approval_request_fingerprint(
+        &req.steps,
+        req.target_process.as_deref(),
+        req.target_app.as_deref(),
+        req.verify_change,
+        effective_allow_destructive,
+    )
+}
+
+/// Deterministic SHA-256 hex digest binding a human approval token to the exact action batch
+/// using the `machdive/approval/v2` canonical envelope with no batch-level overrides.
 pub fn steps_fingerprint(steps: &[ActionStep]) -> String {
-    let serialized = serde_json::to_vec(steps).unwrap_or_default();
-    sha256_hex(&serialized)
+    approval_request_fingerprint(steps, None, None, false, false)
 }
 
 /// Least-privilege access roles enforced on HTTP, WebSocket, and MCP endpoints.
@@ -1295,7 +1413,9 @@ impl ApprovalStore {
             return Err("Approval token epoch mismatch (session rotated or revoked)".to_string());
         }
         if !ct_eq(expected_steps_hash.as_bytes(), steps_hash.as_bytes()) {
-            return Err("approval_token does not match the submitted action steps".to_string());
+            return Err(format!(
+                "approval_fingerprint_mismatch: stored_hash={steps_hash} submitted_hash={expected_steps_hash}"
+            ));
         }
         Ok(())
     }
@@ -1364,7 +1484,10 @@ impl ApprovalStore {
             return Err("Approval token epoch mismatch (session rotated or revoked)".to_string());
         }
         if !ct_eq(expected_steps_hash.as_bytes(), rec.steps_hash.as_bytes()) {
-            return Err("approval_token does not match the submitted action steps".to_string());
+            return Err(format!(
+                "approval_fingerprint_mismatch: stored_hash={} submitted_hash={expected_steps_hash}",
+                rec.steps_hash
+            ));
         }
         rec.state = ApprovalState::Consumed;
         rec.token = None;

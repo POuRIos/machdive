@@ -7,7 +7,7 @@ use machdive_core::protocol::{
     WatchEvent, WatchRequest,
 };
 use machdive_core::safety::SafetyGuard;
-use machdive_core::security::{sha256_hex, steps_fingerprint, ApprovalStepPreview, Role};
+use machdive_core::security::{act_request_fingerprint, sha256_hex, ApprovalStepPreview, Role};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -218,11 +218,12 @@ pub fn validate_batch_steps(
     // Determine whether destructive / non-allowlisted actions are authorized out-of-band.
     // Perform READ-ONLY verification here so a failed pre-mutation strict-audit INTENT never
     // consumes a single-use approval_token!
-    let destructive_authorized = if role == Role::Admin && req.allow_destructive {
+    let effective_allow_destructive = role == Role::Admin && req.allow_destructive;
+    let approval_fp = act_request_fingerprint(&req, false);
+    let destructive_authorized = if effective_allow_destructive {
         true
     } else if let Some(ref tok) = req.approval_token {
-        let fp = steps_fingerprint(&req.steps);
-        match state.approvals.verify_unconsumed(tok, &fp) {
+        match state.approvals.verify_unconsumed(tok, &approval_fp) {
             Ok(()) => true,
             Err(e) => {
                 state
@@ -399,8 +400,7 @@ pub fn validate_batch_steps(
             ));
         }
         let has_token_approval = if let Some(ref tok) = req.approval_token {
-            let fp = steps_fingerprint(&req.steps);
-            state.approvals.verify_unconsumed(tok, &fp).is_ok()
+            state.approvals.verify_unconsumed(tok, &approval_fp).is_ok()
         } else {
             false
         };
@@ -484,7 +484,9 @@ pub async fn act_internal_with_epoch(
     auth_epoch: u64,
 ) -> Result<ActBatchResponse, ActValidationError> {
     let idem_key = normalize_idempotency_key(req.idempotency_key.as_deref());
-    let req_hash = steps_fingerprint(&req.steps);
+    let effective_allow_destructive = role == Role::Admin && req.allow_destructive;
+    let req_hash = act_request_fingerprint(&req, effective_allow_destructive);
+    let approval_fp = act_request_fingerprint(&req, false);
     let waiter_map_key = idem_key
         .as_ref()
         .map(|k| format!("{}:act:{k}", role.as_str()));
@@ -652,11 +654,10 @@ pub async fn act_internal_with_epoch(
     };
 
     let wal_receipt = if state.strict_audit && has_sensitive {
-        let fp = steps_fingerprint(&req.steps);
         let detail = if let Some(ref k) = idem_key {
-            format!("steps={} hash={} idem={k}", req.steps.len(), &fp[..12])
+            format!("steps={} hash={} idem={k}", req.steps.len(), &req_hash[..12])
         } else {
-            format!("steps={} hash={}", req.steps.len(), &fp[..12])
+            format!("steps={} hash={}", req.steps.len(), &req_hash[..12])
         };
         match state.audit.begin_transaction(
             AuditCategory::Destructive,
@@ -686,8 +687,16 @@ pub async fn act_internal_with_epoch(
 
     // Consume single-use approval_token ONLY AFTER durable write-ahead INTENT has succeeded.
     if let Some(ref tok) = req.approval_token {
-        let fp = steps_fingerprint(&req.steps);
-        if let Err(e) = state.approvals.consume_in_epoch(tok, &fp, auth_epoch) {
+        if let Err(e) = state
+            .approvals
+            .consume_in_epoch(tok, &approval_fp, auth_epoch)
+        {
+            state.audit.record(
+                AuditCategory::Approval,
+                role.as_str(),
+                "denied",
+                e.clone(),
+            );
             if let Some(rc) = wal_receipt {
                 let _ = state.audit.finalize_transaction(rc, false, &e);
             }
@@ -707,7 +716,7 @@ pub async fn act_internal_with_epoch(
             AuditCategory::Approval,
             role.as_str(),
             "consumed",
-            format!("steps_hash={}", &fp[..12]),
+            format!("steps_hash={}", &approval_fp[..12]),
         );
     }
 
@@ -2140,7 +2149,7 @@ pub(crate) mod tests {
         let steps = vec![ActionStep::CloseWindow {
             app: "Notepad".into(),
         }];
-        let fp = steps_fingerprint(&steps);
+        let fp = machdive_core::security::steps_fingerprint(&steps);
         let previews = preview_action_steps(&steps);
         state
             .approvals
@@ -2624,6 +2633,194 @@ pub(crate) mod tests {
             ));
         }
         state.safety.set_hardware_hooks_status(true, false, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h5_approval_fingerprint_binds_batch_target_process_and_flags() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h5_fp_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut state = make_test_state(dir.join("audit.jsonl"), Arc::new(AtomicUsize::new(0)));
+        state.strict_audit = false;
+        let typed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        state.input = Arc::new(Box::new(RecordingInput {
+            typed: typed.clone(),
+            pasted: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            combos: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }));
+        let fg_hwnd = Arc::new(std::sync::atomic::AtomicU64::new(20));
+        let windows = Arc::new(parking_lot::RwLock::new(vec![
+            mk_win(20, "Notes - Notepad", "notepad.exe", true),
+            mk_win(30, "Browser - Chrome", "chrome.exe", false),
+        ]));
+        state.a11y = Arc::new(Box::new(DynamicWindowA11y {
+            fg_hwnd: fg_hwnd.clone(),
+            windows: windows.clone(),
+            switch_on_list_after: None,
+            list_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        state
+            .approvals
+            .set_physical_approval_policy(machdive_core::security::PhysicalApprovalPolicy::DisabledDev);
+
+        let steps = vec![ActionStep::Type {
+            text: "hi".into(),
+            enter: false,
+            target_app: None,
+            target_process: None,
+        }];
+        let state_arc = Arc::new(state);
+        let (view_notepad, _, _sum_notepad) =
+            crate::daemon::handlers::register_approval_request(
+                &state_arc,
+                &steps,
+                "test".into(),
+                60,
+                Role::Operator,
+                "http",
+                Some("notepad.exe"),
+                None,
+                false,
+            )
+            .unwrap();
+        let fp_notepad = view_notepad.steps_hash.clone();
+        let tok = state_arc
+            .approvals
+            .decide(&view_notepad.request_id, true, "tok_h5_target".into())
+            .unwrap()
+            .approval_token
+            .unwrap();
+
+        // 1. Approve for notepad.exe, then swap batch-level target_process to chrome.exe -> MUST be denied and audited with both hashes!
+        fg_hwnd.store(30, std::sync::atomic::Ordering::SeqCst);
+        let req_swapped = ActBatchRequest {
+            steps: steps.clone(),
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: Some(tok.clone()),
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("h5-swap-1".into()),
+            target_process: Some("chrome.exe".into()),
+            target_app: None,
+        };
+        let res = act_internal(&state_arc, req_swapped, Role::Operator).await;
+        match res {
+            Err(ActValidationError::Forbidden(msg)) => {
+                assert!(msg.contains(&fp_notepad), "expected stored hash in {msg}");
+                assert!(msg.contains("submitted_hash="), "expected submitted hash in {msg}");
+            }
+            other => panic!("Expected Forbidden mismatch error, got {other:?}"),
+        }
+        let audit_entries = state_arc.audit.since(0, 50);
+        assert!(audit_entries.iter().any(|e| {
+            e.outcome == "denied"
+                && e.detail.contains(&fp_notepad)
+                && e.detail.contains("submitted_hash=")
+        }));
+
+        // 2. Same steps + same target_process -> allowed once, replay denied!
+        fg_hwnd.store(20, std::sync::atomic::Ordering::SeqCst);
+        let req_ok = ActBatchRequest {
+            steps: steps.clone(),
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: Some(tok.clone()),
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("h5-ok-1".into()),
+            target_process: Some("notepad.exe".into()),
+            target_app: None,
+        };
+        assert!(act_internal(&state_arc, req_ok, Role::Operator)
+            .await
+            .is_ok());
+        let req_replay = ActBatchRequest {
+            steps: steps.clone(),
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: Some(tok),
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("h5-replay-2".into()),
+            target_process: Some("notepad.exe".into()),
+            target_app: None,
+        };
+        assert!(matches!(
+            act_internal(&state_arc, req_replay, Role::Operator).await,
+            Err(ActValidationError::Forbidden(_))
+        ));
+
+        // 3. Step-level target_process overriding batch-level target_process changes fingerprint.
+        let steps_override = vec![ActionStep::Type {
+            text: "hi".into(),
+            enter: false,
+            target_app: None,
+            target_process: Some("chrome.exe".into()),
+        }];
+        let fp_override = machdive_core::security::approval_request_fingerprint(
+            &steps_override,
+            Some("notepad.exe"),
+            None,
+            false,
+            false,
+        );
+        assert_ne!(fp_override, fp_notepad);
+
+        // 4. target_app and verify_change also change fingerprint.
+        let fp_app = machdive_core::security::approval_request_fingerprint(
+            &steps,
+            Some("notepad.exe"),
+            Some("Notes"),
+            false,
+            false,
+        );
+        let fp_verify = machdive_core::security::approval_request_fingerprint(
+            &steps,
+            Some("notepad.exe"),
+            None,
+            true,
+            false,
+        );
+        assert_ne!(fp_app, fp_notepad);
+        assert_ne!(fp_verify, fp_notepad);
+
+        // 5. Voice-bound foreground process matches HUD summary hash and canonical fingerprint.
+        let (voice_view, _, voice_sum) = crate::daemon::handlers::register_approval_request(
+            &state_arc,
+            &steps_override,
+            "voice bind".into(),
+            60,
+            Role::Operator,
+            "voice",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let expected_voice_fp = machdive_core::security::approval_request_fingerprint(
+            &steps_override,
+            None,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(voice_view.steps_hash, expected_voice_fp);
+        assert_eq!(
+            voice_view.steps_preview[0].details["target_process"].as_str(),
+            Some("chrome.exe")
+        );
+        assert!(!voice_sum.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
