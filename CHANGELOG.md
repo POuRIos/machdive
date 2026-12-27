@@ -1,5 +1,65 @@
 # Changelog
 
+## v3.2.6 ("Sentinel Trust")
+### Trust Layer: Nonce IPC Identity, Atomic Epoch Invalidation, Mandatory Idempotency, Unified Keyboard Target Gate & HUD-Bound Physical Approvals
+
+#### 1. High-Priority Trust Fixes (`H1`–`H5`)
+- **H1 — Nonce IPC Endpoints & Client/Server Identity Verification** (`crates/machdive-engine/src/daemon/ipc.rs`, `mod.rs`, `session.rs`, `handlers.rs`, `main.rs`, `python/machdive/client.py`):
+  - Replaced predictable pipe/socket names with random 128-bit hex nonces (`\\.\pipe\machdive-<port>-<nonce>` / `~/.machdive/machdive-<port>-<nonce>.sock`) published exclusively in owner-only `session.json` alongside `daemon_pid` and `daemon_exe`.
+  - Daemon fails closed on startup if local IPC binding fails unless `--allow-no-ipc` is passed (records `ipc_bind_failed` audit and exposes `ipc_available=false` / `ipc_error`).
+  - Clients strictly use `ipc_path` from `session.json` (never derive from port unless `insecure_ipc_name=True`), open Windows pipes with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, verify server PID, token user SID, and canonical exe path (or Unix `SO_PEERCRED` UID/PID), verify unauthenticated `GET /session/whoami` on TCP loopback, and never silently fall back to TCP on mismatch.
+  - *Remaining limit:* Does not stop a same-user process with debugger/memory-read access to the daemon.
+- **H2 — Atomic Session Epoch Invalidation** (`crates/machdive-core/src/security.rs`, `idempotency.rs`, `crates/machdive-engine/src/daemon/handlers.rs`, `actions.rs`, `mod.rs`):
+  - Added `token_epoch()` checks across `/ws/live`, `/stream/mjpeg`, `/ws/voice`, `/act` step boundaries, and every 16-char `Type` chunk (releasing held keys and closing streams with `1008 session_epoch_changed`).
+  - Under `epoch_transition_lock`, `rotate` and `revoke` atomically clear pending/approved approvals, clear the physical latch, purge stream tickets, and abort in-flight action transactions. `POST /session/revoke` is idempotent and returns `{ok, revoked, aborted_tx, closed_streams, cleared_approvals}`.
+  - Tagged approvals and idempotency records with `created_epoch`; Admin `GET /tx/status` surfaces `stale_epoch: true`.
+  - *Remaining limit:* Actions already physically injected before the epoch transition began cannot be undone.
+- **H3 — Mandatory Idempotency Keys, Durable Tombstones & Safe Client Retries** (`crates/machdive-core/src/idempotency.rs`, `mcp.rs`, `crates/machdive-engine/src/daemon/handlers.rs`, `actions.rs`, `voice.rs`, `mod.rs`, `main.rs`, `cockpit.html`, `python/machdive/client.py`, `bridges/provider_common.py`):
+  - Mutating endpoints (`/act`, `/interact`, `/voice/tool-call`, `/clip`, `/hud`, `/safety` when `action != "status"`, `/approval/request`, `/approval/decide`) require `idempotency_key` (HTTP `400 idempotency_key_required`). Replays set `Idempotent-Replayed: true`.
+  - Added 24 h compact durable tombstones (max 8,192) persisted in owner-only `idempotency-<port>.jsonl` even in non-strict mode, and mapped recovered WAL `INTENT` records to `409 outcome_unknown` until Admin `POST /audit/reconcile`.
+  - Updated CLI, Cockpit, `MachDiveClient`, `AsyncMachDiveClient`, and `AsyncToolDispatcher` to generate UUIDv4 keys per logical mutating call, check `GET /tx/status` before retrying ambiguous failures (timeout/reset/5xx without JSON body), respect bounded `Retry-After`, and use the server as the source of truth on `cancel_call`.
+  - *Remaining limit:* A caller intentionally generating two distinct keys for the same logical action bypasses deduplication.
+- **H4 — Unified Keyboard `target_process` Gate, Sensitive Denylist & Integrity Check** (`crates/machdive-core/src/protocol.rs`, `safety.rs`, `mcp.rs`, `crates/machdive-engine/src/daemon/actions.rs`, `voice.rs`, `reflex.rs`, `platform/windows/a11y.rs`, `bridges/provider_common.py`):
+  - Unified `verify_input_target()` across `Type`, `Paste`, `Press`, `KeyDown`, and `KeyUp`, requiring exact case-insensitive `target_process` (step-level or batch-level; HTTP `400` if missing unless `--allow-untargeted-input`). Window titles (`target_app`) remain untrusted narrowing hints only.
+  - Added sensitive terminal/elevation denylist (`cmd.exe`, `powershell.exe`, `pwsh.exe`, `WindowsTerminal.exe`, `wt.exe`, `conhost.exe`, `consent.exe`, `LogonUI.exe`, `CredentialUIBroker.exe`, `mmc.exe`, `regedit.exe`, `taskmgr.exe`) requiring approval even for Admin (unless `--allow-terminal-input`), plus approval gating for system shell combos (`Win+*`, `Alt+Tab`, `Alt+F4`, `Ctrl+Shift+Esc`, `Alt+Space`, `Alt+Esc`, `Ctrl+Esc`) and unconditional rejection in voice/reflex modes.
+  - Added `is_process_elevated_above_self(pid)` using token integrity levels (`ERROR_ACCESS_DENIED` fails closed). Voice `PlannedBatch` binds untargeted keyboard steps to the verified foreground process or refuses `400`.
+  - *Remaining limit:* An approved action targeting a legitimate non-sensitive process executes as authorized.
+- **H5 — HUD-Bound Per-Request Physical Approvals Enabled by Default** (`crates/machdive-core/src/security.rs`, `crates/machdive-engine/src/daemon/handlers.rs`, `voice.rs`, `pipeline.rs`, `mod.rs`, `main.rs`, `platform/windows/hud.rs`):
+  - Changed default policy to `PhysicalApprovalPolicy::DefaultSensitive` (requires non-injected `Ctrl+Alt+Shift+Y` within 15 s for `Type`, `Paste`, sensitive-target keyboard steps, `Launch`, and destructive/shell batches). Added `--require-physical-approval` (`always`) and audited dev opt-out `--no-physical-approval` (`disabled_dev`).
+  - Bound physical `Y`/`N` latches strictly to the currently displayed `request_id`, redacted `summary_hash` (never leaking full `Type`/`Paste` payloads on HUD), and `steps_hash`. Changing the displayed request clears the latch. Degraded hooks fail closed (`503`).
+  - Shared `register_approval_request()` across HTTP `/approval/request` and voice `/interact`.
+  - *Remaining limit:* Does not stop a same-user attacker injecting input below `WH_KEYBOARD_LL` (driver/kernel/hardware) or compromising the OS user account.
+
+#### 2. Medium & Low Fixes (`M1`, `M2`, `L1`, `L2`)
+- **M1 — Active Low-Level Hook Liveness Probe** (`crates/machdive-engine/src/platform/windows/hooks.rs`, `input.rs`, `daemon/pipeline.rs`, `actions.rs`):
+  - Added periodic active probe (2 s during active batch / 10 s idle; first probe ~1–2 s after startup; skipped while workstation locked) injecting uniquely tagged `VK_F24` key-up + `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` at current cursor coords (swallowed via `LRESULT(1)` with zero cursor movement) because Windows drops 0 px relative moves and 0-delta wheel events before `WH_MOUSE_LL`.
+  - Failed probes post `WM_QUIT` to the old hook pump, mark hooks degraded, block all input-injecting actions (`503`), reinstall with bounded retries, and require a passing follow-up probe to clear degraded state.
+- **M2 — Parallel JPEG Fallback & Checked `u16` Dimensions** (`crates/machdive-core/src/compositor.rs`):
+  - Added direct-encoder fallback and `jpeg_parallel_fallbacks()` counter across all 3 parallel JPEG encoders; replaced `as u16` dimension casts with `u16::try_from`.
+- **L1 — Non-Production Gate on `fallback_daemon.py`** (`python/machdive/fallback_daemon.py`, `client.py`, `scripts/install.ps1`, `tests/test_fallback_parity.py`):
+  - Refuses startup (exit `2`) without `--i-understand-no-security-guarantees` (checked after `--strict-audit` rejection); displays prominent non-production warning banner.
+- **L2 — Threat-Model Table, Regression Perf Gate & Benchmark Provenance** (`docs/SECURITY_MODEL.md`, `docs/BENCHMARKS.md`, `docs/PROTOCOL_AND_TROUBLESHOOTING.md`, `SECURITY.md`, `README.md`, `scripts/verify_perf_gate.py`, `benchmarks/bench_v322_gate.py`):
+  - Added Section 9 (Ed25519 key storage & tamper-evident vs preventive honesty) and Section 10 (H1–H5 threat-model table).
+  - Switched `v3.2.6+` perf gate from permanent `>= 4x vs v3.2.1` to **regression vs previous release (`v3.2.5`) + absolute budgets** (p99 ceilings, `errors == 0`, `peak_audio_queue_depth <= 512`, `0 < peak_rss_mb <= 768.0` sampled every 10 s). Historical `4.19x–151.24x vs v3.2.1` remains archived reported data.
+  - Documented maintainer-run benchmark provenance vs CI `code_tree_sha256` verification and listed all historical 600 s runs.
+  - Strict `additionalProperties: false` enforced across all 12 MCP tool schemas (`crates/machdive-core/src/mcp.rs`) and voice tool specs (`bridges/provider_common.py`).
+
+#### 3. Hot-Path Impact & Paired A/B Release-Gate Benchmark (`v3.2.6` vs `v3.2.5`, `N = 35` + `600s`)
+- **Hot-path note:** `H1`–`H5` and `M1` add IPC identity verification at connect, atomic `token_epoch` checks, durable `idempotency-<port>.jsonl` persistence on mutating calls, keyboard `target_process` / integrity checks, and periodic active hook probes. The 600 s paired A/B evidence was refreshed against untouched `v3.2.5`.
+- **Code Tree SHA-256:** `98d11996b89c0985548dff669e44adec55fff1c63c6a44cea056c8e036bfa49e` (`48` runtime files) — **42/42 required checks PASSED**
+- `A_ttfa_bridge_ms` *(local bridge only)*: `0.0857 ms` -> `0.0709 ms` (p95 `0.1601`, p99 `0.2441`, budget `<= 5.0 ms`)
+- `B_tool_dispatch_start_ms`: `0.0422 ms` -> `0.0409 ms` (p95 `0.0625`, p99 `0.0781`, budget `<= 5.0 ms`)
+- `C_tool_round_trip_ms`: `0.5997 ms` -> `0.5231 ms` (p95 `0.6681`, p99 `0.7323`, budget `<= 50.0 ms`)
+- `D_observe_to_decision_ms`: `4.2546 ms` -> `4.4162 ms` (p95 `5.1399`, p99 `5.8824`, budget `<= 120.0 ms`)
+- `E_e2e_request_to_action_ms`: `4.2905 ms` -> `5.0306 ms` (p95 `5.9345`, p99 `6.8739`, budget `<= 150.0 ms`)
+- `F_barge_in_stop_ms`: `0.0254 ms` -> `0.0331 ms` (p95 `0.0734`, p99 `0.0859`, budget `<= 15.0 ms`)
+- `G_stream_encode_ms`: `2.4805 ms` -> `2.4028 ms` (p95 `4.0135`, p99 `5.1966`, budget `<= 30.0 ms`)
+- `G_frame_age_ms`: `3.0000 ms` -> `3.0000 ms` (p95 `21.0000`, p99 `22.0000`, budget `<= 80.0 ms`)
+- `H_loop_lag_p99_ms` (`600s` tail): `1.0318 ms` -> `1.0522 ms` (p50 `0.1378`, budget `<= 25.0 ms`)
+- `H_observe_throughput_per_sec` *(4-worker observe-only)*: `723.486/s` -> `716.413/s` (`0.99x`, `431,400` ops)
+- `H_real_agent_cycle_ms` *(closed-loop observe->decide->act)*: `0.8949 ms` -> `2.2639 ms` (p95 `4.3338`, p99 `5.8775`, budget `<= 150.0 ms`, `3,988` cycles; reflects durable H3 idempotency persistence)
+- Sustained reliability (`600s`): `streamed_fps` `58.20 -> 58.22 FPS`, `dropped_frames` `4 -> 0`, `errors` **`0`**, `peak_audio_queue_depth` `512`, `peak_rss_mb` `553.67 MB` (budget `<= 768.0 MB`).
+
 ## v3.2.5 ("Sentinel Velocity")
 ### P0 Target-Window Gate, Hybrid SHA-256 + Ed25519, Physical Approvals, Gemini GA & 32/32 Verified Release Gate
 

@@ -120,6 +120,17 @@ Clean `$env:TEMP\machdive-link-shim` after builds during cache cleanup.
 
 ---
 
+## 6. Trust-Layer Lessons (`v3.2.6 "Sentinel Trust"`)
+
+### 6.1 Windows Drops `0 px` Relative Mouse Moves and `0`-Delta Wheel Events Before `WH_MOUSE_LL`
+- **Bug (`v3.2.6` M1 live smoke check):** `run_active_hook_probe` initially sent `MOUSEEVENTF_MOVE` with `dx=0, dy=0`, which produced `kb_ok=true mouse_ok=false` in the live audit log. Empirically, `MOUSEEVENTF_WHEEL` with `mouseData=0` is also dropped.
+- **Fix:** Query `GetCursorPos` + virtual desktop metrics (`SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`/`SM_CXVIRTUALSCREEN`/`SM_CYVIRTUALSCREEN`), send `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` to the exact current cursor coordinates with `dwExtraInfo = tag`, and swallow the uniquely tagged probe inside `mouse_hook_proc` / `kb_hook_proc` by returning `LRESULT(1)`.
+
+### 6.2 Durable Idempotency Tombstones Across Test Runs
+- **Lesson (`v3.2.6` H3):** Because `idempotency-<port>.jsonl` persists durably on disk even in non-strict mode, repeated test runs using hardcoded `idempotency_key` strings correctly return `409 Conflict`. Always generate fresh `uuid4` / random hex keys per test invocation.
+
+---
+
 ## 6. v3.2.2 IPC, Performance & Windows Build Lessons
 
 ### 6.1 `handle_stop` Shutdown Deadlock with Local IPC (`notify_one` vs `notify_waiters`)

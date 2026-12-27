@@ -1,6 +1,6 @@
-"""MachDive v3.2.5 — Hardened live-video desktop vision, Hybrid Ed25519+SHA-256 security, native Win32 ACLs & GA voice bridges."""
+"""MachDive v3.2.6 — Trust-layer live-video desktop vision, nonce IPC, epoch invalidation, mandatory idempotency, keyboard target gates & HUD-bound physical approvals."""
 
 from .client import MachDiveClient, MachDiveError, find_native_binary
 
 __all__ = ["MachDiveClient", "MachDiveError", "find_native_binary"]
-__version__ = "3.2.5"
+__version__ = "3.2.6"
