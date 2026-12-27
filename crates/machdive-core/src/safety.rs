@@ -78,6 +78,7 @@ pub struct SafetyGuard {
     hardware_hooks_degraded: AtomicBool,
     workstation_locked: AtomicBool,
     audit_degraded: AtomicBool,
+    ipc_available: AtomicBool,
     policy_epoch: AtomicU64,
     inner: RwLock<SafetyInner>,
 }
@@ -96,6 +97,7 @@ struct SafetyInner {
     hook_heartbeat_age_ms: Option<u64>,
     workstation_lock_state: String,
     audit_write_errors: u64,
+    ipc_error: Option<String>,
     launch_allowlist: Vec<String>,
 }
 
@@ -138,6 +140,7 @@ impl SafetyGuard {
             hardware_hooks_degraded: AtomicBool::new(false),
             workstation_locked: AtomicBool::new(false),
             audit_degraded: AtomicBool::new(false),
+            ipc_available: AtomicBool::new(true),
             policy_epoch: AtomicU64::new(1),
             inner: RwLock::new(SafetyInner {
                 paused_by_human: false,
@@ -153,6 +156,7 @@ impl SafetyGuard {
                 hook_heartbeat_age_ms: None,
                 workstation_lock_state: "unknown".to_string(),
                 audit_write_errors: 0,
+                ipc_error: None,
                 launch_allowlist,
             }),
         }
@@ -212,6 +216,11 @@ impl SafetyGuard {
     pub fn set_audit_sink_health(&self, degraded: bool, write_errors: u64) {
         self.audit_degraded.store(degraded, Ordering::Release);
         self.inner.write().audit_write_errors = write_errors;
+    }
+
+    pub fn set_ipc_status(&self, available: bool, error: Option<String>) {
+        self.ipc_available.store(available, Ordering::Release);
+        self.inner.write().ipc_error = error;
     }
 
     pub fn is_workstation_locked(&self) -> bool {
@@ -392,6 +401,8 @@ impl SafetyGuard {
             hook_heartbeat_age_ms: inner.hook_heartbeat_age_ms,
             require_physical_approval: false,
             approval_pubkey_configured: false,
+            ipc_available: self.ipc_available.load(Ordering::Acquire),
+            ipc_error: inner.ipc_error.clone(),
         }
     }
 

@@ -102,7 +102,7 @@ COMMANDS:
                     --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
                     --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path> --strict-audit
                     --print-admin-token --clip-retention-secs 3600
-                    --allow-arbitrary-clip-paths
+                    --allow-arbitrary-clip-paths --allow-no-ipc
                     --approval-pubkey <hex-or-file> --require-physical-approval
                     --audit-signing-key <seed-key-file>
   mcp      Run stdio MCP JSON-RPC 2.0 server (12 tools, lazy capture + auto-idle stop)
@@ -162,6 +162,36 @@ fn send_daemon_http(
         session.token.clone()
     };
     let addr = format!("127.0.0.1:{}", session.port);
+    // H1: Verify unauthenticated /session/whoami matches session.json BEFORE sending bearer tokens.
+    if !session.session_id.is_empty() {
+        let mut probe = TcpStream::connect(&addr).ok()?;
+        let _ = probe.set_nodelay(true);
+        let _ = probe.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = probe.set_write_timeout(Some(Duration::from_secs(3)));
+        let whoami_req = format!(
+            "GET /session/whoami HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            session.port
+        );
+        probe.write_all(whoami_req.as_bytes()).ok()?;
+        let mut whoami_resp = Vec::with_capacity(2048);
+        probe.read_to_end(&mut whoami_resp).ok()?;
+        let wpos = whoami_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let wjson: Value = serde_json::from_slice(&whoami_resp[wpos + 4..]).ok()?;
+        let got_sid = wjson
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let got_pid = wjson
+            .get("daemon_pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if got_sid != session.session_id {
+            return None;
+        }
+        if session.daemon_pid > 0 && got_pid != session.daemon_pid {
+            return None;
+        }
+    }
     let mut stream = TcpStream::connect(&addr).ok()?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -446,6 +476,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
             std::env::var("MACHDIVE_REQUIRE_PHYSICAL_APPROVAL").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         );
+    let allow_no_ipc = has_flag(args, "--allow-no-ipc");
     let audit_signing_key_path = get_arg(args, "--audit-signing-key").map(std::path::PathBuf::from);
 
     run_daemon(DaemonConfig {
@@ -470,6 +501,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         approval_pubkey,
         require_physical_approval,
         audit_signing_key_path,
+        allow_no_ipc,
     })
     .await
 }

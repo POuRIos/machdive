@@ -597,6 +597,10 @@ pub struct SafetyState {
     pub require_physical_approval: bool,
     #[serde(default)]
     pub approval_pubkey_configured: bool,
+    #[serde(default = "default_true")]
+    pub ipc_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_error: Option<String>,
 }
 
 /// Overall daemon status.

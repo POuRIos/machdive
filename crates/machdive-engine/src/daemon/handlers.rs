@@ -147,6 +147,16 @@ pub async fn handle_health() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+/// Minimal unauthenticated identity check so clients verify TCP loopback servers against `session.json`
+/// before sending any bearer credentials (H1).
+pub async fn handle_session_whoami(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "session_id": state.tokens.session_id(),
+        "daemon_pid": std::process::id(),
+    }))
+}
+
 pub async fn handle_ws_ticket(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -278,6 +288,8 @@ pub async fn handle_session_refresh(
     let max_exp = format_utc_rfc3339(now_s.saturating_add(max_rem));
     let session = SessionInfo {
         pid: std::process::id(),
+        daemon_pid: std::process::id(),
+        daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
         token: op.clone(),
@@ -464,6 +476,8 @@ pub async fn handle_session_rotate(
     let max_exp = format_utc_rfc3339(now_s.saturating_add(max_rem));
     let session = SessionInfo {
         pid: std::process::id(),
+        daemon_pid: std::process::id(),
+        daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
         token: op.clone(),
@@ -3578,6 +3592,8 @@ mod session_atomicity_tests {
         ));
         let init_sess = SessionInfo {
             pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_exe: crate::daemon::session::current_daemon_exe(),
             port: 17499,
             session_id: "sid_atom".into(),
             token: "op_init".into(),

@@ -1,8 +1,10 @@
 //! Owner-only local IPC fast-path HTTP/1.1 transport for MachDive.
 //!
-//! - On Windows: Named Pipe `\\.\pipe\machdive-<port>` restricted via SDDL `D:P(A;;GA;;;<USER_SID>)`
-//!   and `reject_remote_clients(true)` so only the owning user on the local machine can connect.
-//! - On Unix: Domain socket `~/.machdive/machdive-<port>.sock` with verified `0600` owner-only mode.
+//! - On Windows: Named Pipe `\\.\pipe\machdive-<port>-<nonce>` restricted via SDDL `D:P(A;;GA;;;<USER_SID>)`,
+//!   `first_pipe_instance(true)`, and `reject_remote_clients(true)` so only the owning user on the local
+//!   machine can connect and endpoint names cannot be pre-squatted.
+//! - On Unix: Domain socket `~/.machdive/machdive-<port>-<nonce>.sock` with verified `0600` owner-only mode
+//!   and `peer_cred()` UID verification on every accepted connection.
 //!
 //! Every request traverses the exact same Axum `Router`, `host_origin_guard`, RBAC, rate limiter,
 //! privacy redaction, and strict-audit WAL middleware as loopback TCP.
@@ -136,21 +138,60 @@ fn create_owner_pipe(
     }
 }
 
-/// Starts an owner-only local IPC listener serving the exact same Axum `Router`.
-/// Returns `Some(ipc_path)` on success, or `None` if local IPC fails closed (loopback TCP stays active).
-#[cfg(windows)]
+/// Generates an unguessable per-daemon IPC endpoint name containing a 128-bit random hex nonce.
+pub fn generate_ipc_endpoint(port: u16) -> String {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\machdive-{port}-{nonce}")
+    }
+    #[cfg(unix)]
+    {
+        let dir = crate::daemon::session::machdive_home_dir();
+        dir.join(format!("machdive-{port}-{nonce}.sock"))
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+/// Validates that an accepted Unix peer UID matches the expected owner UID.
+pub fn verify_peer_uid_matches(peer_uid: u32, expected_uid: u32) -> Result<(), String> {
+    if peer_uid != expected_uid {
+        return Err(format!(
+            "ipc_peer_uid_mismatch: peer uid {peer_uid} != expected owner uid {expected_uid}"
+        ));
+    }
+    Ok(())
+}
+
+/// Starts an owner-only local IPC listener serving the exact same Axum `Router` using a fresh random nonce.
+/// Returns `Ok(ipc_path)` on success, or `Err(reason)` if local IPC creation fails (fail-closed).
 pub fn spawn_local_ipc_server(
     port: u16,
     app: Router,
     shutdown_notify: Arc<Notify>,
-) -> Option<String> {
-    let sid = machdive_core::security::current_windows_sid().ok()?;
-    let (psd, sd_guard) = build_owner_only_security_descriptor(&sid).ok()?;
-    let pipe_name = format!(r"\\.\pipe\machdive-{port}");
-    let first_server = create_owner_pipe(&pipe_name, true, psd).ok()?;
+) -> Result<String, String> {
+    let endpoint = generate_ipc_endpoint(port);
+    spawn_local_ipc_server_with_name(&endpoint, app, shutdown_notify)
+}
+
+/// Starts an owner-only local IPC listener bound to an explicit endpoint name.
+/// Exposed for deterministic squatting tests; production startup uses `spawn_local_ipc_server`.
+#[cfg(windows)]
+pub fn spawn_local_ipc_server_with_name(
+    pipe_name: &str,
+    app: Router,
+    shutdown_notify: Arc<Notify>,
+) -> Result<String, String> {
+    let sid = machdive_core::security::current_windows_sid()
+        .map_err(|e| format!("failed to resolve current Windows SID: {e}"))?;
+    let (psd, sd_guard) = build_owner_only_security_descriptor(&sid)?;
+    let first_server = create_owner_pipe(pipe_name, true, psd)
+        .map_err(|e| format!("failed to create first named pipe instance '{pipe_name}': {e}"))?;
     let raw_sd_ptr = psd.0 as usize;
 
-    let pipe_ret = pipe_name.clone();
+    let pipe_owned = pipe_name.to_string();
+    let pipe_ret = pipe_owned.clone();
     let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     tokio::spawn(async move {
         let _keep_sd = sd_guard;
@@ -169,7 +210,7 @@ pub fn spawn_local_ipc_server(
                     for _attempt in 0..5 {
                         let next_psd =
                             windows::Win32::Security::PSECURITY_DESCRIPTOR(raw_sd_ptr as *mut _);
-                        match create_owner_pipe(&pipe_name, false, next_psd) {
+                        match create_owner_pipe(&pipe_owned, false, next_psd) {
                             Ok(next_srv) => {
                                 next_server = Some(next_srv);
                                 break;
@@ -195,39 +236,49 @@ pub fn spawn_local_ipc_server(
         }
     });
 
-    Some(pipe_ret)
+    Ok(pipe_ret)
 }
 
 #[cfg(unix)]
-pub fn spawn_local_ipc_server(
-    port: u16,
+pub fn spawn_local_ipc_server_with_name(
+    socket_path: &str,
     app: Router,
     shutdown_notify: Arc<Notify>,
-) -> Option<String> {
-    let dir = crate::daemon::session::machdive_home_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    if machdive_core::security::restrict_owner_only(&dir, true).is_err()
-        || machdive_core::security::verify_owner_only_acl(&dir).is_err()
-    {
-        return None;
-    }
-    let path = dir.join(format!("machdive-{port}.sock"));
+) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = std::path::PathBuf::from(socket_path);
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("invalid Unix socket path '{socket_path}'"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create IPC dir '{}': {e}", dir.display()))?;
+    machdive_core::security::restrict_owner_only(dir, true)?;
+    machdive_core::security::verify_owner_only_acl(dir)?;
     if path.symlink_metadata().is_ok() {
         if machdive_core::security::is_reparse_or_symlink(&path) {
-            return None;
+            return Err(format!(
+                "refusing to bind Unix socket over symlink '{}'",
+                path.display()
+            ));
         }
-        let _ = std::fs::remove_file(&path);
+        return Err(format!(
+            "Unix socket path already exists (possible squatting): '{}'",
+            path.display()
+        ));
     }
-    let listener = tokio::net::UnixListener::bind(&path).ok()?;
-    if machdive_core::security::restrict_owner_only(&path, false).is_err()
-        || machdive_core::security::verify_owner_only_acl(&path).is_err()
+    let listener = tokio::net::UnixListener::bind(&path)
+        .map_err(|e| format!("failed to bind Unix socket '{}': {e}", path.display()))?;
+    if let Err(e) = machdive_core::security::restrict_owner_only(&path, false)
+        .and_then(|()| machdive_core::security::verify_owner_only_acl(&path))
     {
         drop(listener);
         let _ = std::fs::remove_file(&path);
-        return None;
+        return Err(format!("Unix socket ACL verification failed: {e}"));
     }
+    let expected_uid = std::fs::metadata(&path)
+        .map(|m| m.uid())
+        .map_err(|e| format!("failed to stat Unix socket owner UID: {e}"))?;
 
     let path_str = path.to_string_lossy().to_string();
     let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
@@ -237,12 +288,22 @@ pub fn spawn_local_ipc_server(
                 _ = shutdown_notify.notified() => break,
                 res = listener.accept() => {
                     match res {
-                        Ok((stream, _)) => serve_router_over_stream(
-                            stream,
-                            app.clone(),
-                            shutdown_notify.clone(),
-                            conn_sem.clone(),
-                        ),
+                        Ok((stream, _)) => {
+                            let peer_ok = stream
+                                .peer_cred()
+                                .ok()
+                                .and_then(|cred| verify_peer_uid_matches(cred.uid(), expected_uid).ok())
+                                .is_some();
+                            if !peer_ok {
+                                continue;
+                            }
+                            serve_router_over_stream(
+                                stream,
+                                app.clone(),
+                                shutdown_notify.clone(),
+                                conn_sem.clone(),
+                            );
+                        }
                         Err(_) => break,
                     }
                 }
@@ -252,7 +313,7 @@ pub fn spawn_local_ipc_server(
         let _ = std::fs::remove_file(&path);
     });
 
-    Some(path_str)
+    Ok(path_str)
 }
 
 #[cfg(test)]
@@ -262,6 +323,38 @@ mod tests {
     use axum::Json;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn generate_ipc_endpoint_contains_unique_random_nonce() {
+        let a = generate_ipc_endpoint(17942);
+        let b = generate_ipc_endpoint(17942);
+        assert_ne!(a, b);
+        assert!(a.contains("17942-"), "expected port-nonce prefix: {a}");
+        assert!(b.contains("17942-"), "expected port-nonce prefix: {b}");
+    }
+
+    #[test]
+    fn verify_peer_uid_rejects_mismatch() {
+        assert!(verify_peer_uid_matches(1000, 1000).is_ok());
+        assert!(verify_peer_uid_matches(1001, 1000).is_err());
+    }
+
+    #[tokio::test]
+    async fn ipc_server_fails_closed_when_endpoint_is_squatted() {
+        let app = Router::new().route("/health", get(|| async { Json(json!({ "ok": true })) }));
+        let notify = Arc::new(Notify::new());
+        let endpoint = generate_ipc_endpoint(17943);
+        let first = spawn_local_ipc_server_with_name(&endpoint, app.clone(), notify.clone())
+            .expect("first server should bind");
+        assert_eq!(first, endpoint);
+
+        let second = spawn_local_ipc_server_with_name(&endpoint, app, notify.clone());
+        assert!(
+            second.is_err(),
+            "squatted endpoint MUST return Err, never silent fallback"
+        );
+        notify.notify_waiters();
+    }
 
     #[tokio::test]
     async fn ipc_local_server_enforces_http_router_and_host_guard() {
@@ -284,6 +377,7 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let ipc_path =
             spawn_local_ipc_server(port, app, notify.clone()).expect("ipc server should start");
+        assert!(ipc_path.contains(&format!("{port}-")), "expected nonce in {ipc_path}");
 
         #[cfg(windows)]
         let mut client = {

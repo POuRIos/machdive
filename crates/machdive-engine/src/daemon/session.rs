@@ -22,6 +22,10 @@ pub struct SessionTokens {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub pid: u32,
+    #[serde(default)]
+    pub daemon_pid: u32,
+    #[serde(default)]
+    pub daemon_exe: String,
     pub port: u16,
     #[serde(default)]
     pub session_id: String,
@@ -52,6 +56,15 @@ pub fn machdive_home_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     home.join(".machdive")
+}
+
+/// Returns the canonical absolute path of the current daemon executable for IPC server identity checks.
+pub fn current_daemon_exe() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 pub fn session_file_path() -> PathBuf {
@@ -301,6 +314,8 @@ mod tests {
         let path = dir.join("session.json");
         let sess = SessionInfo {
             pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_exe: current_daemon_exe(),
             port: 17499,
             session_id: "sid".into(),
             token: "op".into(),
@@ -348,6 +363,8 @@ mod tests {
         let path = dir.join("session.json");
         let original = SessionInfo {
             pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_exe: current_daemon_exe(),
             port: 17499,
             session_id: "sid".into(),
             token: "op_orig".into(),

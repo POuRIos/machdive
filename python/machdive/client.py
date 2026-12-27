@@ -29,13 +29,169 @@ def _validate_http_token(value: str, label: str) -> None:
         raise ValueError(f"Forbidden control character in HTTP {label}")
 
 
+def _verify_unix_peer_uid(peer_uid: int, expected_uid: int) -> None:
+    """Raises MachDiveError if a Unix domain socket peer UID does not match the expected owner UID."""
+    if int(peer_uid) != int(expected_uid):
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: peer uid {peer_uid} != expected owner uid {expected_uid}"
+        )
+
+
+def _norm_exe_path(path_str: str) -> str:
+    raw = str(path_str or "").strip()
+    if raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(raw))
+    except OSError:
+        return os.path.normcase(os.path.abspath(raw))
+
+
+def _query_process_sid_win(pid: int) -> str:
+    """Returns the string SID of `pid`'s primary token user on Windows."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi.OpenProcessToken.restype = ctypes.c_int
+    advapi.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.GetTokenInformation.restype = ctypes.c_int
+    advapi.GetTokenInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi.ConvertSidToStringSidW.restype = ctypes.c_int
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+
+    proc = k32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not proc:
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: OpenProcess({pid}) failed with WinError {ctypes.get_last_error()}"
+        )
+    tok = ctypes.c_void_p()
+    try:
+        if not advapi.OpenProcessToken(ctypes.c_void_p(proc), 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: OpenProcessToken({pid}) failed with WinError {ctypes.get_last_error()}"
+            )
+        needed = ctypes.c_uint32(0)
+        advapi.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))  # TokenUser == 1
+        if needed.value == 0:
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: GetTokenInformation size query failed for pid {pid}"
+            )
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed)):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: GetTokenInformation failed for pid {pid}"
+            )
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
+        str_sid_ptr = ctypes.c_void_p()
+        if not advapi.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_sid_ptr)):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: ConvertSidToStringSidW failed for pid {pid}"
+            )
+        try:
+            return ctypes.wstring_at(str_sid_ptr.value) if str_sid_ptr.value else ""
+        finally:
+            if str_sid_ptr.value:
+                k32.LocalFree(str_sid_ptr)
+    finally:
+        if tok and tok.value:
+            k32.CloseHandle(tok)
+        k32.CloseHandle(ctypes.c_void_p(proc))
+
+
+def _query_process_image_win(pid: int) -> str:
+    """Returns the full executable image path for `pid` on Windows."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    k32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    proc = k32.OpenProcess(0x1000, 0, int(pid))
+    if not proc:
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: OpenProcess({pid}) failed with WinError {ctypes.get_last_error()}"
+        )
+    try:
+        size = ctypes.c_uint32(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not k32.QueryFullProcessImageNameW(ctypes.c_void_p(proc), 0, buf, ctypes.byref(size)):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: QueryFullProcessImageNameW({pid}) failed with WinError {ctypes.get_last_error()}"
+            )
+        return str(buf.value)
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(proc))
+
+
+def _verify_win_pipe_server(
+    k32: Any,
+    handle: Any,
+    expected_pid: Optional[int],
+    expected_exe: Optional[str],
+) -> None:
+    """Verifies Windows named-pipe server PID, token user SID, and executable path before auth."""
+    k32.GetNamedPipeServerProcessId.restype = ctypes.c_int
+    k32.GetNamedPipeServerProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    server_pid_c = ctypes.c_uint32(0)
+    if not k32.GetNamedPipeServerProcessId(ctypes.c_void_p(handle), ctypes.byref(server_pid_c)):
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: GetNamedPipeServerProcessId failed with WinError {ctypes.get_last_error()}"
+        )
+    server_pid = int(server_pid_c.value)
+    if expected_pid and server_pid != int(expected_pid):
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: server pid {server_pid} != expected daemon_pid {expected_pid}"
+        )
+    my_sid = _query_process_sid_win(os.getpid())
+    srv_sid = _query_process_sid_win(server_pid)
+    if not my_sid or my_sid != srv_sid:
+        raise MachDiveError(
+            "ipc_server_identity_mismatch: pipe server token SID does not match current user SID"
+        )
+    if expected_exe:
+        srv_exe = _norm_exe_path(_query_process_image_win(server_pid))
+        exp_exe = _norm_exe_path(expected_exe)
+        if not srv_exe or srv_exe != exp_exe:
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: server exe '{srv_exe}' != expected daemon_exe '{exp_exe}'"
+            )
+
+
 class _LocalIpcHttpConn:
     """Persistent pure-stdlib HTTP/1.1 keep-alive connection over Windows Named Pipe or AF_UNIX."""
 
-    def __init__(self, ipc_path: str, port: int, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        ipc_path: str,
+        port: int,
+        timeout: float = 15.0,
+        expected_pid: Optional[int] = None,
+        expected_exe: Optional[str] = None,
+    ) -> None:
         self.ipc_path = ipc_path
         self.port = port
         self.timeout = timeout
+        self.expected_pid = expected_pid
+        self.expected_exe = expected_exe
         self._buf = bytearray()
         self._closed = False
         self._handle: Any = None
@@ -109,6 +265,9 @@ class _LocalIpcHttpConn:
         generic_rw = 0xC0000000
         open_existing = 3
         file_flag_overlapped = 0x40000000
+        security_sqos_present = 0x00100000
+        security_identification = 0x00010000
+        create_flags = file_flag_overlapped | security_sqos_present | security_identification
         invalid = ctypes.c_void_p(-1).value
         error_file_not_found = 2
         error_pipe_busy = 231
@@ -120,10 +279,16 @@ class _LocalIpcHttpConn:
                 0,
                 None,
                 open_existing,
-                file_flag_overlapped,
+                create_flags,
                 None,
             )
             if handle and handle != invalid:
+                # H1: Verify server PID, token user SID, and executable image path BEFORE sending any credentials.
+                try:
+                    _verify_win_pipe_server(k32, handle, self.expected_pid, self.expected_exe)
+                except Exception:
+                    k32.CloseHandle(ctypes.c_void_p(handle))
+                    raise
                 ev = k32.CreateEventW(None, 1, 0, None)
                 if not ev:
                     k32.CloseHandle(ctypes.c_void_p(handle))
@@ -150,6 +315,35 @@ class _LocalIpcHttpConn:
         sock.settimeout(timeout)
         try:
             sock.connect(self.ipc_path)
+            # H1: Verify Unix peer credentials before sending any bearer token.
+            if hasattr(socket, "SO_PEERCRED") and hasattr(os, "geteuid"):
+                import struct
+
+                creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                peer_pid, peer_uid, _peer_gid = struct.unpack("3i", creds)
+                _verify_unix_peer_uid(peer_uid, os.geteuid())
+                if self.expected_pid and peer_pid != int(self.expected_pid):
+                    raise MachDiveError(
+                        f"ipc_server_identity_mismatch: peer pid {peer_pid} != expected daemon_pid {self.expected_pid}"
+                    )
+            elif hasattr(os, "geteuid"):
+                # macOS fallback using LOCAL_PEERCRED (SOL_LOCAL=0, LOCAL_PEERCRED=0x001).
+                import struct
+
+                try:
+                    raw = sock.getsockopt(0, 0x001, 76)
+                    if len(raw) >= 8:
+                        _cr_ver, cr_uid = struct.unpack("II", raw[:8])
+                        _verify_unix_peer_uid(cr_uid, os.geteuid())
+                except MachDiveError:
+                    raise
+                except OSError as exc:
+                    raise MachDiveError(
+                        f"ipc_server_identity_mismatch: unable to verify Unix peer credentials: {exc}"
+                    ) from exc
+        except MachDiveError:
+            sock.close()
+            raise
         except OSError as exc:
             sock.close()
             raise _LocalIpcUnavailable(f"Unix socket connect failed: {exc}") from exc
@@ -456,6 +650,7 @@ class MachDiveClient:
         allow_fallback: bool = False,
         require_native_hooks: bool = False,
         require_strict_audit: bool = False,
+        insecure_ipc_name: bool = False,
     ) -> None:
         self.default_port = port
         self.fps = fps
@@ -466,12 +661,19 @@ class MachDiveClient:
         self.allow_fallback = allow_fallback
         self.require_native_hooks = require_native_hooks
         self.require_strict_audit = require_strict_audit or ("--strict-audit" in self._extra_args)
+        self.insecure_ipc_name = insecure_ipc_name
         if token is None and self.role == "admin":
             env_adm = os.environ.get("MACHDIVE_ADMIN_TOKEN", "").strip()
             token = env_adm if env_adm else None
         self._explicit_token = token
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._port: Optional[int] = None
+        self._session_port: Optional[int] = None
+        self._session_id: Optional[str] = None
+        self._daemon_pid: Optional[int] = None
+        self._daemon_exe: Optional[str] = None
+        self._ipc_path: Optional[str] = None
+        self._tcp_verified_port: Optional[int] = None
         self._token: Optional[str] = token
         self._refresh_token: Optional[str] = None
         self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(maxsize=8)
@@ -479,7 +681,11 @@ class MachDiveClient:
         self._ipc_disabled_port: Optional[int] = None
         self._lock = threading.Lock()
 
-    def _ipc_endpoint_for_port(self, port: int) -> str:
+    def _ipc_endpoint_for_port(self, port: int) -> Optional[str]:
+        if self._ipc_path:
+            return self._ipc_path
+        if not self.insecure_ipc_name:
+            return None
         if os.name == "nt":
             return rf"\\.\pipe\machdive-{port}"
         return str(session_file_path().parent / f"machdive-{port}.sock")
@@ -502,15 +708,24 @@ class MachDiveClient:
                 break
 
     def _checkout_ipc_conn(self, timeout: float = 15.0) -> _LocalIpcHttpConn:
+        endpoint = self._ipc_endpoint_for_port(self._port) if self._port else None
+        if not endpoint:
+            raise _LocalIpcUnavailable("No authenticated ipc_path in session.json")
         while True:
             try:
                 ipc = self._ipc_pool.get_nowait()
             except queue.Empty:
                 break
-            if ipc.port == self._port and not ipc._closed:
+            if ipc.port == self._port and ipc.ipc_path == endpoint and not ipc._closed:
                 return ipc
             ipc.close()
-        return _LocalIpcHttpConn(self._ipc_endpoint_for_port(self._port), self._port, timeout=timeout)
+        return _LocalIpcHttpConn(
+            endpoint,
+            self._port,
+            timeout=timeout,
+            expected_pid=self._daemon_pid,
+            expected_exe=self._daemon_exe,
+        )
 
     def _checkin_ipc_conn(self, ipc: _LocalIpcHttpConn) -> None:
         if ipc.port != self._port or ipc._closed:
@@ -575,7 +790,14 @@ class MachDiveClient:
             new_port = int(data["port"])
             if self._port != new_port:
                 self._close_conn()
+                self._tcp_verified_port = None
             self._port = new_port
+            self._session_port = new_port
+            self._session_id = str(data["session_id"]) if data.get("session_id") else None
+            raw_pid = data.get("daemon_pid") or data.get("pid")
+            self._daemon_pid = int(raw_pid) if raw_pid else None
+            self._daemon_exe = str(data["daemon_exe"]) if data.get("daemon_exe") else None
+            self._ipc_path = str(data["ipc_path"]) if data.get("ipc_path") else None
             if data.get("refresh_token"):
                 self._refresh_token = str(data["refresh_token"])
             if self._explicit_token is not None:
@@ -592,6 +814,45 @@ class MachDiveClient:
             return True
         except Exception:
             return False
+
+    def _verify_tcp_whoami(self, timeout: float = 3.0) -> None:
+        """H1: Verifies unauthenticated GET /session/whoami matches session.json before sending bearer tokens."""
+        if not self._port:
+            return
+        if self._session_port is not None and self._port != self._session_port:
+            raise MachDiveError(
+                f"tcp_server_identity_mismatch: target port {self._port} != session.json port {self._session_port}"
+            )
+        if not self._session_id and not self._daemon_pid:
+            return
+        if self._tcp_verified_port == self._port:
+            return
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+        try:
+            conn.request("GET", "/session/whoami", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status != 200:
+            raise MachDiveError(
+                f"tcp_server_identity_mismatch: GET /session/whoami returned HTTP {resp.status}"
+            )
+        try:
+            info = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise MachDiveError(
+                f"tcp_server_identity_mismatch: invalid /session/whoami JSON: {exc}"
+            ) from exc
+        if self._session_id and str(info.get("session_id", "")) != self._session_id:
+            raise MachDiveError(
+                "tcp_server_identity_mismatch: /session/whoami session_id does not match session.json"
+            )
+        if self._daemon_pid and int(info.get("daemon_pid", 0) or 0) != self._daemon_pid:
+            raise MachDiveError(
+                "tcp_server_identity_mismatch: /session/whoami daemon_pid does not match session.json"
+            )
+        self._tcp_verified_port = self._port
 
     def _health_ok(self) -> bool:
         if not self._port:
@@ -800,6 +1061,12 @@ class MachDiveClient:
                         ipc = None
                     return json.loads(raw.decode("utf-8"))
                 except _LocalIpcUnavailable:
+                    if self._ipc_path:
+                        if ipc is not None:
+                            ipc.close()
+                        raise MachDiveError(
+                            f"ipc_server_identity_mismatch: expected IPC endpoint unavailable: {self._ipc_path}"
+                        )
                     self._ipc_disabled_port = self._port
                     if ipc is not None:
                         ipc.close()
@@ -821,6 +1088,7 @@ class MachDiveClient:
                     if ipc is not None and not ipc_keep:
                         ipc.close()
 
+            self._verify_tcp_whoami(timeout=min(timeout, 3.0))
             conn: Optional[http.client.HTTPConnection] = None
             keep = False
             try:

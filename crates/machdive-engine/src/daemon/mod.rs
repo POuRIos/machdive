@@ -134,6 +134,7 @@ pub struct DaemonConfig {
     pub approval_pubkey: Option<String>,
     pub require_physical_approval: bool,
     pub audit_signing_key_path: Option<PathBuf>,
+    pub allow_no_ipc: bool,
 }
 
 impl Default for DaemonConfig {
@@ -160,6 +161,7 @@ impl Default for DaemonConfig {
             approval_pubkey: None,
             require_physical_approval: false,
             audit_signing_key_path: None,
+            allow_no_ipc: false,
         }
     }
 }
@@ -411,6 +413,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let max_expires_at = session::format_utc_rfc3339(now_s.saturating_add(max_session_secs));
     let session_info = session::SessionInfo {
         pid: std::process::id(),
+        daemon_pid: std::process::id(),
+        daemon_exe: session::current_daemon_exe(),
         port: actual_port,
         session_id,
         token: op_token.clone(),
@@ -514,6 +518,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let app = Router::new()
         .route("/", get(handlers::handle_cockpit))
         .route("/health", get(handlers::handle_health))
+        .route("/session/whoami", get(handlers::handle_session_whoami))
         .route("/auth/ws-ticket", post(handlers::handle_ws_ticket))
         .route("/session/refresh", post(handlers::handle_session_refresh))
         .route("/session/rotate", post(handlers::handle_session_rotate))
@@ -559,7 +564,31 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         ))
         .with_state(state.clone());
 
-    let ipc_path = ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone());
+    let ipc_path = match ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone())
+    {
+        Ok(path) => {
+            state.safety.set_ipc_status(true, None);
+            Some(path)
+        }
+        Err(err) => {
+            eprintln!("WARNING: local IPC endpoint creation failed: {err}");
+            state.audit.record(
+                machdive_core::audit::AuditCategory::Session,
+                "system",
+                "ipc_bind_failed",
+                &err,
+            );
+            state.safety.set_ipc_status(false, Some(err.clone()));
+            if !cfg.allow_no_ipc {
+                shutdown.store(true, Ordering::Relaxed);
+                shutdown_notify.notify_waiters();
+                return Err(format!(
+                    "Refusing to start without local IPC (pass --allow-no-ipc to override): {err}"
+                ));
+            }
+            None
+        }
+    };
     *state.ipc_path.write() = ipc_path.clone();
     let mut final_session_info = session_info;
     final_session_info.ipc_path = ipc_path;

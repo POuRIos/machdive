@@ -536,6 +536,9 @@ def main() -> None:
             if path == "/health":
                 self._send_json(200, {"ok": True})
                 return
+            if path == "/session/whoami":
+                self._send_json(200, {"ok": True, "session_id": state.session_id, "daemon_pid": os.getpid()})
+                return
             required = "admin" if path == "/approval/pending" else (
                 "operator" if path == "/approval/status" else "observer"
             )
