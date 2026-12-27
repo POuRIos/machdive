@@ -1641,10 +1641,12 @@ pub(crate) mod tests {
     pub(crate) fn test_state_for_privacy(
         a11y: std::sync::Arc<Box<dyn crate::platform::A11yBackend>>,
     ) -> AppState {
-        let audit_path = std::env::temp_dir().join(format!(
-            "machdive_privacy_test_{}.jsonl",
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_privacy_test_{}",
             uuid::Uuid::new_v4().simple()
         ));
+        let _ = std::fs::create_dir_all(&dir);
+        let audit_path = dir.join("audit.jsonl");
         let mut st = make_test_state(
             audit_path,
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

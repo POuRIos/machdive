@@ -3,8 +3,8 @@
 - **OS / Arch / CPUs:** `windows` / `AMD64` / `8` logical CPUs
 - **Python:** `3.13.7` | **Warm-up:** `5` | **Samples:** `35` | **Sustained run:** `600s`
 - **Resolution:** `1920x1080` | **Backend:** `wgc_gpu_60fps`
-- **Code Tree SHA-256:** `edb0b251827595f23236772293b076b85a1cc83faf0836f56becc487a60792c4` (`47` runtime files)
-- **Candidate Binary SHA-256:** `1667fcb1e69f3ebb8a48a5bcbafee5664abed377f8780d1070b992413f344d83`
+- **Code Tree SHA-256:** `86e33a14b57182802d24000ee59f61b44423b4acedefd5592fcf5c00183be2b1` (`47` runtime files)
+- **Candidate Binary SHA-256:** `9f03d233b9f1c53536c6684a38280b03a84708abc56777483152b0c36c66a885`
 - **Baseline Binary SHA-256:** `a9efce1bcb9c3920744fcb18aefc95e47c7698e9f3017d66ba63ccac642efe36`
 - **Security/Privacy:** All RBAC, ingress redaction, hardware hooks, host/origin guard, and schema validation enabled on BOTH runs.
 
@@ -12,23 +12,23 @@
 
 | Metric | v3.2.1 p50 | v3.2.4 p50 | v3.2.4 p95 | v3.2.4 p99 | Speedup | % of v3.2.1 | >=4x Gate |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `A_ttfa_bridge_ms` | 2.338 ms | 0.077 ms | 0.127 ms | 0.156 ms | 30.40x | 3.3% | PASS |
-| `B_tool_dispatch_start_ms` | 3.477 ms | 0.039 ms | 0.062 ms | 0.073 ms | 88.69x | 1.1% | PASS |
-| `C_tool_round_trip_ms` | 3.552 ms | 0.478 ms | 0.555 ms | 0.599 ms | 7.42x | 13.5% | PASS |
-| `D_observe_to_decision_ms` | 21.171 ms | 4.349 ms | 4.977 ms | 5.494 ms | 4.87x | 20.5% | PASS |
-| `E_e2e_request_to_action_ms` | 19.395 ms | 4.780 ms | 11.766 ms | 24.641 ms | 4.06x | 24.6% | PASS |
-| `F_barge_in_stop_ms` | 3.675 ms | 0.030 ms | 0.046 ms | 0.055 ms | 122.48x | 0.8% | PASS |
-| `G_stream_encode_ms` | 14.376 ms | 2.299 ms | 3.700 ms | 4.780 ms | 6.25x | 16.0% | PASS |
-| `G_frame_age_ms` | 20.000 ms | 3.000 ms | 20.000 ms | 21.000 ms | 6.67x | 15.0% | PASS |
-| `H_loop_lag_p99_ms` (tail) | 10.578 ms | 0.138 ms | 0.578 ms | 0.953 ms | 11.10x | 9.0% | PASS |
-| `H_agent_cycles_per_sec` | 120.184/s | 723.422/s | - | - | 6.02x | - | PASS |
+| `A_ttfa_bridge_ms` | 2.347 ms | 0.071 ms | 0.116 ms | 0.148 ms | 33.05x | 3.0% | PASS |
+| `B_tool_dispatch_start_ms` | 3.390 ms | 0.038 ms | 0.063 ms | 0.077 ms | 89.68x | 1.1% | PASS |
+| `C_tool_round_trip_ms` | 3.641 ms | 0.493 ms | 0.577 ms | 0.651 ms | 7.38x | 13.6% | PASS |
+| `D_observe_to_decision_ms` | 20.436 ms | 4.248 ms | 4.731 ms | 5.180 ms | 4.81x | 20.8% | PASS |
+| `E_e2e_request_to_action_ms` | 18.203 ms | 4.141 ms | 4.860 ms | 5.567 ms | 4.40x | 22.8% | PASS |
+| `F_barge_in_stop_ms` | 3.740 ms | 0.035 ms | 0.059 ms | 0.084 ms | 107.47x | 0.9% | PASS |
+| `G_stream_encode_ms` | 11.424 ms | 2.503 ms | 4.621 ms | 7.019 ms | 4.56x | 21.9% | PASS |
+| `G_frame_age_ms` | 18.000 ms | 3.000 ms | 21.000 ms | 22.000 ms | 6.00x | 16.7% | PASS |
+| `H_loop_lag_p99_ms` (tail) | 5.282 ms | 0.140 ms | 0.723 ms | 1.239 ms | 4.26x | 23.4% | PASS |
+| `H_agent_cycles_per_sec` | 120.191/s | 692.811/s | - | - | 5.76x | - | PASS |
 
 ## Diagnostic & Sustained Load Summary
-- **Streamed FPS (60 Hz VSync ceiling):** v3.2.1 `43.95` -> v3.2.4 `58.41` (`1.33x`)
-- **Loop Lag p50 (idle sub-200us probe):** v3.2.1 `0.131 ms` -> v3.2.4 `0.138 ms` (`0.94x`)
-- **Dropped Frames:** v3.2.1 `2844` -> v3.2.4 `3`
-- **Errors:** v3.2.1 `127043` -> v3.2.4 `0`
-- **Peak Audio Queue Depth:** v3.2.1 `30187` -> v3.2.4 `512`
-- **WinMM Hardware Reset (ms):** v3.2.4 `[383.3972, 15.0666, 10.7485, 9.3804, 9.8378]`
-- **RSS Memory (before -> after):** v3.2.1 `138.8 -> 532.5 MB` | v3.2.4 `236.7 -> 542.8 MB`
-- **CPU (single-core equiv):** v3.2.1 `273.8%` -> v3.2.4 `123.7%`
+- **Streamed FPS (60 Hz VSync ceiling):** v3.2.1 `42.61` -> v3.2.4 `58.45` (`1.37x`)
+- **Loop Lag p50 (idle sub-200us probe):** v3.2.1 `0.131 ms` -> v3.2.4 `0.140 ms` (`0.94x`)
+- **Dropped Frames:** v3.2.1 `1201` -> v3.2.4 `18`
+- **Errors:** v3.2.1 `257839` -> v3.2.4 `0`
+- **Peak Audio Queue Depth:** v3.2.1 `31953` -> v3.2.4 `512`
+- **WinMM Hardware Reset (ms):** v3.2.4 `[6.4131, 10.7578, 9.3314, 10.8086, 8.4054]`
+- **RSS Memory (before -> after):** v3.2.1 `34.2 -> 532.3 MB` | v3.2.4 `267.9 -> 543.9 MB`
+- **CPU (single-core equiv):** v3.2.1 `150.4%` -> v3.2.4 `126.5%`

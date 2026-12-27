@@ -22,18 +22,18 @@
 - **Regression Suite (`tests/test_v324_privacy_and_gate.py`):** Adds 9-scenario tamper/fail-closed tests for `verify_perf_gate.py` (including forged `meets_4x_gate`, stale `code_tree_sha256`, short duration, disabled security flags, errors, queue overflow, and JSON-escaped path leaks), Python fallback epoch purge tests, and live `/ws/live` + `/stream/mjpeg` transition & revocation tests.
 
 #### 3. Fresh Paired A/B Release-Gate Benchmark (`v3.2.4` vs `v3.2.1`, `N = 35` + `600s`)
-- **Code Tree SHA-256:** `edb0b251827595f23236772293b076b85a1cc83faf0836f56becc487a60792c4` (`47` runtime files) — **29/29 required checks PASSED**
-- `A_ttfa_bridge_ms`: `2.3379 ms` -> `0.0769 ms` (**`30.40x`**, p95 `0.1266`, p99 `0.1556`)
-- `B_tool_dispatch_start_ms`: `3.4766 ms` -> `0.0392 ms` (**`88.69x`**, p95 `0.0617`, p99 `0.0733`)
-- `C_tool_round_trip_ms`: `3.5520 ms` -> `0.4785 ms` (**`7.42x`**, p95 `0.5553`, p99 `0.5992`)
-- `D_observe_to_decision_ms`: `21.1714 ms` -> `4.3493 ms` (**`4.87x`**, p95 `4.9771`, p99 `5.4935`)
-- `E_e2e_request_to_action_ms`: `19.3946 ms` -> `4.7799 ms` (**`4.06x`**, p95 `11.7657`, p99 `24.6414`)
-- `F_barge_in_stop_ms`: `3.6745 ms` -> `0.0300 ms` (**`122.48x`**, p95 `0.0465`, p99 `0.0548`)
-- `G_stream_encode_ms`: `14.3758 ms` -> `2.2986 ms` (**`6.25x`**, p95 `3.7005`, p99 `4.7796`)
-- `G_frame_age_ms`: `20.0000 ms` -> `3.0000 ms` (**`6.67x`**, p95 `20.0000`, p99 `21.0000`)
-- `H_agent_cycles_per_sec` (`600s`): `120.184/s` -> `723.422/s` (**`6.02x`**, `434,067` cycles)
-- `H_loop_lag_p99_ms` (`600s`): `10.5783 ms` -> `0.9528 ms` (**`11.10x`**, tail latency)
-- Sustained reliability (`600s`): `streamed_fps` `43.95 -> 58.41 FPS` (`35,050` frames, `1.33x`), `dropped_frames` `2,844 -> 3`, `errors` `0`, `peak_audio_queue_depth` `512`.
+- **Code Tree SHA-256:** `86e33a14b57182802d24000ee59f61b44423b4acedefd5592fcf5c00183be2b1` (`47` runtime files) — **29/29 required checks PASSED**
+- `A_ttfa_bridge_ms`: `2.3466 ms` -> `0.0710 ms` (**`33.05x`**, p95 `0.1155`, p99 `0.1476`)
+- `B_tool_dispatch_start_ms`: `3.3899 ms` -> `0.0378 ms` (**`89.68x`**, p95 `0.0634`, p99 `0.0772`)
+- `C_tool_round_trip_ms`: `3.6411 ms` -> `0.4935 ms` (**`7.38x`**, p95 `0.5774`, p99 `0.6511`)
+- `D_observe_to_decision_ms`: `20.4363 ms` -> `4.2481 ms` (**`4.81x`**, p95 `4.7314`, p99 `5.1801`)
+- `E_e2e_request_to_action_ms`: `18.2029 ms` -> `4.1414 ms` (**`4.40x`**, p95 `4.8603`, p99 `5.5668`)
+- `F_barge_in_stop_ms`: `3.7400 ms` -> `0.0348 ms` (**`107.47x`**, p95 `0.0594`, p99 `0.0837`)
+- `G_stream_encode_ms`: `11.4240 ms` -> `2.5032 ms` (**`4.56x`**, p95 `4.6209`, p99 `7.0193`)
+- `G_frame_age_ms`: `18.0000 ms` -> `3.0000 ms` (**`6.00x`**, p95 `21.0000`, p99 `22.0000`)
+- `H_agent_cycles_per_sec` (`600s`): `120.191/s` -> `692.811/s` (**`5.76x`**, `415,698` cycles)
+- `H_loop_lag_p99_ms` (`600s`): `5.2821 ms` -> `1.2386 ms` (**`4.26x`**, tail latency)
+- Sustained reliability (`600s`): `streamed_fps` `42.61 -> 58.45 FPS` (`35,071` frames, `1.37x`), `dropped_frames` `1,201 -> 18`, `errors` `0`, `peak_audio_queue_depth` `512`.
 
 ## v3.2.3 ("Sentinel Velocity")
 ### Ruthless Security, Privacy, Deadlock, Concurrency & IPC Audit Hardening (`A-01`–`A-14`)
