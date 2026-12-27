@@ -1036,7 +1036,11 @@ fn cmd_approve_client(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let mut payload = json!({ "request_id": req_id, "approve": approve });
+    let mut payload = json!({
+        "request_id": req_id,
+        "approve": approve,
+        "idempotency_key": uuid::Uuid::new_v4().to_string(),
+    });
     if let Some(sig) = signature_hex {
         payload["signature_hex"] = json!(sig);
     }
@@ -1160,7 +1164,12 @@ fn cmd_clip_client(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2.0);
     let out_path = get_arg(args, "--out").map(|s| s.to_string());
-    let payload = json!({ "seconds": seconds, "fps": 30, "out_path": out_path });
+    let payload = json!({
+        "seconds": seconds,
+        "fps": 30,
+        "out_path": out_path,
+        "idempotency_key": uuid::Uuid::new_v4().to_string(),
+    });
     if let Some(v) = send_daemon_http("POST", "/clip", Some(&payload.to_string()), false) {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return Ok(());
@@ -1198,7 +1207,7 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
         json_arg.to_string()
     };
 
-    let req: ActBatchRequest = if raw.trim_start().starts_with('[') {
+    let mut req: ActBatchRequest = if raw.trim_start().starts_with('[') {
         let steps: Vec<ActionStep> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         ActBatchRequest {
             steps,
@@ -1208,13 +1217,22 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
             settle_after: false,
             settle_quiet_ms: 80,
             return_observation: false,
-            idempotency_key: None,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
             target_process: None,
             target_app: None,
         }
     } else {
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
+    if req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        req.idempotency_key = Some(uuid::Uuid::new_v4().to_string());
+    }
 
     if let Some(v) = send_daemon_http(
         "POST",

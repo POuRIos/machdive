@@ -219,8 +219,7 @@ pub fn checked_u16_dim(val: u32, label: &str) -> Result<u16, String> {
     u16::try_from(val).map_err(|_| format!("{label} ({val}) exceeds JPEG u16 limit (65535)"))
 }
 
-static JPEG_PARALLEL_FALLBACKS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static JPEG_PARALLEL_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 static INJECT_STITCH_FAILURE: std::sync::atomic::AtomicBool =
@@ -231,7 +230,12 @@ pub fn jpeg_parallel_fallbacks() -> u64 {
     JPEG_PARALLEL_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn encode_rgb_jpeg_direct(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<(Vec<u8>, String), String> {
+fn encode_rgb_jpeg_direct(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, String), String> {
     let w16 = checked_u16_dim(width, "JPEG width")?;
     let h16 = checked_u16_dim(height, "JPEG height")?;
     let mut buf = Vec::with_capacity(64 * 1024);
@@ -2093,12 +2097,7 @@ pub fn encode_rgb(
             let w16 = checked_u16_dim(img.width(), "JPEG width")?;
             let h16 = checked_u16_dim(img.height(), "JPEG height")?;
             encoder
-                .encode(
-                    img.as_raw(),
-                    w16,
-                    h16,
-                    jpeg_encoder::ColorType::Rgb,
-                )
+                .encode(img.as_raw(), w16, h16, jpeg_encoder::ColorType::Rgb)
                 .map_err(|e| format!("jpeg encode failed: {e}"))?;
             Ok((buf, "image/jpeg".to_string()))
         }

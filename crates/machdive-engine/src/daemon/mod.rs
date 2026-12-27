@@ -377,12 +377,15 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             "Daemon started with --allow-terminal-input (dev override)",
         );
     }
-    let idempotency_path = session::machdive_home_dir().join(format!("idempotency-{}.jsonl", cfg.port));
-    let idempotency = Arc::new(machdive_core::idempotency::IdempotencyStore::with_persistence(
-        machdive_core::idempotency::MAX_IDEMPOTENCY_ENTRIES,
-        machdive_core::idempotency::DEFAULT_IDEMPOTENCY_TTL_MS,
-        idempotency_path,
-    ));
+    let idempotency_path =
+        session::machdive_home_dir().join(format!("idempotency-{}.jsonl", cfg.port));
+    let idempotency = Arc::new(
+        machdive_core::idempotency::IdempotencyStore::with_persistence(
+            machdive_core::idempotency::MAX_IDEMPOTENCY_ENTRIES,
+            machdive_core::idempotency::DEFAULT_IDEMPOTENCY_TTL_MS,
+            idempotency_path,
+        ),
+    );
     for (rec_role, rec_key, rec_wal_id, rec_phase) in audit.recovered_idempotency_keys() {
         let lc_state = match rec_phase {
             machdive_core::audit::AuditTxPhase::Intent => {
@@ -416,9 +419,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             "Daemon started with --no-physical-approval (dev opt-out)",
         );
     } else if cfg.require_physical_approval {
-        approvals.set_physical_approval_policy(
-            machdive_core::security::PhysicalApprovalPolicy::Always,
-        );
+        approvals
+            .set_physical_approval_policy(machdive_core::security::PhysicalApprovalPolicy::Always);
     } else {
         approvals.set_physical_approval_policy(
             machdive_core::security::PhysicalApprovalPolicy::DefaultSensitive,
@@ -617,31 +619,31 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         ))
         .with_state(state.clone());
 
-    let ipc_path = match ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone())
-    {
-        Ok(path) => {
-            state.safety.set_ipc_status(true, None);
-            Some(path)
-        }
-        Err(err) => {
-            eprintln!("WARNING: local IPC endpoint creation failed: {err}");
-            state.audit.record(
-                machdive_core::audit::AuditCategory::Session,
-                "system",
-                "ipc_bind_failed",
-                &err,
-            );
-            state.safety.set_ipc_status(false, Some(err.clone()));
-            if !cfg.allow_no_ipc {
-                shutdown.store(true, Ordering::Relaxed);
-                shutdown_notify.notify_waiters();
-                return Err(format!(
+    let ipc_path =
+        match ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone()) {
+            Ok(path) => {
+                state.safety.set_ipc_status(true, None);
+                Some(path)
+            }
+            Err(err) => {
+                eprintln!("WARNING: local IPC endpoint creation failed: {err}");
+                state.audit.record(
+                    machdive_core::audit::AuditCategory::Session,
+                    "system",
+                    "ipc_bind_failed",
+                    &err,
+                );
+                state.safety.set_ipc_status(false, Some(err.clone()));
+                if !cfg.allow_no_ipc {
+                    shutdown.store(true, Ordering::Relaxed);
+                    shutdown_notify.notify_waiters();
+                    return Err(format!(
                     "Refusing to start without local IPC (pass --allow-no-ipc to override): {err}"
                 ));
+                }
+                None
             }
-            None
-        }
-    };
+        };
     *state.ipc_path.write() = ipc_path.clone();
     let mut final_session_info = session_info;
     final_session_info.ipc_path = ipc_path;

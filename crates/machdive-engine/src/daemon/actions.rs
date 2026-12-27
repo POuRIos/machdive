@@ -1328,20 +1328,38 @@ async fn execute_single_step(
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            verify_input_target(
+                state,
+                eff_app,
+                eff_proc,
+                &mut expected_hwnd,
+                has_valid_approval,
+            )?;
             let chars: Vec<char> = text.chars().collect();
             for chunk in chars.chunks(16) {
                 if state.safety.is_stopped() {
                     return Err("Interrupted by emergency stop".to_string());
                 }
                 check_auth_epoch(state, auth_epoch)?;
-                verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+                verify_input_target(
+                    state,
+                    eff_app,
+                    eff_proc,
+                    &mut expected_hwnd,
+                    has_valid_approval,
+                )?;
                 let s: String = chunk.iter().collect();
                 state.input.type_text(&s)?;
             }
             if *enter && !state.safety.is_stopped() {
                 check_auth_epoch(state, auth_epoch)?;
-                verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+                verify_input_target(
+                    state,
+                    eff_app,
+                    eff_proc,
+                    &mut expected_hwnd,
+                    has_valid_approval,
+                )?;
                 state.input.press_combo("enter")?;
             }
             *batch_focused_hwnd = expected_hwnd;
@@ -1357,7 +1375,13 @@ async fn execute_single_step(
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            verify_input_target(
+                state,
+                eff_app,
+                eff_proc,
+                &mut expected_hwnd,
+                has_valid_approval,
+            )?;
             let prev = if *restore_clipboard {
                 state.input.get_clipboard_text().ok()
             } else {
@@ -1366,12 +1390,24 @@ async fn execute_single_step(
             state.input.set_clipboard_text(text)?;
             interruptible_sleep(state, 6).await?;
             check_auth_epoch(state, auth_epoch)?;
-            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            verify_input_target(
+                state,
+                eff_app,
+                eff_proc,
+                &mut expected_hwnd,
+                has_valid_approval,
+            )?;
             state.input.press_combo("ctrl+v")?;
             if *enter {
                 interruptible_sleep(state, 6).await?;
                 check_auth_epoch(state, auth_epoch)?;
-                verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+                verify_input_target(
+                    state,
+                    eff_app,
+                    eff_proc,
+                    &mut expected_hwnd,
+                    has_valid_approval,
+                )?;
                 state.input.press_combo("enter")?;
             }
             if let Some(old) = prev {
@@ -1389,7 +1425,13 @@ async fn execute_single_step(
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            verify_input_target(
+                state,
+                eff_app,
+                eff_proc,
+                &mut expected_hwnd,
+                has_valid_approval,
+            )?;
             *batch_focused_hwnd = expected_hwnd;
             state.input.press_combo(combo)?;
             Ok(None)
@@ -1402,7 +1444,13 @@ async fn execute_single_step(
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            verify_input_target(
+                state,
+                eff_app,
+                eff_proc,
+                &mut expected_hwnd,
+                has_valid_approval,
+            )?;
             *batch_focused_hwnd = expected_hwnd;
             state.input.key_event(key, true)?;
             Ok(None)
@@ -1415,7 +1463,13 @@ async fn execute_single_step(
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            verify_input_target(
+                state,
+                eff_app,
+                eff_proc,
+                &mut expected_hwnd,
+                has_valid_approval,
+            )?;
             *batch_focused_hwnd = expected_hwnd;
             state.input.key_event(key, false)?;
             Ok(None)
@@ -2480,7 +2534,13 @@ pub(crate) mod tests {
         ));
 
         // 7. H4: System shell combos (Win+R, Alt+Tab, Alt+F4) require approval.
-        for combo in ["win+r", "alt+tab", "alt+f4", "ctrl+shift+escape", "alt+space"] {
+        for combo in [
+            "win+r",
+            "alt+tab",
+            "alt+f4",
+            "ctrl+shift+escape",
+            "alt+space",
+        ] {
             let req_shell = ActBatchRequest {
                 steps: vec![ActionStep::Press {
                     combo: combo.into(),
@@ -2529,7 +2589,9 @@ pub(crate) mod tests {
         ));
 
         // 9. M1: Degraded hardware hooks block ALL input-injecting steps (Type, Press, Click).
-        state.safety.set_hardware_hooks_status(false, true, Some("probe timeout".into()));
+        state
+            .safety
+            .set_hardware_hooks_status(false, true, Some("probe timeout".into()));
         for step in [
             ActionStep::Type {
                 text: "a".into(),

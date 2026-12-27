@@ -1101,7 +1101,9 @@ pub fn spawn_background_threads(
             elevate_safety_thread_priority();
             let mut lock_check_tick = 0u32;
             let mut prev_hooks_degraded = st_safe.input.hardware_hooks_degraded();
-            let mut last_probe_at = Instant::now();
+            let mut last_probe_at = Instant::now()
+                .checked_sub(Duration::from_secs(9))
+                .unwrap_or_else(Instant::now);
             while !st_safe.shutdown.load(Ordering::Relaxed) {
                 let batch_active = st_safe.safety.is_batch_active();
 

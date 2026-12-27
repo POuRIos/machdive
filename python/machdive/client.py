@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.5."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + verified owner-only local IPC client for MachDive v3.2.6."""
 
 from __future__ import annotations
 
@@ -631,7 +631,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.5 (Sentinel Velocity).
+    """Persistent HTTP/1.1 keep-alive + verified owner-only local IPC client for MachDive v3.2.6 (Sentinel Trust).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
@@ -1542,17 +1542,17 @@ class MachDiveClient:
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Unified typed or voice conversational turn sharing the same session and safety engine."""
+        idem = idempotency_key or str(uuid.uuid4())
         payload: Dict[str, Any] = {
             "text": text,
             "mode": mode,
             "execute": execute,
             "observe_context": observe_context,
+            "idempotency_key": idem,
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self._request("POST", "/interact", payload)
+        return self._request("POST", "/interact", payload, idempotency_key=idem)
 
     def conversation(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
         return self._request("GET", f"/conversation?since_id={int(since_id)}&limit={int(limit)}")
@@ -1679,19 +1679,38 @@ class AsyncMachDiveClient:
         path: str,
         payload: Optional[Dict[str, Any]] = None,
         timeout: float = 10.0,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         if os.name == "nt" and self._sync._port and self._sync._ipc_disabled_port != self._sync._port:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._sync._request, method, path, payload, timeout),
+                asyncio.to_thread(
+                    self._sync._request,
+                    method,
+                    path,
+                    payload,
+                    timeout,
+                    None,
+                    idempotency_key,
+                ),
                 timeout=timeout,
             )
         if not self._sync._port or not self._sync._token:
             await asyncio.to_thread(self._sync.ensure_running)
         if os.name == "nt" and self._sync._port and self._sync._ipc_disabled_port != self._sync._port:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._sync._request, method, path, payload, timeout),
+                asyncio.to_thread(
+                    self._sync._request,
+                    method,
+                    path,
+                    payload,
+                    timeout,
+                    None,
+                    idempotency_key,
+                ),
                 timeout=timeout,
             )
+        # H1: Verify TCP loopback server identity before sending bearer credentials.
+        await asyncio.to_thread(self._sync._verify_tcp_whoami, min(timeout, 3.0))
         token = self._sync._token
         if not token:
             raise MachDiveError(f"Missing bearer token for role='{self._sync.role}'")
@@ -1711,6 +1730,9 @@ class AsyncMachDiveClient:
                     f"Authorization: Bearer {use_tok}",
                     "Connection: keep-alive",
                 ]
+                if idempotency_key:
+                    _validate_http_token(str(idempotency_key), "idempotency-key")
+                    hdr_lines.append(f"Idempotency-Key: {idempotency_key}")
                 if payload is not None:
                     hdr_lines.append("Content-Type: application/json")
                     hdr_lines.append(f"Content-Length: {len(body_bytes)}")
@@ -1810,12 +1832,21 @@ class AsyncMachDiveClient:
         idempotency_key: Optional[str] = None,
         timeout: float = 10.0,
     ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        idem = idempotency_key or call_id or str(uuid.uuid4())
+        payload: Dict[str, Any] = {
+            "name": name,
+            "arguments": arguments or {},
+            "idempotency_key": idem,
+        }
         if call_id is not None:
             payload["call_id"] = call_id
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return await self.request("POST", "/voice/tool-call", payload, timeout=timeout)
+        return await self.request(
+            "POST",
+            "/voice/tool-call",
+            payload,
+            timeout=timeout,
+            idempotency_key=idem,
+        )
 
     async def record_voice_turn(
         self,

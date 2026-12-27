@@ -343,7 +343,14 @@ impl IdempotencyStore {
         operation: &str,
         request_hash: Option<&str>,
     ) -> BeginOutcome {
-        self.try_begin_in_epoch(role_scope, idempotency_key, tx_id, operation, request_hash, 0)
+        self.try_begin_in_epoch(
+            role_scope,
+            idempotency_key,
+            tx_id,
+            operation,
+            request_hash,
+            0,
+        )
     }
 
     pub fn try_begin_in_epoch(
@@ -850,7 +857,9 @@ mod tests {
             Some("h2"),
             1,
         );
-        assert!(matches!(b3, BeginOutcome::OutcomeUnknown { ref tx_id, .. } if tx_id == "wal-unk-1"));
+        assert!(
+            matches!(b3, BeginOutcome::OutcomeUnknown { ref tx_id, .. } if tx_id == "wal-unk-1")
+        );
         restarted.mark_wal_reconciled("wal-unk-1");
         let rec = restarted.get_by_tx_id("wal-unk-1").unwrap();
         assert_eq!(rec.state, ActionTxLifecycle::ResultDelivered);

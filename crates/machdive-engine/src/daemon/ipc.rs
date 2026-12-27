@@ -155,6 +155,7 @@ pub fn generate_ipc_endpoint(port: u16) -> String {
 }
 
 /// Validates that an accepted Unix peer UID matches the expected owner UID.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub fn verify_peer_uid_matches(peer_uid: u32, expected_uid: u32) -> Result<(), String> {
     if peer_uid != expected_uid {
         return Err(format!(
@@ -377,7 +378,10 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let ipc_path =
             spawn_local_ipc_server(port, app, notify.clone()).expect("ipc server should start");
-        assert!(ipc_path.contains(&format!("{port}-")), "expected nonce in {ipc_path}");
+        assert!(
+            ipc_path.contains(&format!("{port}-")),
+            "expected nonce in {ipc_path}"
+        );
 
         #[cfg(windows)]
         let mut client = {

@@ -93,7 +93,8 @@ pub fn mcp_tools_list() -> Value {
                                 "h": { "type": "integer" }
                             }
                         }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -118,7 +119,8 @@ pub fn mcp_tools_list() -> Value {
                                 "h": { "type": "integer" }
                             }
                         }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -144,8 +146,11 @@ pub fn mcp_tools_list() -> Value {
                         "settle_after": { "type": "boolean", "default": true },
                         "settle_quiet_ms": { "type": "integer", "default": 90 },
                         "return_observation": { "type": "boolean", "default": true },
-                        "idempotency_key": { "type": "string", "maxLength": 128 }
-                    }
+                        "idempotency_key": { "type": "string", "maxLength": 128 },
+                        "target_process": { "type": "string", "maxLength": 256 },
+                        "target_app": { "type": "string", "maxLength": 256 }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -158,7 +163,8 @@ pub fn mcp_tools_list() -> Value {
                         "fps": { "type": "integer", "default": 30 },
                         "out_path": { "type": "string" },
                         "idempotency_key": { "type": "string", "maxLength": 128 }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -169,7 +175,8 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "include_elements": { "type": "boolean", "default": false },
                         "app_filter": { "type": "string" }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -196,7 +203,8 @@ pub fn mcp_tools_list() -> Value {
                         "color": { "type": "string", "default": "#00E5FF" },
                         "ttl_ms": { "type": "integer", "default": 2500 },
                         "idempotency_key": { "type": "string", "maxLength": 128 }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -223,7 +231,8 @@ pub fn mcp_tools_list() -> Value {
                             "enum": ["blocklist", "allowlist"]
                         },
                         "idempotency_key": { "type": "string", "maxLength": 128 }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -248,7 +257,8 @@ pub fn mcp_tools_list() -> Value {
                         "timeout_ms": { "type": "integer", "default": 5000 },
                         "max_fires": { "type": "integer", "default": 1 },
                         "return_observation": { "type": "boolean", "default": false }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -259,7 +269,8 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "since_id": { "type": "integer", "default": 0 },
                         "limit": { "type": "integer", "default": 40 }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -270,7 +281,8 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "since_id": { "type": "integer", "default": 0 },
                         "limit": { "type": "integer", "default": 40 }
-                    }
+                    },
+                    "additionalProperties": false
                 }
             },
             {
@@ -284,8 +296,10 @@ pub fn mcp_tools_list() -> Value {
                         "mode": { "type": "string", "enum": ["typed", "voice"], "default": "typed" },
                         "execute": { "type": "boolean", "default": true },
                         "observe_context": { "type": "boolean", "default": true },
-                        "approval_token": { "type": "string" }
-                    }
+                        "approval_token": { "type": "string" },
+                        "idempotency_key": { "type": "string", "maxLength": 128 }
+                    },
+                    "additionalProperties": false
                 }
             }
         ]
@@ -325,5 +339,23 @@ mod tests {
 
         let serialized = serde_json::to_string(&v).unwrap();
         assert!(!serialized.contains("allow_destructive"));
+
+        // Every tool's top-level inputSchema must enforce additionalProperties: false (H3/H4).
+        for tool in tools {
+            let tname = tool["name"].as_str().unwrap();
+            assert_eq!(
+                tool["inputSchema"]["additionalProperties"],
+                json!(false),
+                "{tname} must enforce additionalProperties: false"
+            );
+        }
+        let act_tool = tools.iter().find(|t| t["name"] == "machdive_act").unwrap();
+        assert!(act_tool["inputSchema"]["properties"]["target_process"].is_object());
+        assert!(act_tool["inputSchema"]["properties"]["idempotency_key"].is_object());
+        let interact_tool = tools
+            .iter()
+            .find(|t| t["name"] == "machdive_interact")
+            .unwrap();
+        assert!(interact_tool["inputSchema"]["properties"]["idempotency_key"].is_object());
     }
 }

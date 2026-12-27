@@ -7,7 +7,7 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, UOI_NAME,
@@ -18,11 +18,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
+    LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Unique non-zero tag stamped into `dwExtraInfo` on every MachDive `SendInput` event.
@@ -258,7 +259,12 @@ pub fn hook_heartbeat_age_ms() -> Option<u64> {
 }
 
 /// Pure classifier for active keyboard hook probe events (M1).
-pub(crate) fn classify_kb_probe(vk: u32, flags: u32, extra_info: usize, expected_tag: usize) -> bool {
+pub(crate) fn classify_kb_probe(
+    vk: u32,
+    flags: u32,
+    extra_info: usize,
+    expected_tag: usize,
+) -> bool {
     expected_tag != 0
         && vk == VK_F24_CODE
         && (flags & LLKHF_INJECTED.0) != 0
@@ -280,23 +286,53 @@ pub fn last_probe_ok_ms() -> Option<u64> {
     }
 }
 
-/// Marks hooks degraded after a failed active probe and triggers bounded reinstall (M1).
+/// Marks hooks degraded after a failed active probe, stops the old pump, triggers bounded
+/// reinstall, and verifies recovery with an immediate follow-up probe (M1).
 pub fn mark_hooks_probe_failed(reason: String) {
+    let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        // SAFETY: Posts WM_QUIT to our own dedicated hook message-pump thread.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
     record_hook_failure(format!("active hook probe failed: {reason}"));
-    let _ = retry_hooks_if_degraded();
+    if retry_hooks_if_degraded() {
+        if let Err(follow_up) = run_active_hook_probe(250) {
+            record_hook_failure(format!(
+                "reinstalled hooks failed follow-up probe: {follow_up}"
+            ));
+        }
+    }
 }
 
-/// Injects a harmless uniquely tagged `VK_F24` key-up + 0 px relative mouse move and requires
-/// BOTH `WH_KEYBOARD_LL` and `WH_MOUSE_LL` callbacks to observe the tag within `timeout_ms` (M1).
+/// Injects a harmless uniquely tagged `VK_F24` key-up + absolute virtual-desktop mouse move to
+/// the exact current cursor coordinates and requires BOTH `WH_KEYBOARD_LL` and `WH_MOUSE_LL`
+/// callbacks to observe and swallow the tag within `timeout_ms` (M1).
 pub fn run_active_hook_probe(timeout_ms: u64) -> Result<u64, String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-        MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY,
     };
 
     if !HOOKS_ACTIVE.load(Ordering::Acquire) {
         return Err("hooks not active".to_string());
     }
+    // Windows drops relative 0px MOUSEEVENTF_MOVE and 0-delta WHEEL events before WH_MOUSE_LL.
+    // Sending an absolute virtual-desktop move to the exact current cursor position is reliably
+    // delivered to WH_MOUSE_LL and swallowed inside mouse_hook_proc with zero cursor movement.
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid stack out-pointer for GetCursorPos.
+    let (ax, ay) = unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2) as i64;
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2) as i64;
+        let nx = (((pt.x as i64 - vx as i64) * 65_535 + vw / 2) / (vw - 1)).clamp(0, 65_535);
+        let ny = (((pt.y as i64 - vy as i64) * 65_535 + vh / 2) / (vh - 1)).clamp(0, 65_535);
+        (nx as i32, ny as i32)
+    };
     let nonce = (PROBE_NONCE.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as usize;
     let tag = HOOK_PROBE_MAGIC_PREFIX | (if nonce == 0 { 1 } else { nonce });
     PROBE_ACK_KB.store(false, Ordering::Release);
@@ -320,10 +356,10 @@ pub fn run_active_hook_probe(timeout_ms: u64) -> Result<u64, String> {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
+                    dx: ax,
+                    dy: ay,
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: tag,
                 },
@@ -479,9 +515,8 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
         let expected_probe = ACTIVE_PROBE_TAG.load(Ordering::Acquire) as usize;
         if classify_kb_probe(kb.vkCode, kb.flags.0, kb.dwExtraInfo, expected_probe) {
             PROBE_ACK_KB.store(true, Ordering::Release);
-            unsafe {
-                return CallNextHookEx(None, code, wparam, lparam);
-            }
+            // Swallow our harmless uniquely-tagged probe so no desktop app sees it.
+            return LRESULT(1);
         }
         let is_injected = (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)).0 != 0
             || kb.dwExtraInfo == MACHDIVE_INPUT_MAGIC;
@@ -547,9 +582,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         let expected_probe = ACTIVE_PROBE_TAG.load(Ordering::Acquire) as usize;
         if classify_mouse_probe(ms.flags, ms.dwExtraInfo, expected_probe) {
             PROBE_ACK_MOUSE.store(true, Ordering::Release);
-            unsafe {
-                return CallNextHookEx(None, code, wparam, lparam);
-            }
+            // Swallow our harmless uniquely-tagged probe so cursor and apps see zero movement.
+            return LRESULT(1);
         }
         let is_injected = (ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
             || ms.dwExtraInfo == MACHDIVE_INPUT_MAGIC;
@@ -607,8 +641,18 @@ mod tests {
         assert!(classify_kb_probe(VK_F24_CODE, LLKHF_INJECTED.0, tag, tag));
         // Non-injected, wrong vk, or wrong tag MUST NOT satisfy probe.
         assert!(!classify_kb_probe(VK_F24_CODE, 0, tag, tag));
-        assert!(!classify_kb_probe(VK_ESCAPE.0 as u32, LLKHF_INJECTED.0, tag, tag));
-        assert!(!classify_kb_probe(VK_F24_CODE, LLKHF_INJECTED.0, tag + 1, tag));
+        assert!(!classify_kb_probe(
+            VK_ESCAPE.0 as u32,
+            LLKHF_INJECTED.0,
+            tag,
+            tag
+        ));
+        assert!(!classify_kb_probe(
+            VK_F24_CODE,
+            LLKHF_INJECTED.0,
+            tag + 1,
+            tag
+        ));
         assert!(!classify_kb_probe(VK_F24_CODE, LLKHF_INJECTED.0, tag, 0));
 
         assert!(classify_mouse_probe(LLMHF_INJECTED, tag, tag));

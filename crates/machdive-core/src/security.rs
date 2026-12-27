@@ -974,7 +974,10 @@ impl ApprovalStore {
             return false;
         };
         ct_eq(rec.steps_hash.as_bytes(), expected_steps_hash.as_bytes())
-            && ct_eq(rec.summary_hash.as_bytes(), expected_summary_hash.as_bytes())
+            && ct_eq(
+                rec.summary_hash.as_bytes(),
+                expected_summary_hash.as_bytes(),
+            )
     }
 
     /// Returns `(requires_physical, summary_hash, steps_hash)` for a pending request.
@@ -1289,9 +1292,7 @@ impl ApprovalStore {
             return Err("Invalid, expired, or already-used approval_token".to_string());
         };
         if current_epoch > 0 && created_epoch > 0 && created_epoch != current_epoch {
-            return Err(
-                "Approval token epoch mismatch (session rotated or revoked)".to_string(),
-            );
+            return Err("Approval token epoch mismatch (session rotated or revoked)".to_string());
         }
         if !ct_eq(expected_steps_hash.as_bytes(), steps_hash.as_bytes()) {
             return Err("approval_token does not match the submitted action steps".to_string());
@@ -1360,9 +1361,7 @@ impl ApprovalStore {
             .get_mut(&id)
             .ok_or_else(|| "Approval record missing".to_string())?;
         if current_epoch > 0 && rec.created_epoch > 0 && rec.created_epoch != current_epoch {
-            return Err(
-                "Approval token epoch mismatch (session rotated or revoked)".to_string(),
-            );
+            return Err("Approval token epoch mismatch (session rotated or revoked)".to_string());
         }
         if !ct_eq(expected_steps_hash.as_bytes(), rec.steps_hash.as_bytes()) {
             return Err("approval_token does not match the submitted action steps".to_string());
@@ -2694,7 +2693,9 @@ mod tests {
             .decide("req_ep1", true, "atok_ep1".into())
             .unwrap();
         let tok = decided.approval_token.unwrap();
-        assert!(approvals.verify_unconsumed_in_epoch(&tok, "hash1", e1).is_ok());
+        assert!(approvals
+            .verify_unconsumed_in_epoch(&tok, "hash1", e1)
+            .is_ok());
         assert!(approvals
             .verify_unconsumed_in_epoch(&tok, "hash1", e1 + 1)
             .is_err());
@@ -2702,7 +2703,9 @@ mod tests {
         let cleared = approvals.clear_all_for_epoch_change();
         assert_eq!(cleared, 1);
         assert!(!approvals.consume_physical_approve(1_500, 15_000));
-        assert!(approvals.verify_unconsumed_in_epoch(&tok, "hash1", e1).is_err());
+        assert!(approvals
+            .verify_unconsumed_in_epoch(&tok, "hash1", e1)
+            .is_err());
 
         tokens.revoke_all();
         assert!(tokens.token_epoch() > e1);
@@ -2721,11 +2724,27 @@ mod tests {
         assert!(store.record_physical_approve_for_displayed(1_000).is_none());
 
         store
-            .request_with_epoch("req_a".into(), "fp_a".into(), "sum A".into(), "r".into(), Vec::new(), 60, 1)
+            .request_with_epoch(
+                "req_a".into(),
+                "fp_a".into(),
+                "sum A".into(),
+                "r".into(),
+                Vec::new(),
+                60,
+                1,
+            )
             .unwrap();
         store.set_request_binding("req_a", "sh_a".into(), true);
         store
-            .request_with_epoch("req_b".into(), "fp_b".into(), "sum B".into(), "r".into(), Vec::new(), 60, 1)
+            .request_with_epoch(
+                "req_b".into(),
+                "fp_b".into(),
+                "sum B".into(),
+                "r".into(),
+                Vec::new(),
+                60,
+                1,
+            )
             .unwrap();
         store.set_request_binding("req_b", "sh_b".into(), true);
 

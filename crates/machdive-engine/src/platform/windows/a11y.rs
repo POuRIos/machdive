@@ -499,7 +499,9 @@ fn query_process_integrity_rid(pid: u32) -> Result<u32, String> {
         if needed == 0 {
             let _ = CloseHandle(token);
             let _ = CloseHandle(handle);
-            return Err(format!("GetTokenInformation size query failed for pid {pid}"));
+            return Err(format!(
+                "GetTokenInformation size query failed for pid {pid}"
+            ));
         }
         let mut buf = vec![0u8; needed as usize];
         let ok = GetTokenInformation(

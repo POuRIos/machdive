@@ -811,7 +811,11 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
                 .safety
                 .state_with_approvals(state.approvals.pending_count());
             s.require_physical_approval = state.approvals.requires_physical_approval();
-            s.physical_approval_mode = state.approvals.physical_approval_policy().as_str().to_string();
+            s.physical_approval_mode = state
+                .approvals
+                .physical_approval_policy()
+                .as_str()
+                .to_string();
             s.approval_pubkey_configured = state.approvals.has_approval_verifier();
             s
         },
@@ -910,48 +914,25 @@ pub struct ApprovalRequestBody {
     idempotency_key: Option<String>,
 }
 
-pub async fn handle_approval_request(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ApprovalRequestBody>,
-) -> Response {
-    let role = match check_auth(&state, &headers, Role::Operator) {
-        Ok(r) => r,
-        Err(s) => {
-            return (
-                s,
-                Json(json!({ "ok": false, "error": "Unauthorized or forbidden" })),
-            )
-                .into_response()
-        }
-    };
-    let _idem_key = match extract_required_idempotency_key(
-        req.idempotency_key.as_deref(),
-        None,
-        &headers,
-    ) {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let rkey = client_rate_key(&state, &headers, role, "/approval/request");
-    if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
-        return resp;
-    }
-    if req.steps.is_empty() || req.steps.len() > 64 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "steps must contain 1..=64 items" })),
-        )
-            .into_response();
-    }
-    let steps_hash = steps_fingerprint(&req.steps);
-    let steps_preview = preview_action_steps(&req.steps);
+/// Shared approval registration helper used by BOTH HTTP `/approval/request` and voice/interact
+/// so every approval request carries `token_epoch`, `summary_hash`, `requires_physical`, and HUD
+/// display binding (H2, H5).
+pub(crate) fn register_approval_request(
+    state: &Arc<AppState>,
+    steps: &[ActionStep],
+    reason: String,
+    ttl_secs: u64,
+    role: Role,
+    source: &str,
+) -> Result<(machdive_core::security::PendingApprovalView, bool, String), String> {
+    let steps_hash = steps_fingerprint(steps);
+    let steps_preview = preview_action_steps(steps);
     let summary = summarize_approval_steps(&steps_preview);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let auth_epoch = state.tokens.token_epoch();
-    let ttl_secs = req.ttl_secs.unwrap_or(60).clamp(10, 300);
+    let ttl_secs = ttl_secs.clamp(10, 300);
     let policy = state.approvals.physical_approval_policy();
-    let batch_is_sensitive = req.steps.iter().any(|s| {
+    let batch_is_sensitive = steps.iter().any(|s| {
         matches!(
             s,
             ActionStep::Type { .. }
@@ -1011,49 +992,87 @@ pub async fn handle_approval_request(
     let summary_hash = machdive_core::security::sha256_hex(
         format!("{req_id}|{steps_hash}|{hud_label}|{}", role.as_str()).as_bytes(),
     );
-    match state.approvals.request_with_epoch(
+    let view = state.approvals.request_with_epoch(
         req_id.clone(),
         steps_hash.clone(),
         summary,
-        req.reason,
+        reason,
         steps_preview,
         ttl_secs,
         auth_epoch,
-    ) {
-        Ok(view) => {
-            state
-                .approvals
-                .set_request_binding(&req_id, summary_hash.clone(), requires_physical);
-            if state.approvals.displayed_request_id().is_none() {
-                state.approvals.set_displayed_request(
-                    &req_id,
-                    &summary_hash,
-                    &steps_hash,
-                    now_epoch_ms().saturating_add(ttl_secs * 1000),
-                );
-                state
-                    .hud
-                    .show_approval_prompt(hud_label, ttl_secs * 1000);
-            }
-            state.audit.record(
-                AuditCategory::Approval,
-                role.as_str(),
-                "requested",
-                format!(
-                    "id={req_id} steps={} hash={} physical_required={requires_physical} summary_hash={}",
-                    view.step_count,
-                    &steps_hash[..12],
-                    &summary_hash[..12]
-                ),
-            );
-            Json(json!({
-                "ok": true,
-                "approval": view,
-                "requires_physical": requires_physical,
-                "displayed_summary_hash": summary_hash
-            }))
-            .into_response()
+    )?;
+    state
+        .approvals
+        .set_request_binding(&req_id, summary_hash.clone(), requires_physical);
+    if state.approvals.displayed_request_id().is_none() {
+        state.approvals.set_displayed_request(
+            &req_id,
+            &summary_hash,
+            &steps_hash,
+            now_epoch_ms().saturating_add(ttl_secs * 1000),
+        );
+        state.hud.show_approval_prompt(hud_label, ttl_secs * 1000);
+    }
+    state.audit.record(
+        AuditCategory::Approval,
+        role.as_str(),
+        "requested",
+        format!(
+            "source={source} id={req_id} steps={} hash={} physical_required={requires_physical} summary_hash={}",
+            view.step_count,
+            &steps_hash[..12],
+            &summary_hash[..12]
+        ),
+    );
+    Ok((view, requires_physical, summary_hash))
+}
+
+pub async fn handle_approval_request(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ApprovalRequestBody>,
+) -> Response {
+    let role = match check_auth(&state, &headers, Role::Operator) {
+        Ok(r) => r,
+        Err(s) => {
+            return (
+                s,
+                Json(json!({ "ok": false, "error": "Unauthorized or forbidden" })),
+            )
+                .into_response()
         }
+    };
+    let _idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    let rkey = client_rate_key(&state, &headers, role, "/approval/request");
+    if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
+        return resp;
+    }
+    if req.steps.is_empty() || req.steps.len() > 64 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "steps must contain 1..=64 items" })),
+        )
+            .into_response();
+    }
+    match register_approval_request(
+        &state,
+        &req.steps,
+        req.reason,
+        req.ttl_secs.unwrap_or(60),
+        role,
+        "http",
+    ) {
+        Ok((view, requires_physical, summary_hash)) => Json(json!({
+            "ok": true,
+            "approval": view,
+            "requires_physical": requires_physical,
+            "displayed_summary_hash": summary_hash
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": e })),
@@ -1095,14 +1114,11 @@ pub async fn handle_approval_decide(
         )
             .into_response();
     }
-    let _idem_key = match extract_required_idempotency_key(
-        req.idempotency_key.as_deref(),
-        None,
-        &headers,
-    ) {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let _idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     let _tx_guard = if req.approve {
         Some(state.strict_tx_mutex.lock().await)
     } else {
@@ -1748,14 +1764,11 @@ pub async fn handle_act(
         }
     };
     let auth_epoch = state.tokens.token_epoch();
-    let idem_key = match extract_required_idempotency_key(
-        req.idempotency_key.as_deref(),
-        None,
-        &headers,
-    ) {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/act");
     if let Err(resp) = check_rate_limit(&state, &rkey, 30.0, 60.0) {
@@ -1842,14 +1855,11 @@ pub async fn handle_clip(
                 .into_response()
         }
     };
-    let _idem_key = match extract_required_idempotency_key(
-        req.idempotency_key.as_deref(),
-        None,
-        &headers,
-    ) {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let _idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     let rkey = client_rate_key(&state, &headers, role, "/clip");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 4.0) {
         return resp;
@@ -2365,11 +2375,9 @@ pub async fn handle_safety(
         return resp;
     }
     if req.action != "status" {
-        if let Err(resp) = extract_required_idempotency_key(
-            req.idempotency_key.as_deref(),
-            None,
-            &headers,
-        ) {
+        if let Err(resp) =
+            extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers)
+        {
             return resp;
         }
     }
@@ -2386,7 +2394,11 @@ pub async fn handle_safety(
     {
         Ok(mut safety) => {
             safety.require_physical_approval = state.approvals.requires_physical_approval();
-            safety.physical_approval_mode = state.approvals.physical_approval_policy().as_str().to_string();
+            safety.physical_approval_mode = state
+                .approvals
+                .physical_approval_policy()
+                .as_str()
+                .to_string();
             Json(json!({
                 "ok": true,
                 "policy_epoch": state.safety.policy_epoch(),
@@ -2459,7 +2471,14 @@ pub async fn handle_mjpeg(
     });
 
     let stream = stream::unfold(
-        (state, guard, mjpeg_guard, 0u64, 0u64, Option::<Instant>::None),
+        (
+            state,
+            guard,
+            mjpeg_guard,
+            0u64,
+            0u64,
+            Option::<Instant>::None,
+        ),
         move |(st, g, mg, mut last_seq, mut last_epoch, mut last_emit)| async move {
             loop {
                 if st.shutdown.load(Ordering::Relaxed)
@@ -3069,14 +3088,11 @@ pub async fn handle_interact(
                 .into_response()
         }
     };
-    let idem_key = match extract_required_idempotency_key(
-        req.idempotency_key.as_deref(),
-        None,
-        &headers,
-    ) {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/interact");
     if let Err(resp) = check_rate_limit(&state, &rkey, 10.0, 20.0) {
