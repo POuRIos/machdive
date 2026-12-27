@@ -156,7 +156,8 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "seconds": { "type": "number", "default": 2.0 },
                         "fps": { "type": "integer", "default": 30 },
-                        "out_path": { "type": "string" }
+                        "out_path": { "type": "string" },
+                        "idempotency_key": { "type": "string", "maxLength": 128 }
                     }
                 }
             },
@@ -193,7 +194,8 @@ pub fn mcp_tools_list() -> Value {
                         },
                         "label": { "type": "string" },
                         "color": { "type": "string", "default": "#00E5FF" },
-                        "ttl_ms": { "type": "integer", "default": 2500 }
+                        "ttl_ms": { "type": "integer", "default": 2500 },
+                        "idempotency_key": { "type": "string", "maxLength": 128 }
                     }
                 }
             },
@@ -219,7 +221,8 @@ pub fn mcp_tools_list() -> Value {
                         "privacy_mode": {
                             "type": "string",
                             "enum": ["blocklist", "allowlist"]
-                        }
+                        },
+                        "idempotency_key": { "type": "string", "maxLength": 128 }
                     }
                 }
             },

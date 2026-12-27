@@ -1,6 +1,5 @@
 use crate::daemon::actions::{
-    act_internal, act_requires_capture, preview_action_steps, summarize_approval_steps,
-    ActValidationError,
+    act_requires_capture, preview_action_steps, summarize_approval_steps, ActValidationError,
 };
 use crate::daemon::pipeline::{
     get_cached_foreground_window, get_cached_windows, privacy_stream_epoch,
@@ -112,6 +111,26 @@ fn check_stream_auth(
             .map_err(map_auth_err);
     }
     Err(StatusCode::UNAUTHORIZED)
+}
+
+fn extract_required_idempotency_key(
+    body_key: Option<&str>,
+    call_id: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let hdr_key = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    let candidate = body_key.or(call_id).or(hdr_key);
+    match machdive_core::idempotency::normalize_idempotency_key(candidate) {
+        Some(k) => Ok(k),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "idempotency_key_required"
+            })),
+        )
+            .into_response()),
+    }
 }
 
 fn check_rate_limit(
@@ -846,6 +865,7 @@ pub async fn handle_audit_reconcile(
         .reconcile_transaction(&req.tx_id, "admin", &req.confirmed_outcome, &req.note)
     {
         Ok(entry) => {
+            state.idempotency.mark_wal_reconciled(&req.tx_id);
             let sink = state.audit.sink_status();
             state
                 .safety
@@ -885,6 +905,8 @@ pub struct ApprovalRequestBody {
     reason: String,
     #[serde(default)]
     ttl_secs: Option<u64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 pub async fn handle_approval_request(
@@ -901,6 +923,14 @@ pub async fn handle_approval_request(
             )
                 .into_response()
         }
+    };
+    let _idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        None,
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
     };
     let rkey = client_rate_key(&state, &headers, role, "/approval/request");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
@@ -965,6 +995,8 @@ pub struct ApprovalDecideBody {
     approve: bool,
     #[serde(default)]
     signature_hex: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 pub async fn handle_approval_decide(
@@ -979,6 +1011,14 @@ pub async fn handle_approval_decide(
         )
             .into_response();
     }
+    let _idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        None,
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     let _tx_guard = if req.approve {
         Some(state.strict_tx_mutex.lock().await)
     } else {
@@ -1585,7 +1625,7 @@ pub async fn handle_events(
 pub async fn handle_act(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ActBatchRequest>,
+    Json(mut req): Json<ActBatchRequest>,
 ) -> Response {
     let role = match check_auth(&state, &headers, Role::Operator) {
         Ok(r) => r,
@@ -1597,6 +1637,16 @@ pub async fn handle_act(
                 .into_response()
         }
     };
+    let auth_epoch = state.tokens.token_epoch();
+    let idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        None,
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/act");
     if let Err(resp) = check_rate_limit(&state, &rkey, 30.0, 60.0) {
         return resp;
@@ -1615,8 +1665,16 @@ pub async fn handle_act(
     } else {
         None
     };
-    match act_internal(&state, req, role).await {
-        Ok(r) => Json(r).into_response(),
+    match crate::daemon::actions::act_internal_with_epoch(&state, req, role, auth_epoch).await {
+        Ok(r) => {
+            let replayed = r.idempotent_replay;
+            let mut resp = Json(r).into_response();
+            if replayed {
+                resp.headers_mut()
+                    .insert("Idempotent-Replayed", HeaderValue::from_static("true"));
+            }
+            resp
+        }
         Err(ActValidationError::Forbidden(e)) => (
             StatusCode::FORBIDDEN,
             Json(json!({ "ok": false, "error": e })),
@@ -1673,6 +1731,14 @@ pub async fn handle_clip(
             )
                 .into_response()
         }
+    };
+    let _idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        None,
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
     };
     let rkey = client_rate_key(&state, &headers, role, "/clip");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 4.0) {
@@ -1859,6 +1925,8 @@ pub struct SafetyReq {
     blocklist: Option<Vec<String>>,
     allowlist: Option<Vec<String>>,
     privacy_mode: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 /// Shared safety & privacy-policy execution path used identically by BOTH HTTP (`POST /safety`)
@@ -2185,6 +2253,15 @@ pub async fn handle_safety(
     let rkey = client_rate_key(&state, &headers, role, "/safety");
     if let Err(resp) = check_rate_limit(&state, &rkey, 20.0, 30.0) {
         return resp;
+    }
+    if req.action != "status" {
+        if let Err(resp) = extract_required_idempotency_key(
+            req.idempotency_key.as_deref(),
+            None,
+            &headers,
+        ) {
+            return resp;
+        }
     }
     match execute_safety_action(
         &state,
@@ -2866,7 +2943,7 @@ pub async fn handle_http_mcp(
 pub async fn handle_interact(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<machdive_core::voice::InteractRequest>,
+    Json(mut req): Json<machdive_core::voice::InteractRequest>,
 ) -> Response {
     let role = match check_auth(&state, &headers, Role::Observer) {
         Ok(r) => r,
@@ -2878,6 +2955,15 @@ pub async fn handle_interact(
                 .into_response()
         }
     };
+    let idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        None,
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/interact");
     if let Err(resp) = check_rate_limit(&state, &rkey, 10.0, 20.0) {
         return resp;
@@ -3129,13 +3215,20 @@ pub async fn handle_voice_tool_call(
     if let Err(resp) = check_rate_limit(&state, &rkey, 15.0, 30.0) {
         return resp;
     }
-    let idem_key = req.idempotency_key.as_deref().or(req.call_id.as_deref());
+    let idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        req.call_id.as_deref(),
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     match crate::daemon::voice::execute_voice_tool_call_with_id(
         &state,
         &req.name,
         req.arguments,
         role,
-        idem_key,
+        Some(&idem_key),
     )
     .await
     {

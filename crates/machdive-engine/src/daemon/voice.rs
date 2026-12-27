@@ -206,6 +206,25 @@ pub async fn execute_voice_tool_call_with_id(
                         ),
                     ));
                 }
+                BeginOutcome::Tombstoned(ts) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "idempotency_key_evicted_tombstone: key already processed in tx_id={} state={}",
+                            ts.tx_id,
+                            ts.state.as_str()
+                        ),
+                    ));
+                }
+                BeginOutcome::OutcomeUnknown { tx_id, wal_tx_id } => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "outcome_unknown: unresolved WAL INTENT tx_id={tx_id} wal_tx_id={}; admin reconcile required",
+                            wal_tx_id.as_deref().unwrap_or("none")
+                        ),
+                    ));
+                }
                 BeginOutcome::Completed(rec) => {
                     if let Some(mut val) = rec.result {
                         if let Some(obj) = val.as_object_mut() {

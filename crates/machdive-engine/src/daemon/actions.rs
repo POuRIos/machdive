@@ -406,6 +406,19 @@ pub async fn act_internal_with_epoch(
                 "Idempotency key belongs to a previous session epoch (tx_id={existing_tx_id})"
             )));
         }
+        BeginOutcome::Tombstoned(ts) => {
+            return Err(ActValidationError::Conflict(format!(
+                "idempotency_key_evicted_tombstone: key already processed in tx_id={} state={}",
+                ts.tx_id,
+                ts.state.as_str()
+            )));
+        }
+        BeginOutcome::OutcomeUnknown { tx_id, wal_tx_id } => {
+            return Err(ActValidationError::Conflict(format!(
+                "outcome_unknown: unresolved WAL INTENT tx_id={tx_id} wal_tx_id={}; admin reconcile required before reuse",
+                wal_tx_id.as_deref().unwrap_or("none")
+            )));
+        }
         BeginOutcome::InFlight(existing_tx_id) => {
             if let Some(ref wk) = waiter_map_key {
                 let notify = {

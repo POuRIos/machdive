@@ -213,5 +213,118 @@ class TestH1IpcIdentity(unittest.TestCase):
             _verify_win_pipe_server(make_fake_k32(os.getpid()), 123, os.getpid(), sys.executable)
 
 
+class TestH3IdempotencyAndRetry(unittest.TestCase):
+    """H3: UUIDv4 idempotency keys, /tx/status check before retry, and strict schemas."""
+
+    def test_client_generates_uuid4_idempotency_key_for_mutating_calls(self) -> None:
+        captured: list[dict[str, object]] = []
+
+        def fake_req(
+            method: str,
+            path: str,
+            payload: dict[str, object] | None = None,
+            timeout: float = 15.0,
+            token_override: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, object]:
+            captured.append({"method": method, "path": path, "payload": payload, "key": idempotency_key})
+            return {"ok": True}
+
+        client = MachDiveClient(port=17996, auto_start=False, token="tok")
+        with mock.patch.object(client, "_request", side_effect=fake_req):
+            client.act([{"op": "sleep", "ms": 0}])
+            client.clip(seconds=1.0)
+            client.safety(action="pause")
+            client.request_approval([{"op": "sleep", "ms": 0}])
+            client.decide_approval("req-1", approve=False)
+            client.safety(action="status")
+
+        # All mutating calls MUST supply a non-empty UUIDv4 idempotency_key.
+        for rec in captured[:5]:
+            p = rec["payload"]
+            assert isinstance(p, dict)
+            key = p.get("idempotency_key")
+            self.assertIsInstance(key, str, f"missing idempotency_key for {rec['path']}")
+            self.assertGreaterEqual(len(str(key)), 32)
+        # Read-only safety status does NOT require an idempotency_key.
+        status_rec = captured[5]
+        assert isinstance(status_rec["payload"], dict)
+        self.assertNotIn("idempotency_key", status_rec["payload"])
+
+    def test_client_checks_tx_status_after_timeout_and_does_not_resend(self) -> None:
+        client = MachDiveClient(port=17995, auto_start=False, token="tok")
+        client._port = 17995
+        post_attempts = 0
+        tx_status_calls = 0
+
+        def fake_raw_timeout(*args: object, **kwargs: object) -> dict[str, object]:
+            nonlocal post_attempts
+            post_attempts += 1
+            if post_attempts == 1:
+                raise TimeoutError("simulated post-execution timeout")
+            raise AssertionError("MUST NOT resend POST after /tx/status returns committed result")
+
+        def fake_tx_status(tx_id: str | None = None, idempotency_key: str | None = None, timeout: float = 5.0) -> dict[str, object]:
+            nonlocal tx_status_calls
+            tx_status_calls += 1
+            return {
+                "ok": True,
+                "transaction": {
+                    "tx_id": "act-123",
+                    "state": "committed",
+                    "action_executed": True,
+                    "result": {"ok": True, "executed_steps": 1, "tx_id": "act-123"},
+                },
+            }
+
+        with mock.patch.object(client, "tx_status", side_effect=fake_tx_status), mock.patch.object(
+            client, "_raw_http_once", side_effect=fake_raw_timeout
+        ):
+            res = client.act([{"op": "sleep", "ms": 0}], idempotency_key="fixed-idem-key-1")
+        self.assertTrue(res["ok"])
+        self.assertEqual(post_attempts, 1)
+        self.assertEqual(tx_status_calls, 1)
+
+    def test_client_surfaces_outcome_unknown_without_resending(self) -> None:
+        client = MachDiveClient(port=17994, auto_start=False, token="tok")
+        client._port = 17994
+        post_attempts = 0
+
+        def fake_raw_reset(*args: object, **kwargs: object) -> dict[str, object]:
+            nonlocal post_attempts
+            post_attempts += 1
+            raise ConnectionResetError("connection reset after send")
+
+        def fake_tx_status(tx_id: str | None = None, idempotency_key: str | None = None, timeout: float = 5.0) -> dict[str, object]:
+            return {
+                "ok": True,
+                "transaction": {
+                    "tx_id": "wal-unk-9",
+                    "state": "outcome_unknown",
+                    "action_executed": False,
+                },
+            }
+
+        with mock.patch.object(client, "tx_status", side_effect=fake_tx_status), mock.patch.object(
+            client, "_raw_http_once", side_effect=fake_raw_reset
+        ):
+            with self.assertRaises(MachDiveError) as ctx:
+                client.act([{"op": "sleep", "ms": 0}], idempotency_key="fixed-idem-key-2")
+        self.assertIn("outcome_unknown", str(ctx.exception))
+        self.assertEqual(post_attempts, 1)
+
+    def test_provider_common_mutating_schemas_include_idempotency_key_and_strict(self) -> None:
+        bridges_dir = str(REPO_ROOT / "bridges")
+        if bridges_dir not in sys.path:
+            sys.path.insert(0, bridges_dir)
+        import provider_common
+
+        by_name = {t["name"]: t for t in provider_common.VOICE_TOOL_SPECS}
+        for name in ("machdive_act", "machdive_interact", "machdive_hud", "machdive_safety"):
+            params = by_name[name]["parameters"]
+            self.assertFalse(params.get("additionalProperties", True), f"{name} must stay strict")
+            self.assertIn("idempotency_key", params["properties"], f"{name} missing idempotency_key")
+
+
 if __name__ == "__main__":
     unittest.main()

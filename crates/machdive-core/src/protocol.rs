@@ -518,6 +518,8 @@ pub struct ClipRequest {
     pub out_path: Option<String>,
     #[serde(default = "default_clip_fps")]
     pub fps: u32,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 fn default_clip_seconds() -> f32 {

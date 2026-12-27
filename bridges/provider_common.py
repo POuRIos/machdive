@@ -230,7 +230,10 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "additionalProperties": False,
-            "properties": {"action": {"type": "string", "enum": ["on", "off", "clear", "status"]}},
+            "properties": {
+                "action": {"type": "string", "enum": ["on", "off", "clear", "status"]},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
             "required": ["action"],
         },
     },
@@ -249,6 +252,7 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                     "maxItems": 64,
                     "items": {"type": "string", "minLength": 1, "maxLength": 128},
                 },
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
             "required": ["action"],
         },

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -974,144 +975,34 @@ class MachDiveClient:
         self._load_session()
         return data
 
-    def _request(
+    def _raw_http_once(
         self,
         method: str,
         path: str,
-        payload: Optional[Dict[str, Any]] = None,
-        timeout: float = 15.0,
-        token_override: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        with self._lock:
-            self.ensure_running()
-            use_token = token_override if token_override is not None else self._token
-        if not use_token:
-            raise MachDiveError(
-                f"Missing bearer token for role='{self.role}'"
-                + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
-            )
-        body: Optional[bytes] = None
-        headers = {
-            "Authorization": f"Bearer {use_token}",
-            "Connection": "keep-alive",
-        }
-        if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-
-        last_err: Optional[Exception] = None
-        refreshed = False
-        for attempt in range(2):
-            # Fast path: owner-only local IPC (Named Pipe on Windows / Unix domain socket on POSIX).
-            if self._port and self._ipc_disabled_port != self._port:
-                ipc: Optional[_LocalIpcHttpConn] = None
-                ipc_keep = False
-                try:
-                    ipc = self._checkout_ipc_conn(timeout=timeout)
-                    status, resp_headers, raw, ipc_keep = ipc.request(
-                        method, path, body=body, headers=headers, timeout=timeout
-                    )
-                    retry_hdr = resp_headers.get("retry-after")
-                    if status == 401 and not refreshed and self.role != "admin" and token_override is None:
-                        refreshed = True
-                        try:
-                            with self._lock:
-                                self.refresh_session()
-                                use_token = self._token
-                            headers["Authorization"] = f"Bearer {use_token}"
-                            if ipc_keep:
-                                self._checkin_ipc_conn(ipc)
-                                ipc = None
-                            continue
-                        except Exception:
-                            pass
-                    if status >= 400:
-                        msg = raw.decode("utf-8", errors="replace")
-                        if use_token and use_token in msg:
-                            msg = msg.replace(use_token, "[REDACTED]")
-                        parsed_payload: Optional[Dict[str, Any]] = None
-                        try:
-                            p = json.loads(msg)
-                            if isinstance(p, dict):
-                                parsed_payload = p
-                        except Exception:
-                            pass
-                        retry_after: Optional[float] = None
-                        if retry_hdr:
-                            try:
-                                retry_after = float(retry_hdr)
-                            except ValueError:
-                                retry_after = None
-                        elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
-                            try:
-                                retry_after = float(parsed_payload["retry_after_secs"])
-                            except (TypeError, ValueError):
-                                retry_after = None
-                        if ipc_keep:
-                            self._checkin_ipc_conn(ipc)
-                            ipc = None
-                        raise MachDiveError(
-                            f"HTTP {status} on {path}: {msg}",
-                            status_code=status,
-                            retry_after=retry_after,
-                            payload=parsed_payload,
-                        )
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+        use_token: str,
+    ) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+        """Executes a single HTTP attempt over verified IPC or loopback TCP.
+        Returns `(json_result, need_refresh_401, active_token)`.
+        """
+        # Fast path: owner-only local IPC (Named Pipe on Windows / Unix domain socket on POSIX).
+        if self._port and self._ipc_disabled_port != self._port:
+            ipc: Optional[_LocalIpcHttpConn] = None
+            ipc_keep = False
+            try:
+                ipc = self._checkout_ipc_conn(timeout=timeout)
+                status, resp_headers, raw, ipc_keep = ipc.request(
+                    method, path, body=body, headers=headers, timeout=timeout
+                )
+                retry_hdr = resp_headers.get("retry-after")
+                if status == 401:
                     if ipc_keep:
                         self._checkin_ipc_conn(ipc)
                         ipc = None
-                    return json.loads(raw.decode("utf-8"))
-                except _LocalIpcUnavailable:
-                    if self._ipc_path:
-                        if ipc is not None:
-                            ipc.close()
-                        raise MachDiveError(
-                            f"ipc_server_identity_mismatch: expected IPC endpoint unavailable: {self._ipc_path}"
-                        )
-                    self._ipc_disabled_port = self._port
-                    if ipc is not None:
-                        ipc.close()
-                except MachDiveError:
-                    raise
-                except Exception as exc:
-                    last_err = exc
-                    if ipc is not None:
-                        ipc.close()
-                    if attempt == 0:
-                        with self._lock:
-                            if not (self._load_session() and self._health_ok()):
-                                break
-                            if token_override is None:
-                                use_token = self._token
-                        headers["Authorization"] = f"Bearer {use_token}"
-                        continue
-                finally:
-                    if ipc is not None and not ipc_keep:
-                        ipc.close()
-
-            self._verify_tcp_whoami(timeout=min(timeout, 3.0))
-            conn: Optional[http.client.HTTPConnection] = None
-            keep = False
-            try:
-                conn = self._checkout_conn(timeout=timeout)
-                conn.request(method, path, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                retry_hdr = resp.getheader("Retry-After")
-                keep = resp.status < 500 and not resp.will_close
-                if resp.status == 401 and not refreshed and self.role != "admin" and token_override is None:
-                    refreshed = True
-                    try:
-                        with self._lock:
-                            self.refresh_session()
-                            use_token = self._token
-                        headers["Authorization"] = f"Bearer {use_token}"
-                        if keep:
-                            self._checkin_conn(conn)
-                            conn = None
-                        continue
-                    except Exception:
-                        pass
-                if resp.status >= 400:
+                    return None, True, use_token
+                if status >= 400:
                     msg = raw.decode("utf-8", errors="replace")
                     if use_token and use_token in msg:
                         msg = msg.replace(use_token, "[REDACTED]")
@@ -1133,29 +1024,199 @@ class MachDiveClient:
                             retry_after = float(parsed_payload["retry_after_secs"])
                         except (TypeError, ValueError):
                             retry_after = None
-                    if keep:
-                        self._checkin_conn(conn)
-                        conn = None
+                    if ipc_keep:
+                        self._checkin_ipc_conn(ipc)
+                        ipc = None
                     raise MachDiveError(
-                        f"HTTP {resp.status} on {path}: {msg}",
-                        status_code=resp.status,
+                        f"HTTP {status} on {path}: {msg}",
+                        status_code=status,
                         retry_after=retry_after,
                         payload=parsed_payload,
                     )
+                if ipc_keep:
+                    self._checkin_ipc_conn(ipc)
+                    ipc = None
+                return json.loads(raw.decode("utf-8")), False, use_token
+            except _LocalIpcUnavailable:
+                if self._ipc_path:
+                    if ipc is not None:
+                        ipc.close()
+                    raise MachDiveError(
+                        f"ipc_server_identity_mismatch: expected IPC endpoint unavailable: {self._ipc_path}"
+                    )
+                self._ipc_disabled_port = self._port
+                if ipc is not None:
+                    ipc.close()
+            except MachDiveError:
+                raise
+            finally:
+                if ipc is not None and not ipc_keep:
+                    ipc.close()
+
+        self._verify_tcp_whoami(timeout=min(timeout, 3.0))
+        conn: Optional[http.client.HTTPConnection] = None
+        keep = False
+        try:
+            conn = self._checkout_conn(timeout=timeout)
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            retry_hdr = resp.getheader("Retry-After")
+            keep = resp.status < 500 and not resp.will_close
+            if resp.status == 401:
                 if keep:
                     self._checkin_conn(conn)
                     conn = None
-                return json.loads(raw.decode("utf-8"))
-            except MachDiveError:
-                raise
-            except Exception as exc:
-                last_err = exc
-                if conn is not None:
+                return None, True, use_token
+            if resp.status >= 400:
+                msg = raw.decode("utf-8", errors="replace")
+                if use_token and use_token in msg:
+                    msg = msg.replace(use_token, "[REDACTED]")
+                parsed_payload: Optional[Dict[str, Any]] = None
+                try:
+                    p = json.loads(msg)
+                    if isinstance(p, dict):
+                        parsed_payload = p
+                except Exception:
+                    pass
+                retry_after: Optional[float] = None
+                if retry_hdr:
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
+                        retry_after = float(retry_hdr)
+                    except ValueError:
+                        retry_after = None
+                elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
+                    try:
+                        retry_after = float(parsed_payload["retry_after_secs"])
+                    except (TypeError, ValueError):
+                        retry_after = None
+                if keep:
+                    self._checkin_conn(conn)
                     conn = None
+                raise MachDiveError(
+                    f"HTTP {resp.status} on {path}: {msg}",
+                    status_code=resp.status,
+                    retry_after=retry_after,
+                    payload=parsed_payload,
+                )
+            if keep:
+                self._checkin_conn(conn)
+                conn = None
+            return json.loads(raw.decode("utf-8")), False, use_token
+        finally:
+            if conn is not None and not keep:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _reconcile_ambiguous_mutating(self, idem_key: str, orig_err: Exception, path: str) -> Optional[Dict[str, Any]]:
+        """H3: After an ambiguous mutating error (timeout/reset/5xx), query GET /tx/status BEFORE retrying.
+        Returns stored result if committed, raises if executing/outcome_unknown, or returns None if not_found.
+        """
+        try:
+            st = self.tx_status(idempotency_key=idem_key, timeout=5.0)
+        except MachDiveError as tx_err:
+            if tx_err.status_code == 404:
+                return None
+            raise MachDiveError(
+                f"Ambiguous error on {path} ({orig_err}); tx_status check failed ({tx_err})",
+                status_code=tx_err.status_code,
+            ) from None
+        tx = st.get("transaction") or {}
+        state = str(tx.get("state") or "")
+        if state in ("committed", "result_delivered") and isinstance(tx.get("result"), dict):
+            return tx["result"]
+        if state in ("executing", "prepared", "outcome_unknown", "finalization_failed"):
+            raise MachDiveError(
+                f"Ambiguous mutating request {path} ended in state={state} tx_id={tx.get('tx_id')}; refusing unsafe retry",
+                payload=tx,
+            )
+        return None
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 15.0,
+        token_override: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self.ensure_running()
+            use_token = token_override if token_override is not None else self._token
+        if not use_token:
+            raise MachDiveError(
+                f"Missing bearer token for role='{self.role}'"
+                + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
+            )
+        body: Optional[bytes] = None
+        headers = {
+            "Authorization": f"Bearer {use_token}",
+            "Connection": "keep-alive",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = str(idempotency_key)
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        last_err: Optional[Exception] = None
+        refreshed = False
+        deadline = time.monotonic() + max(timeout, 15.0)
+        for attempt in range(2):
+            try:
+                res, need_refresh, use_token = self._raw_http_once(
+                    method, path, body, headers, timeout, use_token
+                )
+                if need_refresh:
+                    if not refreshed and self.role != "admin" and token_override is None:
+                        refreshed = True
+                        try:
+                            with self._lock:
+                                self.refresh_session()
+                                use_token = self._token
+                            headers["Authorization"] = f"Bearer {use_token}"
+                            continue
+                        except Exception:
+                            pass
+                    raise MachDiveError(
+                        f"HTTP 401 on {path}: Unauthorized",
+                        status_code=401,
+                    )
+                assert res is not None
+                return res
+            except MachDiveError as exc:
+                # Respect bounded Retry-After on 429 when caller gave an idempotency key or call is GET.
+                if (
+                    exc.status_code == 429
+                    and attempt == 0
+                    and exc.retry_after is not None
+                    and (method.upper() == "GET" or bool(idempotency_key))
+                    and time.monotonic() + min(exc.retry_after, 5.0) < deadline
+                ):
+                    time.sleep(max(0.05, min(exc.retry_after, 5.0)))
+                    continue
+                # H3: On 5xx without parsed JSON error body for mutating calls, check /tx/status first.
+                if (
+                    exc.status_code is not None
+                    and exc.status_code >= 500
+                    and exc.payload is None
+                    and idempotency_key
+                    and attempt == 0
+                ):
+                    recovered = self._reconcile_ambiguous_mutating(idempotency_key, exc, path)
+                    if recovered is not None:
+                        return recovered
+                    continue
+                raise
+            except (TimeoutError, ConnectionResetError, BrokenPipeError, OSError) as exc:
+                last_err = exc
+                if idempotency_key and attempt == 0:
+                    recovered = self._reconcile_ambiguous_mutating(idempotency_key, exc, path)
+                    if recovered is not None:
+                        return recovered
                 if attempt == 0:
                     with self._lock:
                         if not (self._load_session() and self._health_ok()):
@@ -1164,12 +1225,6 @@ class MachDiveClient:
                             use_token = self._token
                     headers["Authorization"] = f"Bearer {use_token}"
                     continue
-            finally:
-                if conn is not None and not keep:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
         err_text = str(last_err)
         if use_token and use_token in err_text:
             err_text = err_text.replace(use_token, "[REDACTED]")
@@ -1206,18 +1261,37 @@ class MachDiveClient:
     def audit(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
         return self._request("GET", f"/audit?since_id={since_id}&limit={limit}")
 
-    def request_approval(self, steps: List[Dict[str, Any]], reason: str = "", ttl_secs: int = 60) -> Dict[str, Any]:
+    def request_approval(
+        self,
+        steps: List[Dict[str, Any]],
+        reason: str = "",
+        ttl_secs: int = 60,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
         return self._request(
             "POST",
             "/approval/request",
-            {"steps": steps, "reason": reason, "ttl_secs": ttl_secs},
+            {"steps": steps, "reason": reason, "ttl_secs": ttl_secs, "idempotency_key": idem},
+            idempotency_key=idem,
         )
 
     def pending_approvals(self) -> Dict[str, Any]:
         return self._request("GET", "/approval/pending")
 
-    def decide_approval(self, request_id: str, approve: bool = True) -> Dict[str, Any]:
-        return self._request("POST", "/approval/decide", {"request_id": request_id, "approve": approve})
+    def decide_approval(
+        self,
+        request_id: str,
+        approve: bool = True,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
+        return self._request(
+            "POST",
+            "/approval/decide",
+            {"request_id": request_id, "approve": approve, "idempotency_key": idem},
+            idempotency_key=idem,
+        )
 
     def approval_status(self, request_id: str) -> Dict[str, Any]:
         return self._request("GET", f"/approval/status?request_id={request_id}")
@@ -1304,6 +1378,7 @@ class MachDiveClient:
         return_observation: bool = False,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
         payload: Dict[str, Any] = {
             "steps": steps,
             "verify_change": verify_change,
@@ -1311,24 +1386,26 @@ class MachDiveClient:
             "settle_after": settle_after,
             "settle_quiet_ms": settle_quiet_ms,
             "return_observation": return_observation,
+            "idempotency_key": idem,
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self._request("POST", "/act", payload, timeout=30.0)
+        return self._request("POST", "/act", payload, timeout=30.0, idempotency_key=idem)
 
     def clip(
         self,
         seconds: float = 2.0,
         fps: int = 30,
         out_path: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
         return self._request(
             "POST",
             "/clip",
-            {"seconds": seconds, "fps": fps, "out_path": out_path},
+            {"seconds": seconds, "fps": fps, "out_path": out_path, "idempotency_key": idem},
             timeout=30.0,
+            idempotency_key=idem,
         )
 
     def windows(self) -> Dict[str, Any]:
@@ -1338,8 +1415,14 @@ class MachDiveClient:
         q = f"?{urlencode({'app': app})}" if app else ""
         return self._request("GET", f"/elements{q}")
 
-    def hud(self, action: str, **kwargs: Any) -> Dict[str, Any]:
-        return self._request("POST", "/hud", {"action": action, **kwargs})
+    def hud(self, action: str, idempotency_key: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
+        return self._request(
+            "POST",
+            "/hud",
+            {"action": action, "idempotency_key": idem, **kwargs},
+            idempotency_key=idem,
+        )
 
     def safety(
         self,
@@ -1347,6 +1430,7 @@ class MachDiveClient:
         blocklist: Optional[List[str]] = None,
         allowlist: Optional[List[str]] = None,
         privacy_mode: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"action": action}
         if blocklist is not None:
@@ -1355,7 +1439,11 @@ class MachDiveClient:
             payload["allowlist"] = allowlist
         if privacy_mode is not None:
             payload["privacy_mode"] = privacy_mode
-        return self._request("POST", "/safety", payload)
+        idem: Optional[str] = None
+        if action != "status":
+            idem = idempotency_key or str(uuid.uuid4())
+            payload["idempotency_key"] = idem
+        return self._request("POST", "/safety", payload, idempotency_key=idem)
 
     def reconcile_audit(
         self,
@@ -1379,12 +1467,11 @@ class MachDiveClient:
         timeout: float = 15.0,
     ) -> Dict[str, Any]:
         """Executes a validated voice provider tool call through MachDive's Operator-capped router."""
-        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        idem = idempotency_key or call_id or str(uuid.uuid4())
+        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}, "idempotency_key": idem}
         if call_id is not None:
             payload["call_id"] = call_id
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self._request("POST", "/voice/tool-call", payload, timeout=timeout)
+        return self._request("POST", "/voice/tool-call", payload, timeout=timeout, idempotency_key=idem)
 
     def tx_status(
         self,

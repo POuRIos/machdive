@@ -353,11 +353,16 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     };
     let init_sink = audit.sink_status();
     safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
-    let idempotency = Arc::new(machdive_core::idempotency::IdempotencyStore::default());
+    let idempotency_path = session::machdive_home_dir().join(format!("idempotency-{}.jsonl", cfg.port));
+    let idempotency = Arc::new(machdive_core::idempotency::IdempotencyStore::with_persistence(
+        machdive_core::idempotency::MAX_IDEMPOTENCY_ENTRIES,
+        machdive_core::idempotency::DEFAULT_IDEMPOTENCY_TTL_MS,
+        idempotency_path,
+    ));
     for (rec_role, rec_key, rec_wal_id, rec_phase) in audit.recovered_idempotency_keys() {
         let lc_state = match rec_phase {
             machdive_core::audit::AuditTxPhase::Intent => {
-                machdive_core::idempotency::ActionTxLifecycle::FinalizationFailed
+                machdive_core::idempotency::ActionTxLifecycle::OutcomeUnknown
             }
             machdive_core::audit::AuditTxPhase::Committed => {
                 machdive_core::idempotency::ActionTxLifecycle::Committed

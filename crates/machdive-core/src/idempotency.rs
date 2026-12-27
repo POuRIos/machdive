@@ -7,11 +7,17 @@
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_IDEMPOTENCY_TTL_MS: u64 = 10 * 60 * 1000;
+pub const TOMBSTONE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+pub const MAX_TOMBSTONES: usize = 8192;
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 /// Explicit lifecycle state of an action or stateful tool transaction.
@@ -22,6 +28,7 @@ pub enum ActionTxLifecycle {
     Executing,
     Committed,
     FinalizationFailed,
+    OutcomeUnknown,
     Failed,
     ResultDelivered,
 }
@@ -33,6 +40,7 @@ impl ActionTxLifecycle {
             ActionTxLifecycle::Executing => "executing",
             ActionTxLifecycle::Committed => "committed",
             ActionTxLifecycle::FinalizationFailed => "finalization_failed",
+            ActionTxLifecycle::OutcomeUnknown => "outcome_unknown",
             ActionTxLifecycle::Failed => "failed",
             ActionTxLifecycle::ResultDelivered => "result_delivered",
         }
@@ -43,10 +51,27 @@ impl ActionTxLifecycle {
             self,
             ActionTxLifecycle::Committed
                 | ActionTxLifecycle::FinalizationFailed
+                | ActionTxLifecycle::OutcomeUnknown
                 | ActionTxLifecycle::Failed
                 | ActionTxLifecycle::ResultDelivered
         )
     }
+}
+
+/// Compact durable tombstone retained for 24h after completion or eviction (H3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdempotencyTombstone {
+    pub role_scope: String,
+    pub key_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_hash: Option<String>,
+    pub state: ActionTxLifecycle,
+    pub tx_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_tx_id: Option<String>,
+    #[serde(default)]
+    pub created_epoch: u64,
+    pub expires_at_ms: u64,
 }
 
 /// Sanitized transaction record retrievable via `GET /tx/status`.
@@ -84,11 +109,18 @@ pub enum BeginOutcome {
     Completed(Box<ActionTransactionRecord>),
     Conflict(String),
     StaleEpoch(String),
+    Tombstoned(IdempotencyTombstone),
+    OutcomeUnknown {
+        tx_id: String,
+        wal_tx_id: Option<String>,
+    },
 }
 
 struct StoreInner {
     by_tx_id: HashMap<String, ActionTransactionRecord>,
     by_key: HashMap<String, String>,
+    tombstones: HashMap<String, IdempotencyTombstone>,
+    persist_path: Option<PathBuf>,
     max_entries: usize,
     ttl_ms: u64,
 }
@@ -102,6 +134,55 @@ fn now_ms() -> u64 {
 
 fn scoped_key(role_scope: &str, key: &str) -> String {
     format!("{role_scope}:{key}")
+}
+
+fn hash_key(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn scoped_hash_key(role_scope: &str, key_hash: &str) -> String {
+    format!("{role_scope}:h:{key_hash}")
+}
+
+fn append_tombstone_file(path: &Path, ts: &IdempotencyTombstone) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let is_new = !path.exists();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        if is_new {
+            let _ = crate::security::restrict_owner_only(path, false);
+        }
+        if let Ok(line) = serde_json::to_string(ts) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+fn load_tombstones_file(path: &Path, now: u64) -> HashMap<String, IdempotencyTombstone> {
+    let mut map = HashMap::new();
+    let Ok(f) = File::open(path) else {
+        return map;
+    };
+    let reader = BufReader::new(f);
+    for line in reader.lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(ts) = serde_json::from_str::<IdempotencyTombstone>(&line) {
+            if ts.expires_at_ms > now {
+                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+                map.insert(sk, ts);
+            }
+        }
+    }
+    map
 }
 
 /// Normalizes and validates a caller-supplied idempotency key.
@@ -130,19 +211,75 @@ impl IdempotencyStore {
             inner: Mutex::new(StoreInner {
                 by_tx_id: HashMap::new(),
                 by_key: HashMap::new(),
+                tombstones: HashMap::new(),
+                persist_path: None,
                 max_entries: max_entries.clamp(32, 8192),
                 ttl_ms: ttl_ms.max(1_000),
             }),
         }
     }
 
+    /// Creates a store backed by a compact owner-only JSONL tombstone file so even
+    /// non-strict daemon restarts refuse duplicate idempotency-key replays for 24h (H3).
+    pub fn with_persistence(max_entries: usize, ttl_ms: u64, persist_path: PathBuf) -> Self {
+        let now = now_ms();
+        let tombstones = load_tombstones_file(&persist_path, now);
+        Self {
+            inner: Mutex::new(StoreInner {
+                by_tx_id: HashMap::new(),
+                by_key: HashMap::new(),
+                tombstones,
+                persist_path: Some(persist_path),
+                max_entries: max_entries.clamp(32, 8192),
+                ttl_ms: ttl_ms.max(1_000),
+            }),
+        }
+    }
+
+    fn record_tombstone_locked(inner: &mut StoreInner, rec: &ActionTransactionRecord, now: u64) {
+        let Some(ref k) = rec.idempotency_key else {
+            return;
+        };
+        let ts = IdempotencyTombstone {
+            role_scope: rec.role_scope.clone(),
+            key_hash: hash_key(k),
+            payload_hash: rec.request_hash.clone(),
+            state: rec.state,
+            tx_id: rec.tx_id.clone(),
+            wal_tx_id: rec.wal_tx_id.clone(),
+            created_epoch: rec.created_epoch,
+            expires_at_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+        };
+        if inner.tombstones.len() >= MAX_TOMBSTONES {
+            inner.tombstones.retain(|_, v| v.expires_at_ms > now);
+            if inner.tombstones.len() >= MAX_TOMBSTONES {
+                if let Some(oldest_k) = inner
+                    .tombstones
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    inner.tombstones.remove(&oldest_k);
+                }
+            }
+        }
+        let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+        if let Some(ref p) = inner.persist_path {
+            append_tombstone_file(p, &ts);
+        }
+        inner.tombstones.insert(sk, ts);
+    }
+
     fn prune_locked(inner: &mut StoreInner, now: u64) {
         let ttl = inner.ttl_ms;
+        inner.tombstones.retain(|_, v| v.expires_at_ms > now);
         let expired: Vec<String> = inner
             .by_tx_id
             .iter()
             .filter(|(_, rec)| {
-                rec.state.is_terminal() && now.saturating_sub(rec.updated_at_ms) >= ttl
+                rec.state.is_terminal()
+                    && rec.state != ActionTxLifecycle::OutcomeUnknown
+                    && now.saturating_sub(rec.updated_at_ms) >= ttl
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -153,6 +290,7 @@ impl IdempotencyStore {
                     if inner.by_key.get(&sk).map(String::as_str) == Some(id.as_str()) {
                         inner.by_key.remove(&sk);
                     }
+                    Self::record_tombstone_locked(inner, &rec, now);
                 }
             }
         }
@@ -160,7 +298,9 @@ impl IdempotencyStore {
             let oldest = inner
                 .by_tx_id
                 .iter()
-                .filter(|(_, r)| r.state.is_terminal())
+                .filter(|(_, r)| {
+                    r.state.is_terminal() && r.state != ActionTxLifecycle::OutcomeUnknown
+                })
                 .min_by_key(|(_, r)| r.updated_at_ms)
                 .map(|(id, _)| id.clone())
                 .or_else(|| {
@@ -170,7 +310,10 @@ impl IdempotencyStore {
                     inner
                         .by_tx_id
                         .iter()
-                        .filter(|(_, r)| now.saturating_sub(r.updated_at_ms) >= stale_cutoff)
+                        .filter(|(_, r)| {
+                            r.state != ActionTxLifecycle::OutcomeUnknown
+                                && now.saturating_sub(r.updated_at_ms) >= stale_cutoff
+                        })
                         .min_by_key(|(_, r)| r.updated_at_ms)
                         .map(|(id, _)| id.clone())
                 });
@@ -183,6 +326,7 @@ impl IdempotencyStore {
                     if inner.by_key.get(&sk).map(String::as_str) == Some(id.as_str()) {
                         inner.by_key.remove(&sk);
                     }
+                    Self::record_tombstone_locked(inner, &rec, now);
                 }
             }
         }
@@ -219,6 +363,12 @@ impl IdempotencyStore {
             let sk = scoped_key(role_scope, key);
             if let Some(existing_tx_id) = inner.by_key.get(&sk).cloned() {
                 if let Some(rec) = inner.by_tx_id.get_mut(&existing_tx_id) {
+                    if rec.state == ActionTxLifecycle::OutcomeUnknown {
+                        return BeginOutcome::OutcomeUnknown {
+                            tx_id: rec.tx_id.clone(),
+                            wal_tx_id: rec.wal_tx_id.clone(),
+                        };
+                    }
                     if current_epoch > 0
                         && rec.created_epoch > 0
                         && rec.created_epoch != current_epoch
@@ -239,6 +389,15 @@ impl IdempotencyStore {
                         BeginOutcome::InFlight(existing_tx_id)
                     };
                 }
+            }
+            // H3: Refuse replay of any evicted/expired/persisted key present in tombstones.
+            let kh = hash_key(key);
+            let tk = scoped_hash_key(role_scope, &kh);
+            if let Some(ts) = inner.tombstones.get(&tk).cloned() {
+                if ts.expires_at_ms > now {
+                    return BeginOutcome::Tombstoned(ts);
+                }
+                inner.tombstones.remove(&tk);
             }
             inner.by_key.insert(sk, tx_id.clone());
         }
@@ -323,6 +482,8 @@ impl IdempotencyStore {
         error: Option<String>,
     ) {
         let mut inner = self.inner.lock();
+        let now = now_ms();
+        let mut to_persist: Option<ActionTransactionRecord> = None;
         if let Some(rec) = inner.by_tx_id.get_mut(tx_id) {
             rec.state = state;
             rec.action_executed = action_executed;
@@ -333,7 +494,34 @@ impl IdempotencyStore {
             rec.http_status = http_status;
             rec.result = result;
             rec.error = error;
-            rec.updated_at_ms = now_ms();
+            rec.updated_at_ms = now;
+            if state.is_terminal() && rec.idempotency_key.is_some() {
+                to_persist = Some(rec.clone());
+            }
+        }
+        if let Some(ref rec) = to_persist {
+            if inner.persist_path.is_some() {
+                Self::record_tombstone_locked(&mut inner, rec, now);
+            }
+        }
+    }
+
+    /// Transitions an `OutcomeUnknown` WAL-recovered transaction to `ResultDelivered`
+    /// once Admin reconciles it via `POST /audit/reconcile` (H3).
+    pub fn mark_wal_reconciled(&self, wal_tx_id: &str) {
+        let now = now_ms();
+        let mut inner = self.inner.lock();
+        for rec in inner.by_tx_id.values_mut() {
+            if rec.wal_tx_id.as_deref() == Some(wal_tx_id)
+                && matches!(
+                    rec.state,
+                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                )
+            {
+                rec.state = ActionTxLifecycle::ResultDelivered;
+                rec.error = None;
+                rec.updated_at_ms = now;
+            }
         }
     }
 
@@ -599,5 +787,74 @@ mod tests {
             2,
         );
         assert!(matches!(b2, BeginOutcome::StaleEpoch(ref id) if id == "tx-ep1"));
+    }
+
+    #[test]
+    fn h3_evicted_key_leaves_tombstone_and_persists_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h3_idem_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("idempotency.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = IdempotencyStore::with_persistence(32, 1_000, path.clone());
+        let b1 = store.try_begin_in_epoch(
+            "operator",
+            Some("k-evict"),
+            "tx-ev1".into(),
+            "act_batch",
+            Some("h1"),
+            1,
+        );
+        assert!(matches!(b1, BeginOutcome::Started(_)));
+        store.complete(
+            "tx-ev1",
+            ActionTxLifecycle::Committed,
+            true,
+            1,
+            None,
+            200,
+            None,
+            None,
+        );
+
+        // Fresh store simulates restart: key MUST be tombstoned and refused!
+        let restarted = IdempotencyStore::with_persistence(32, 1_000, path.clone());
+        let b2 = restarted.try_begin_in_epoch(
+            "operator",
+            Some("k-evict"),
+            "tx-ev2".into(),
+            "act_batch",
+            Some("h1"),
+            1,
+        );
+        assert!(
+            matches!(b2, BeginOutcome::Tombstoned(ref ts) if ts.tx_id == "tx-ev1"),
+            "expected Tombstoned after restart, got {b2:?}"
+        );
+
+        // WAL INTENT recovered as OutcomeUnknown refuses replay until reconciled.
+        restarted.seed_recovered_key(
+            "operator",
+            "k-wal",
+            "wal-unk-1",
+            ActionTxLifecycle::OutcomeUnknown,
+        );
+        let b3 = restarted.try_begin_in_epoch(
+            "operator",
+            Some("k-wal"),
+            "tx-wal-2".into(),
+            "act_batch",
+            Some("h2"),
+            1,
+        );
+        assert!(matches!(b3, BeginOutcome::OutcomeUnknown { ref tx_id, .. } if tx_id == "wal-unk-1"));
+        restarted.mark_wal_reconciled("wal-unk-1");
+        let rec = restarted.get_by_tx_id("wal-unk-1").unwrap();
+        assert_eq!(rec.state, ActionTxLifecycle::ResultDelivered);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
