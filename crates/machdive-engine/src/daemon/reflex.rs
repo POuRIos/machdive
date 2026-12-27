@@ -33,19 +33,23 @@ fn validate_reflex_request(req: &ReflexRequest) -> Result<(), String> {
                     "Visual reflexes cannot execute launch or close_window steps".to_string(),
                 );
             }
-            ActionStep::Press { combo } => {
+            ActionStep::Press { combo, .. } => {
                 if SafetyGuard::is_destructive_combo(combo)
                     || SafetyGuard::is_destructive_with_held(&held_keys, combo)
+                    || SafetyGuard::is_system_shell_combo(combo)
+                    || SafetyGuard::is_system_shell_with_held(&held_keys, combo)
                 {
                     return Err(format!(
-                        "Visual reflexes cannot execute destructive combo '{combo}'"
+                        "Visual reflexes cannot execute destructive or system shell combo '{combo}'"
                     ));
                 }
             }
-            ActionStep::KeyDown { key } => {
-                if SafetyGuard::is_destructive_with_held(&held_keys, key) {
+            ActionStep::KeyDown { key, .. } => {
+                if SafetyGuard::is_destructive_with_held(&held_keys, key)
+                    || SafetyGuard::is_system_shell_with_held(&held_keys, key)
+                {
                     return Err(format!(
-                        "Visual reflexes cannot execute multi-step destructive sequence ending in '{key}'"
+                        "Visual reflexes cannot execute multi-step destructive or shell sequence ending in '{key}'"
                     ));
                 }
                 let ck = SafetyGuard::canonical_key(key);
@@ -53,7 +57,7 @@ fn validate_reflex_request(req: &ReflexRequest) -> Result<(), String> {
                     held_keys.push(ck);
                 }
             }
-            ActionStep::KeyUp { key } => {
+            ActionStep::KeyUp { key, .. } => {
                 let ck = SafetyGuard::canonical_key(key);
                 held_keys.retain(|k| k != &ck);
             }
@@ -237,6 +241,8 @@ pub async fn reflex_internal(
             settle_quiet_ms: 60,
             return_observation: false,
             idempotency_key: None,
+            target_process: None,
+            target_app: None,
         },
         role,
     )

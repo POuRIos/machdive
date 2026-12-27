@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.2.5",
+    [string]$Version = "3.2.6",
     [switch]$SkipPerfGate
 )
 

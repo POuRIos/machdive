@@ -489,6 +489,11 @@ def main() -> None:
     parser.add_argument("--max-session-secs", type=int, default=7 * 86_400)
     parser.add_argument("--strict-audit", action="store_true")
     parser.add_argument("--audit-log", type=str, default=None)
+    parser.add_argument(
+        "--i-understand-no-security-guarantees",
+        action="store_true",
+        help="Required acknowledgment that fallback_daemon.py is non-production with no security guarantees.",
+    )
     args = parser.parse_args()
 
     if args.strict_audit:
@@ -497,6 +502,19 @@ def main() -> None:
             "Use the native Rust machdive binary.\n"
         )
         sys.exit(2)
+
+    if not args.i_understand_no_security_guarantees:
+        sys.stderr.write(
+            "ERROR: fallback_daemon.py is NON-PRODUCTION and provides NO MachDive security guarantees "
+            "(no hardware hooks, no IPC identity verification, no integrity-level gate, no HUD physical approval). "
+            "Use the native Rust `machdive` binary. To run for local development/testing only, pass "
+            "--i-understand-no-security-guarantees.\n"
+        )
+        sys.exit(2)
+
+    sys.stderr.write(
+        "WARNING: Running NON-PRODUCTION MachDive fallback_daemon.py — NO SECURITY GUARANTEES.\n"
+    )
 
     state = FallbackState(args.port, args.fps, args.token_ttl_secs, args.max_session_secs)
     cap_thread = threading.Thread(target=state.capture_loop, daemon=True)
@@ -535,6 +553,9 @@ def main() -> None:
             qs = parse_qs(parsed.query)
             if path == "/health":
                 self._send_json(200, {"ok": True})
+                return
+            if path == "/session/whoami":
+                self._send_json(200, {"ok": True, "session_id": state.session_id, "daemon_pid": os.getpid()})
                 return
             required = "admin" if path == "/approval/pending" else (
                 "operator" if path == "/approval/status" else "observer"

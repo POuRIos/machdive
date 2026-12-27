@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MachDive v3.2.5 — Sentinel Velocity Cockpit (Voice + Typed)</title>
+  <title>MachDive v3.2.6 — Sentinel Trust Cockpit (Voice + Typed)</title>
   <style>
     :root {
       --bg: #080c14; --panel: #0f1624; --border: #1d2a40;
@@ -458,11 +458,18 @@
       } catch {}
     }
 
+    function makeIdempotencyKey() {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+      }
+      return "ck-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+    }
+
     async function decideApproval(requestId, approve) {
       await fetch("/approval/decide", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ request_id: requestId, approve })
+        body: JSON.stringify({ request_id: requestId, approve, idempotency_key: makeIdempotencyKey() })
       });
       log(`approval:${approve ? "approved" : "denied"} ${requestId.slice(0, 8)}`);
       refreshApprovals();
@@ -486,7 +493,8 @@
     async function togglePause() {
       if (!authToken) return;
       const action = paused ? "resume" : "pause";
-      const res = await fetch("/safety", { method: "POST", headers: authHeaders(), body: JSON.stringify({ action }) });
+      const body = action === "status" ? { action } : { action, idempotency_key: makeIdempotencyKey() };
+      const res = await fetch("/safety", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
       if (!res.ok) {
         log(`safety:${action} denied (HTTP ${res.status})`);
       } else {
@@ -498,7 +506,7 @@
     async function toggleHud() {
       if (!authToken) return;
       const action = hudEnabled ? "off" : "on";
-      const res = await fetch("/hud", { method: "POST", headers: authHeaders(), body: JSON.stringify({ action }) });
+      const res = await fetch("/hud", { method: "POST", headers: authHeaders(), body: JSON.stringify({ action, idempotency_key: makeIdempotencyKey() }) });
       if (!res.ok) log(`hud:${action} denied (HTTP ${res.status})`);
       else log("hud:" + action);
       refreshStatus();
@@ -662,7 +670,7 @@
         const res = await fetch("/interact", {
           method: "POST",
           headers: mode === "voice" ? voiceAuthHeaders() : authHeaders(),
-          body: JSON.stringify({ text: clean, mode, execute: true })
+          body: JSON.stringify({ text: clean, mode, execute: true, idempotency_key: makeIdempotencyKey() })
         });
         if (res.ok) {
           const data = await res.json();

@@ -397,12 +397,24 @@ pub enum ActionStep {
     },
     Press {
         combo: String,
+        #[serde(default)]
+        target_app: Option<String>,
+        #[serde(default)]
+        target_process: Option<String>,
     },
     KeyDown {
         key: String,
+        #[serde(default)]
+        target_app: Option<String>,
+        #[serde(default)]
+        target_process: Option<String>,
     },
     KeyUp {
         key: String,
+        #[serde(default)]
+        target_app: Option<String>,
+        #[serde(default)]
+        target_process: Option<String>,
     },
     WaitMotion {
         #[serde(default = "default_timeout_ms")]
@@ -476,6 +488,12 @@ pub struct ActBatchRequest {
     /// Optional caller/provider idempotency key preventing duplicate execution on retries.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Optional batch-level exact executable name applied to all keyboard steps in this batch (H4).
+    #[serde(default)]
+    pub target_process: Option<String>,
+    /// Optional batch-level narrowing window title check (titles are untrusted; never replaces `target_process`).
+    #[serde(default)]
+    pub target_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +536,8 @@ pub struct ClipRequest {
     pub out_path: Option<String>,
     #[serde(default = "default_clip_fps")]
     pub fps: u32,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 fn default_clip_seconds() -> f32 {
@@ -597,6 +617,18 @@ pub struct SafetyState {
     pub require_physical_approval: bool,
     #[serde(default)]
     pub approval_pubkey_configured: bool,
+    #[serde(default = "default_true")]
+    pub ipc_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_error: Option<String>,
+    #[serde(default)]
+    pub allow_untargeted_input: bool,
+    #[serde(default)]
+    pub allow_terminal_input: bool,
+    #[serde(default)]
+    pub physical_approval_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_hooks_last_probe_ok_ms: Option<u64>,
 }
 
 /// Overall daemon status.
@@ -722,6 +754,12 @@ pub struct ReflexRequest {
     /// Optional caller/provider idempotency key preventing duplicate execution on retries.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Optional batch-level exact executable name applied to all keyboard steps in this batch (H4).
+    #[serde(default)]
+    pub target_process: Option<String>,
+    /// Optional batch-level narrowing window title check (titles are untrusted; never replaces `target_process`).
+    #[serde(default)]
+    pub target_app: Option<String>,
 }
 
 fn default_reflex_timeout_ms() -> u64 {

@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.5."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + verified owner-only local IPC client for MachDive v3.2.6."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -29,13 +30,169 @@ def _validate_http_token(value: str, label: str) -> None:
         raise ValueError(f"Forbidden control character in HTTP {label}")
 
 
+def _verify_unix_peer_uid(peer_uid: int, expected_uid: int) -> None:
+    """Raises MachDiveError if a Unix domain socket peer UID does not match the expected owner UID."""
+    if int(peer_uid) != int(expected_uid):
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: peer uid {peer_uid} != expected owner uid {expected_uid}"
+        )
+
+
+def _norm_exe_path(path_str: str) -> str:
+    raw = str(path_str or "").strip()
+    if raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(raw))
+    except OSError:
+        return os.path.normcase(os.path.abspath(raw))
+
+
+def _query_process_sid_win(pid: int) -> str:
+    """Returns the string SID of `pid`'s primary token user on Windows."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi.OpenProcessToken.restype = ctypes.c_int
+    advapi.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.GetTokenInformation.restype = ctypes.c_int
+    advapi.GetTokenInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi.ConvertSidToStringSidW.restype = ctypes.c_int
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+
+    proc = k32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not proc:
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: OpenProcess({pid}) failed with WinError {ctypes.get_last_error()}"
+        )
+    tok = ctypes.c_void_p()
+    try:
+        if not advapi.OpenProcessToken(ctypes.c_void_p(proc), 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: OpenProcessToken({pid}) failed with WinError {ctypes.get_last_error()}"
+            )
+        needed = ctypes.c_uint32(0)
+        advapi.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))  # TokenUser == 1
+        if needed.value == 0:
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: GetTokenInformation size query failed for pid {pid}"
+            )
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed)):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: GetTokenInformation failed for pid {pid}"
+            )
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
+        str_sid_ptr = ctypes.c_void_p()
+        if not advapi.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_sid_ptr)):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: ConvertSidToStringSidW failed for pid {pid}"
+            )
+        try:
+            return ctypes.wstring_at(str_sid_ptr.value) if str_sid_ptr.value else ""
+        finally:
+            if str_sid_ptr.value:
+                k32.LocalFree(str_sid_ptr)
+    finally:
+        if tok and tok.value:
+            k32.CloseHandle(tok)
+        k32.CloseHandle(ctypes.c_void_p(proc))
+
+
+def _query_process_image_win(pid: int) -> str:
+    """Returns the full executable image path for `pid` on Windows."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    k32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    proc = k32.OpenProcess(0x1000, 0, int(pid))
+    if not proc:
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: OpenProcess({pid}) failed with WinError {ctypes.get_last_error()}"
+        )
+    try:
+        size = ctypes.c_uint32(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not k32.QueryFullProcessImageNameW(ctypes.c_void_p(proc), 0, buf, ctypes.byref(size)):
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: QueryFullProcessImageNameW({pid}) failed with WinError {ctypes.get_last_error()}"
+            )
+        return str(buf.value)
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(proc))
+
+
+def _verify_win_pipe_server(
+    k32: Any,
+    handle: Any,
+    expected_pid: Optional[int],
+    expected_exe: Optional[str],
+) -> None:
+    """Verifies Windows named-pipe server PID, token user SID, and executable path before auth."""
+    k32.GetNamedPipeServerProcessId.restype = ctypes.c_int
+    k32.GetNamedPipeServerProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    server_pid_c = ctypes.c_uint32(0)
+    if not k32.GetNamedPipeServerProcessId(ctypes.c_void_p(handle), ctypes.byref(server_pid_c)):
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: GetNamedPipeServerProcessId failed with WinError {ctypes.get_last_error()}"
+        )
+    server_pid = int(server_pid_c.value)
+    if expected_pid and server_pid != int(expected_pid):
+        raise MachDiveError(
+            f"ipc_server_identity_mismatch: server pid {server_pid} != expected daemon_pid {expected_pid}"
+        )
+    my_sid = _query_process_sid_win(os.getpid())
+    srv_sid = _query_process_sid_win(server_pid)
+    if not my_sid or my_sid != srv_sid:
+        raise MachDiveError(
+            "ipc_server_identity_mismatch: pipe server token SID does not match current user SID"
+        )
+    if expected_exe:
+        srv_exe = _norm_exe_path(_query_process_image_win(server_pid))
+        exp_exe = _norm_exe_path(expected_exe)
+        if not srv_exe or srv_exe != exp_exe:
+            raise MachDiveError(
+                f"ipc_server_identity_mismatch: server exe '{srv_exe}' != expected daemon_exe '{exp_exe}'"
+            )
+
+
 class _LocalIpcHttpConn:
     """Persistent pure-stdlib HTTP/1.1 keep-alive connection over Windows Named Pipe or AF_UNIX."""
 
-    def __init__(self, ipc_path: str, port: int, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        ipc_path: str,
+        port: int,
+        timeout: float = 15.0,
+        expected_pid: Optional[int] = None,
+        expected_exe: Optional[str] = None,
+    ) -> None:
         self.ipc_path = ipc_path
         self.port = port
         self.timeout = timeout
+        self.expected_pid = expected_pid
+        self.expected_exe = expected_exe
         self._buf = bytearray()
         self._closed = False
         self._handle: Any = None
@@ -109,6 +266,9 @@ class _LocalIpcHttpConn:
         generic_rw = 0xC0000000
         open_existing = 3
         file_flag_overlapped = 0x40000000
+        security_sqos_present = 0x00100000
+        security_identification = 0x00010000
+        create_flags = file_flag_overlapped | security_sqos_present | security_identification
         invalid = ctypes.c_void_p(-1).value
         error_file_not_found = 2
         error_pipe_busy = 231
@@ -120,10 +280,16 @@ class _LocalIpcHttpConn:
                 0,
                 None,
                 open_existing,
-                file_flag_overlapped,
+                create_flags,
                 None,
             )
             if handle and handle != invalid:
+                # H1: Verify server PID, token user SID, and executable image path BEFORE sending any credentials.
+                try:
+                    _verify_win_pipe_server(k32, handle, self.expected_pid, self.expected_exe)
+                except Exception:
+                    k32.CloseHandle(ctypes.c_void_p(handle))
+                    raise
                 ev = k32.CreateEventW(None, 1, 0, None)
                 if not ev:
                     k32.CloseHandle(ctypes.c_void_p(handle))
@@ -150,6 +316,35 @@ class _LocalIpcHttpConn:
         sock.settimeout(timeout)
         try:
             sock.connect(self.ipc_path)
+            # H1: Verify Unix peer credentials before sending any bearer token.
+            if hasattr(socket, "SO_PEERCRED") and hasattr(os, "geteuid"):
+                import struct
+
+                creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                peer_pid, peer_uid, _peer_gid = struct.unpack("3i", creds)
+                _verify_unix_peer_uid(peer_uid, os.geteuid())
+                if self.expected_pid and peer_pid != int(self.expected_pid):
+                    raise MachDiveError(
+                        f"ipc_server_identity_mismatch: peer pid {peer_pid} != expected daemon_pid {self.expected_pid}"
+                    )
+            elif hasattr(os, "geteuid"):
+                # macOS fallback using LOCAL_PEERCRED (SOL_LOCAL=0, LOCAL_PEERCRED=0x001).
+                import struct
+
+                try:
+                    raw = sock.getsockopt(0, 0x001, 76)
+                    if len(raw) >= 8:
+                        _cr_ver, cr_uid = struct.unpack("II", raw[:8])
+                        _verify_unix_peer_uid(cr_uid, os.geteuid())
+                except MachDiveError:
+                    raise
+                except OSError as exc:
+                    raise MachDiveError(
+                        f"ipc_server_identity_mismatch: unable to verify Unix peer credentials: {exc}"
+                    ) from exc
+        except MachDiveError:
+            sock.close()
+            raise
         except OSError as exc:
             sock.close()
             raise _LocalIpcUnavailable(f"Unix socket connect failed: {exc}") from exc
@@ -436,7 +631,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.5 (Sentinel Velocity).
+    """Persistent HTTP/1.1 keep-alive + verified owner-only local IPC client for MachDive v3.2.6 (Sentinel Trust).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
@@ -456,6 +651,7 @@ class MachDiveClient:
         allow_fallback: bool = False,
         require_native_hooks: bool = False,
         require_strict_audit: bool = False,
+        insecure_ipc_name: bool = False,
     ) -> None:
         self.default_port = port
         self.fps = fps
@@ -466,12 +662,19 @@ class MachDiveClient:
         self.allow_fallback = allow_fallback
         self.require_native_hooks = require_native_hooks
         self.require_strict_audit = require_strict_audit or ("--strict-audit" in self._extra_args)
+        self.insecure_ipc_name = insecure_ipc_name
         if token is None and self.role == "admin":
             env_adm = os.environ.get("MACHDIVE_ADMIN_TOKEN", "").strip()
             token = env_adm if env_adm else None
         self._explicit_token = token
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._port: Optional[int] = None
+        self._session_port: Optional[int] = None
+        self._session_id: Optional[str] = None
+        self._daemon_pid: Optional[int] = None
+        self._daemon_exe: Optional[str] = None
+        self._ipc_path: Optional[str] = None
+        self._tcp_verified_port: Optional[int] = None
         self._token: Optional[str] = token
         self._refresh_token: Optional[str] = None
         self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(maxsize=8)
@@ -479,7 +682,11 @@ class MachDiveClient:
         self._ipc_disabled_port: Optional[int] = None
         self._lock = threading.Lock()
 
-    def _ipc_endpoint_for_port(self, port: int) -> str:
+    def _ipc_endpoint_for_port(self, port: int) -> Optional[str]:
+        if self._ipc_path:
+            return self._ipc_path
+        if not self.insecure_ipc_name:
+            return None
         if os.name == "nt":
             return rf"\\.\pipe\machdive-{port}"
         return str(session_file_path().parent / f"machdive-{port}.sock")
@@ -502,15 +709,24 @@ class MachDiveClient:
                 break
 
     def _checkout_ipc_conn(self, timeout: float = 15.0) -> _LocalIpcHttpConn:
+        endpoint = self._ipc_endpoint_for_port(self._port) if self._port else None
+        if not endpoint:
+            raise _LocalIpcUnavailable("No authenticated ipc_path in session.json")
         while True:
             try:
                 ipc = self._ipc_pool.get_nowait()
             except queue.Empty:
                 break
-            if ipc.port == self._port and not ipc._closed:
+            if ipc.port == self._port and ipc.ipc_path == endpoint and not ipc._closed:
                 return ipc
             ipc.close()
-        return _LocalIpcHttpConn(self._ipc_endpoint_for_port(self._port), self._port, timeout=timeout)
+        return _LocalIpcHttpConn(
+            endpoint,
+            self._port,
+            timeout=timeout,
+            expected_pid=self._daemon_pid,
+            expected_exe=self._daemon_exe,
+        )
 
     def _checkin_ipc_conn(self, ipc: _LocalIpcHttpConn) -> None:
         if ipc.port != self._port or ipc._closed:
@@ -575,7 +791,14 @@ class MachDiveClient:
             new_port = int(data["port"])
             if self._port != new_port:
                 self._close_conn()
+                self._tcp_verified_port = None
             self._port = new_port
+            self._session_port = new_port
+            self._session_id = str(data["session_id"]) if data.get("session_id") else None
+            raw_pid = data.get("daemon_pid") or data.get("pid")
+            self._daemon_pid = int(raw_pid) if raw_pid else None
+            self._daemon_exe = str(data["daemon_exe"]) if data.get("daemon_exe") else None
+            self._ipc_path = str(data["ipc_path"]) if data.get("ipc_path") else None
             if data.get("refresh_token"):
                 self._refresh_token = str(data["refresh_token"])
             if self._explicit_token is not None:
@@ -592,6 +815,45 @@ class MachDiveClient:
             return True
         except Exception:
             return False
+
+    def _verify_tcp_whoami(self, timeout: float = 3.0) -> None:
+        """H1: Verifies unauthenticated GET /session/whoami matches session.json before sending bearer tokens."""
+        if not self._port:
+            return
+        if self._session_port is not None and self._port != self._session_port:
+            raise MachDiveError(
+                f"tcp_server_identity_mismatch: target port {self._port} != session.json port {self._session_port}"
+            )
+        if not self._session_id and not self._daemon_pid:
+            return
+        if self._tcp_verified_port == self._port:
+            return
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+        try:
+            conn.request("GET", "/session/whoami", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status != 200:
+            raise MachDiveError(
+                f"tcp_server_identity_mismatch: GET /session/whoami returned HTTP {resp.status}"
+            )
+        try:
+            info = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise MachDiveError(
+                f"tcp_server_identity_mismatch: invalid /session/whoami JSON: {exc}"
+            ) from exc
+        if self._session_id and str(info.get("session_id", "")) != self._session_id:
+            raise MachDiveError(
+                "tcp_server_identity_mismatch: /session/whoami session_id does not match session.json"
+            )
+        if self._daemon_pid and int(info.get("daemon_pid", 0) or 0) != self._daemon_pid:
+            raise MachDiveError(
+                "tcp_server_identity_mismatch: /session/whoami daemon_pid does not match session.json"
+            )
+        self._tcp_verified_port = self._port
 
     def _health_ok(self) -> bool:
         if not self._port:
@@ -655,6 +917,7 @@ class MachDiveClient:
                 sys.executable,
                 "-m",
                 "machdive.fallback_daemon",
+                "--i-understand-no-security-guarantees",
                 "--port",
                 str(self.default_port),
                 "--fps",
@@ -713,137 +976,34 @@ class MachDiveClient:
         self._load_session()
         return data
 
-    def _request(
+    def _raw_http_once(
         self,
         method: str,
         path: str,
-        payload: Optional[Dict[str, Any]] = None,
-        timeout: float = 15.0,
-        token_override: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        with self._lock:
-            self.ensure_running()
-            use_token = token_override if token_override is not None else self._token
-        if not use_token:
-            raise MachDiveError(
-                f"Missing bearer token for role='{self.role}'"
-                + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
-            )
-        body: Optional[bytes] = None
-        headers = {
-            "Authorization": f"Bearer {use_token}",
-            "Connection": "keep-alive",
-        }
-        if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-
-        last_err: Optional[Exception] = None
-        refreshed = False
-        for attempt in range(2):
-            # Fast path: owner-only local IPC (Named Pipe on Windows / Unix domain socket on POSIX).
-            if self._port and self._ipc_disabled_port != self._port:
-                ipc: Optional[_LocalIpcHttpConn] = None
-                ipc_keep = False
-                try:
-                    ipc = self._checkout_ipc_conn(timeout=timeout)
-                    status, resp_headers, raw, ipc_keep = ipc.request(
-                        method, path, body=body, headers=headers, timeout=timeout
-                    )
-                    retry_hdr = resp_headers.get("retry-after")
-                    if status == 401 and not refreshed and self.role != "admin" and token_override is None:
-                        refreshed = True
-                        try:
-                            with self._lock:
-                                self.refresh_session()
-                                use_token = self._token
-                            headers["Authorization"] = f"Bearer {use_token}"
-                            if ipc_keep:
-                                self._checkin_ipc_conn(ipc)
-                                ipc = None
-                            continue
-                        except Exception:
-                            pass
-                    if status >= 400:
-                        msg = raw.decode("utf-8", errors="replace")
-                        if use_token and use_token in msg:
-                            msg = msg.replace(use_token, "[REDACTED]")
-                        parsed_payload: Optional[Dict[str, Any]] = None
-                        try:
-                            p = json.loads(msg)
-                            if isinstance(p, dict):
-                                parsed_payload = p
-                        except Exception:
-                            pass
-                        retry_after: Optional[float] = None
-                        if retry_hdr:
-                            try:
-                                retry_after = float(retry_hdr)
-                            except ValueError:
-                                retry_after = None
-                        elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
-                            try:
-                                retry_after = float(parsed_payload["retry_after_secs"])
-                            except (TypeError, ValueError):
-                                retry_after = None
-                        if ipc_keep:
-                            self._checkin_ipc_conn(ipc)
-                            ipc = None
-                        raise MachDiveError(
-                            f"HTTP {status} on {path}: {msg}",
-                            status_code=status,
-                            retry_after=retry_after,
-                            payload=parsed_payload,
-                        )
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+        use_token: str,
+    ) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+        """Executes a single HTTP attempt over verified IPC or loopback TCP.
+        Returns `(json_result, need_refresh_401, active_token)`.
+        """
+        # Fast path: owner-only local IPC (Named Pipe on Windows / Unix domain socket on POSIX).
+        if self._port and self._ipc_disabled_port != self._port:
+            ipc: Optional[_LocalIpcHttpConn] = None
+            ipc_keep = False
+            try:
+                ipc = self._checkout_ipc_conn(timeout=timeout)
+                status, resp_headers, raw, ipc_keep = ipc.request(
+                    method, path, body=body, headers=headers, timeout=timeout
+                )
+                retry_hdr = resp_headers.get("retry-after")
+                if status == 401:
                     if ipc_keep:
                         self._checkin_ipc_conn(ipc)
                         ipc = None
-                    return json.loads(raw.decode("utf-8"))
-                except _LocalIpcUnavailable:
-                    self._ipc_disabled_port = self._port
-                    if ipc is not None:
-                        ipc.close()
-                except MachDiveError:
-                    raise
-                except Exception as exc:
-                    last_err = exc
-                    if ipc is not None:
-                        ipc.close()
-                    if attempt == 0:
-                        with self._lock:
-                            if not (self._load_session() and self._health_ok()):
-                                break
-                            if token_override is None:
-                                use_token = self._token
-                        headers["Authorization"] = f"Bearer {use_token}"
-                        continue
-                finally:
-                    if ipc is not None and not ipc_keep:
-                        ipc.close()
-
-            conn: Optional[http.client.HTTPConnection] = None
-            keep = False
-            try:
-                conn = self._checkout_conn(timeout=timeout)
-                conn.request(method, path, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                retry_hdr = resp.getheader("Retry-After")
-                keep = resp.status < 500 and not resp.will_close
-                if resp.status == 401 and not refreshed and self.role != "admin" and token_override is None:
-                    refreshed = True
-                    try:
-                        with self._lock:
-                            self.refresh_session()
-                            use_token = self._token
-                        headers["Authorization"] = f"Bearer {use_token}"
-                        if keep:
-                            self._checkin_conn(conn)
-                            conn = None
-                        continue
-                    except Exception:
-                        pass
-                if resp.status >= 400:
+                    return None, True, use_token
+                if status >= 400:
                     msg = raw.decode("utf-8", errors="replace")
                     if use_token and use_token in msg:
                         msg = msg.replace(use_token, "[REDACTED]")
@@ -865,29 +1025,199 @@ class MachDiveClient:
                             retry_after = float(parsed_payload["retry_after_secs"])
                         except (TypeError, ValueError):
                             retry_after = None
-                    if keep:
-                        self._checkin_conn(conn)
-                        conn = None
+                    if ipc_keep:
+                        self._checkin_ipc_conn(ipc)
+                        ipc = None
                     raise MachDiveError(
-                        f"HTTP {resp.status} on {path}: {msg}",
-                        status_code=resp.status,
+                        f"HTTP {status} on {path}: {msg}",
+                        status_code=status,
                         retry_after=retry_after,
                         payload=parsed_payload,
                     )
+                if ipc_keep:
+                    self._checkin_ipc_conn(ipc)
+                    ipc = None
+                return json.loads(raw.decode("utf-8")), False, use_token
+            except _LocalIpcUnavailable:
+                if self._ipc_path:
+                    if ipc is not None:
+                        ipc.close()
+                    raise MachDiveError(
+                        f"ipc_server_identity_mismatch: expected IPC endpoint unavailable: {self._ipc_path}"
+                    )
+                self._ipc_disabled_port = self._port
+                if ipc is not None:
+                    ipc.close()
+            except MachDiveError:
+                raise
+            finally:
+                if ipc is not None and not ipc_keep:
+                    ipc.close()
+
+        self._verify_tcp_whoami(timeout=min(timeout, 3.0))
+        conn: Optional[http.client.HTTPConnection] = None
+        keep = False
+        try:
+            conn = self._checkout_conn(timeout=timeout)
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            retry_hdr = resp.getheader("Retry-After")
+            keep = resp.status < 500 and not resp.will_close
+            if resp.status == 401:
                 if keep:
                     self._checkin_conn(conn)
                     conn = None
-                return json.loads(raw.decode("utf-8"))
-            except MachDiveError:
-                raise
-            except Exception as exc:
-                last_err = exc
-                if conn is not None:
+                return None, True, use_token
+            if resp.status >= 400:
+                msg = raw.decode("utf-8", errors="replace")
+                if use_token and use_token in msg:
+                    msg = msg.replace(use_token, "[REDACTED]")
+                parsed_payload: Optional[Dict[str, Any]] = None
+                try:
+                    p = json.loads(msg)
+                    if isinstance(p, dict):
+                        parsed_payload = p
+                except Exception:
+                    pass
+                retry_after: Optional[float] = None
+                if retry_hdr:
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
+                        retry_after = float(retry_hdr)
+                    except ValueError:
+                        retry_after = None
+                elif parsed_payload and parsed_payload.get("retry_after_secs") is not None:
+                    try:
+                        retry_after = float(parsed_payload["retry_after_secs"])
+                    except (TypeError, ValueError):
+                        retry_after = None
+                if keep:
+                    self._checkin_conn(conn)
                     conn = None
+                raise MachDiveError(
+                    f"HTTP {resp.status} on {path}: {msg}",
+                    status_code=resp.status,
+                    retry_after=retry_after,
+                    payload=parsed_payload,
+                )
+            if keep:
+                self._checkin_conn(conn)
+                conn = None
+            return json.loads(raw.decode("utf-8")), False, use_token
+        finally:
+            if conn is not None and not keep:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _reconcile_ambiguous_mutating(self, idem_key: str, orig_err: Exception, path: str) -> Optional[Dict[str, Any]]:
+        """H3: After an ambiguous mutating error (timeout/reset/5xx), query GET /tx/status BEFORE retrying.
+        Returns stored result if committed, raises if executing/outcome_unknown, or returns None if not_found.
+        """
+        try:
+            st = self.tx_status(idempotency_key=idem_key, timeout=5.0)
+        except MachDiveError as tx_err:
+            if tx_err.status_code == 404:
+                return None
+            raise MachDiveError(
+                f"Ambiguous error on {path} ({orig_err}); tx_status check failed ({tx_err})",
+                status_code=tx_err.status_code,
+            ) from None
+        tx = st.get("transaction") or {}
+        state = str(tx.get("state") or "")
+        if state in ("committed", "result_delivered") and isinstance(tx.get("result"), dict):
+            return tx["result"]
+        if state in ("executing", "prepared", "outcome_unknown", "finalization_failed"):
+            raise MachDiveError(
+                f"Ambiguous mutating request {path} ended in state={state} tx_id={tx.get('tx_id')}; refusing unsafe retry",
+                payload=tx,
+            )
+        return None
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 15.0,
+        token_override: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self.ensure_running()
+            use_token = token_override if token_override is not None else self._token
+        if not use_token:
+            raise MachDiveError(
+                f"Missing bearer token for role='{self.role}'"
+                + (" (set MACHDIVE_ADMIN_TOKEN or pass token=)" if self.role == "admin" else "")
+            )
+        body: Optional[bytes] = None
+        headers = {
+            "Authorization": f"Bearer {use_token}",
+            "Connection": "keep-alive",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = str(idempotency_key)
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        last_err: Optional[Exception] = None
+        refreshed = False
+        deadline = time.monotonic() + max(timeout, 15.0)
+        for attempt in range(2):
+            try:
+                res, need_refresh, use_token = self._raw_http_once(
+                    method, path, body, headers, timeout, use_token
+                )
+                if need_refresh:
+                    if not refreshed and self.role != "admin" and token_override is None:
+                        refreshed = True
+                        try:
+                            with self._lock:
+                                self.refresh_session()
+                                use_token = self._token
+                            headers["Authorization"] = f"Bearer {use_token}"
+                            continue
+                        except Exception:
+                            pass
+                    raise MachDiveError(
+                        f"HTTP 401 on {path}: Unauthorized",
+                        status_code=401,
+                    )
+                assert res is not None
+                return res
+            except MachDiveError as exc:
+                # Respect bounded Retry-After on 429 when caller gave an idempotency key or call is GET.
+                if (
+                    exc.status_code == 429
+                    and attempt == 0
+                    and exc.retry_after is not None
+                    and (method.upper() == "GET" or bool(idempotency_key))
+                    and time.monotonic() + min(exc.retry_after, 5.0) < deadline
+                ):
+                    time.sleep(max(0.05, min(exc.retry_after, 5.0)))
+                    continue
+                # H3: On 5xx without parsed JSON error body for mutating calls, check /tx/status first.
+                if (
+                    exc.status_code is not None
+                    and exc.status_code >= 500
+                    and exc.payload is None
+                    and idempotency_key
+                    and attempt == 0
+                ):
+                    recovered = self._reconcile_ambiguous_mutating(idempotency_key, exc, path)
+                    if recovered is not None:
+                        return recovered
+                    continue
+                raise
+            except (TimeoutError, ConnectionResetError, BrokenPipeError, OSError) as exc:
+                last_err = exc
+                if idempotency_key and attempt == 0:
+                    recovered = self._reconcile_ambiguous_mutating(idempotency_key, exc, path)
+                    if recovered is not None:
+                        return recovered
                 if attempt == 0:
                     with self._lock:
                         if not (self._load_session() and self._health_ok()):
@@ -896,12 +1226,6 @@ class MachDiveClient:
                             use_token = self._token
                     headers["Authorization"] = f"Bearer {use_token}"
                     continue
-            finally:
-                if conn is not None and not keep:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
         err_text = str(last_err)
         if use_token and use_token in err_text:
             err_text = err_text.replace(use_token, "[REDACTED]")
@@ -938,18 +1262,37 @@ class MachDiveClient:
     def audit(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
         return self._request("GET", f"/audit?since_id={since_id}&limit={limit}")
 
-    def request_approval(self, steps: List[Dict[str, Any]], reason: str = "", ttl_secs: int = 60) -> Dict[str, Any]:
+    def request_approval(
+        self,
+        steps: List[Dict[str, Any]],
+        reason: str = "",
+        ttl_secs: int = 60,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
         return self._request(
             "POST",
             "/approval/request",
-            {"steps": steps, "reason": reason, "ttl_secs": ttl_secs},
+            {"steps": steps, "reason": reason, "ttl_secs": ttl_secs, "idempotency_key": idem},
+            idempotency_key=idem,
         )
 
     def pending_approvals(self) -> Dict[str, Any]:
         return self._request("GET", "/approval/pending")
 
-    def decide_approval(self, request_id: str, approve: bool = True) -> Dict[str, Any]:
-        return self._request("POST", "/approval/decide", {"request_id": request_id, "approve": approve})
+    def decide_approval(
+        self,
+        request_id: str,
+        approve: bool = True,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
+        return self._request(
+            "POST",
+            "/approval/decide",
+            {"request_id": request_id, "approve": approve, "idempotency_key": idem},
+            idempotency_key=idem,
+        )
 
     def approval_status(self, request_id: str) -> Dict[str, Any]:
         return self._request("GET", f"/approval/status?request_id={request_id}")
@@ -1036,6 +1379,7 @@ class MachDiveClient:
         return_observation: bool = False,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
         payload: Dict[str, Any] = {
             "steps": steps,
             "verify_change": verify_change,
@@ -1043,24 +1387,26 @@ class MachDiveClient:
             "settle_after": settle_after,
             "settle_quiet_ms": settle_quiet_ms,
             "return_observation": return_observation,
+            "idempotency_key": idem,
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self._request("POST", "/act", payload, timeout=30.0)
+        return self._request("POST", "/act", payload, timeout=30.0, idempotency_key=idem)
 
     def clip(
         self,
         seconds: float = 2.0,
         fps: int = 30,
         out_path: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
         return self._request(
             "POST",
             "/clip",
-            {"seconds": seconds, "fps": fps, "out_path": out_path},
+            {"seconds": seconds, "fps": fps, "out_path": out_path, "idempotency_key": idem},
             timeout=30.0,
+            idempotency_key=idem,
         )
 
     def windows(self) -> Dict[str, Any]:
@@ -1070,8 +1416,14 @@ class MachDiveClient:
         q = f"?{urlencode({'app': app})}" if app else ""
         return self._request("GET", f"/elements{q}")
 
-    def hud(self, action: str, **kwargs: Any) -> Dict[str, Any]:
-        return self._request("POST", "/hud", {"action": action, **kwargs})
+    def hud(self, action: str, idempotency_key: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+        idem = idempotency_key or str(uuid.uuid4())
+        return self._request(
+            "POST",
+            "/hud",
+            {"action": action, "idempotency_key": idem, **kwargs},
+            idempotency_key=idem,
+        )
 
     def safety(
         self,
@@ -1079,6 +1431,7 @@ class MachDiveClient:
         blocklist: Optional[List[str]] = None,
         allowlist: Optional[List[str]] = None,
         privacy_mode: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"action": action}
         if blocklist is not None:
@@ -1087,7 +1440,11 @@ class MachDiveClient:
             payload["allowlist"] = allowlist
         if privacy_mode is not None:
             payload["privacy_mode"] = privacy_mode
-        return self._request("POST", "/safety", payload)
+        idem: Optional[str] = None
+        if action != "status":
+            idem = idempotency_key or str(uuid.uuid4())
+            payload["idempotency_key"] = idem
+        return self._request("POST", "/safety", payload, idempotency_key=idem)
 
     def reconcile_audit(
         self,
@@ -1111,12 +1468,11 @@ class MachDiveClient:
         timeout: float = 15.0,
     ) -> Dict[str, Any]:
         """Executes a validated voice provider tool call through MachDive's Operator-capped router."""
-        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        idem = idempotency_key or call_id or str(uuid.uuid4())
+        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}, "idempotency_key": idem}
         if call_id is not None:
             payload["call_id"] = call_id
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self._request("POST", "/voice/tool-call", payload, timeout=timeout)
+        return self._request("POST", "/voice/tool-call", payload, timeout=timeout, idempotency_key=idem)
 
     def tx_status(
         self,
@@ -1186,17 +1542,17 @@ class MachDiveClient:
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Unified typed or voice conversational turn sharing the same session and safety engine."""
+        idem = idempotency_key or str(uuid.uuid4())
         payload: Dict[str, Any] = {
             "text": text,
             "mode": mode,
             "execute": execute,
             "observe_context": observe_context,
+            "idempotency_key": idem,
         }
         if approval_token is not None:
             payload["approval_token"] = approval_token
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self._request("POST", "/interact", payload)
+        return self._request("POST", "/interact", payload, idempotency_key=idem)
 
     def conversation(self, since_id: int = 0, limit: int = 50) -> Dict[str, Any]:
         return self._request("GET", f"/conversation?since_id={int(since_id)}&limit={int(limit)}")
@@ -1323,19 +1679,38 @@ class AsyncMachDiveClient:
         path: str,
         payload: Optional[Dict[str, Any]] = None,
         timeout: float = 10.0,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         if os.name == "nt" and self._sync._port and self._sync._ipc_disabled_port != self._sync._port:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._sync._request, method, path, payload, timeout),
+                asyncio.to_thread(
+                    self._sync._request,
+                    method,
+                    path,
+                    payload,
+                    timeout,
+                    None,
+                    idempotency_key,
+                ),
                 timeout=timeout,
             )
         if not self._sync._port or not self._sync._token:
             await asyncio.to_thread(self._sync.ensure_running)
         if os.name == "nt" and self._sync._port and self._sync._ipc_disabled_port != self._sync._port:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._sync._request, method, path, payload, timeout),
+                asyncio.to_thread(
+                    self._sync._request,
+                    method,
+                    path,
+                    payload,
+                    timeout,
+                    None,
+                    idempotency_key,
+                ),
                 timeout=timeout,
             )
+        # H1: Verify TCP loopback server identity before sending bearer credentials.
+        await asyncio.to_thread(self._sync._verify_tcp_whoami, min(timeout, 3.0))
         token = self._sync._token
         if not token:
             raise MachDiveError(f"Missing bearer token for role='{self._sync.role}'")
@@ -1355,6 +1730,9 @@ class AsyncMachDiveClient:
                     f"Authorization: Bearer {use_tok}",
                     "Connection: keep-alive",
                 ]
+                if idempotency_key:
+                    _validate_http_token(str(idempotency_key), "idempotency-key")
+                    hdr_lines.append(f"Idempotency-Key: {idempotency_key}")
                 if payload is not None:
                     hdr_lines.append("Content-Type: application/json")
                     hdr_lines.append(f"Content-Length: {len(body_bytes)}")
@@ -1454,12 +1832,21 @@ class AsyncMachDiveClient:
         idempotency_key: Optional[str] = None,
         timeout: float = 10.0,
     ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        idem = idempotency_key or call_id or str(uuid.uuid4())
+        payload: Dict[str, Any] = {
+            "name": name,
+            "arguments": arguments or {},
+            "idempotency_key": idem,
+        }
         if call_id is not None:
             payload["call_id"] = call_id
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return await self.request("POST", "/voice/tool-call", payload, timeout=timeout)
+        return await self.request(
+            "POST",
+            "/voice/tool-call",
+            payload,
+            timeout=timeout,
+            idempotency_key=idem,
+        )
 
     async def record_voice_turn(
         self,

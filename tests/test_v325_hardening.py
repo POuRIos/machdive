@@ -432,18 +432,23 @@ class TestV325Hardening(unittest.TestCase):
                         ],
                         "settle_after": False,
                         "return_observation": False,
+                        "idempotency_key": f"v325-p0-{secrets.token_hex(8)}",
                     },
                 )
                 self.assertEqual(code_act, 200)
                 self.assertFalse(act_res["ok"])
-                self.assertIn("blocked text injection", str(act_res.get("blocked_reason", "")).lower())
+                self.assertIn("blocked keyboard input", str(act_res.get("blocked_reason", "")).lower())
 
                 # Request approval -> approve without physical hotkey MUST return 428
                 code_req, req_res = _http_json(
                     f"http://127.0.0.1:{port}/approval/request",
                     method="POST",
                     token=op_tok,
-                    body={"steps": [{"op": "close_window", "app": "Notepad"}], "reason": "v325 test"},
+                    body={
+                        "steps": [{"op": "close_window", "app": "Notepad"}],
+                        "reason": "v325 test",
+                        "idempotency_key": f"v325-req-{secrets.token_hex(8)}",
+                    },
                 )
                 self.assertEqual(code_req, 200)
                 req_id = req_res["approval"]["request_id"]
@@ -451,7 +456,7 @@ class TestV325Hardening(unittest.TestCase):
                     f"http://127.0.0.1:{port}/approval/decide",
                     method="POST",
                     token=adm_tok,
-                    body={"request_id": req_id, "approve": True},
+                    body={"request_id": req_id, "approve": True, "idempotency_key": f"v325-dec-{secrets.token_hex(8)}"},
                 )
                 self.assertEqual(code_dec, 428)
 

@@ -102,8 +102,9 @@ COMMANDS:
                     --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
                     --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path> --strict-audit
                     --print-admin-token --clip-retention-secs 3600
-                    --allow-arbitrary-clip-paths
-                    --approval-pubkey <hex-or-file> --require-physical-approval
+                    --allow-arbitrary-clip-paths --allow-no-ipc
+                    --allow-untargeted-input --allow-terminal-input
+                    --approval-pubkey <hex-or-file> --require-physical-approval --no-physical-approval
                     --audit-signing-key <seed-key-file>
   mcp      Run stdio MCP JSON-RPC 2.0 server (12 tools, lazy capture + auto-idle stop)
            Options: --fps 60 --role operator --idle-stop-secs 20 --wgc-border hide|show
@@ -162,6 +163,36 @@ fn send_daemon_http(
         session.token.clone()
     };
     let addr = format!("127.0.0.1:{}", session.port);
+    // H1: Verify unauthenticated /session/whoami matches session.json BEFORE sending bearer tokens.
+    if !session.session_id.is_empty() {
+        let mut probe = TcpStream::connect(&addr).ok()?;
+        let _ = probe.set_nodelay(true);
+        let _ = probe.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = probe.set_write_timeout(Some(Duration::from_secs(3)));
+        let whoami_req = format!(
+            "GET /session/whoami HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            session.port
+        );
+        probe.write_all(whoami_req.as_bytes()).ok()?;
+        let mut whoami_resp = Vec::with_capacity(2048);
+        probe.read_to_end(&mut whoami_resp).ok()?;
+        let wpos = whoami_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let wjson: Value = serde_json::from_slice(&whoami_resp[wpos + 4..]).ok()?;
+        let got_sid = wjson
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let got_pid = wjson
+            .get("daemon_pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if got_sid != session.session_id {
+            return None;
+        }
+        if session.daemon_pid > 0 && got_pid != session.daemon_pid {
+            return None;
+        }
+    }
     let mut stream = TcpStream::connect(&addr).ok()?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -446,6 +477,10 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
             std::env::var("MACHDIVE_REQUIRE_PHYSICAL_APPROVAL").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         );
+    let no_physical_approval = has_flag(args, "--no-physical-approval");
+    let allow_no_ipc = has_flag(args, "--allow-no-ipc");
+    let allow_untargeted_input = has_flag(args, "--allow-untargeted-input");
+    let allow_terminal_input = has_flag(args, "--allow-terminal-input");
     let audit_signing_key_path = get_arg(args, "--audit-signing-key").map(std::path::PathBuf::from);
 
     run_daemon(DaemonConfig {
@@ -469,7 +504,11 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         hide_wgc_border,
         approval_pubkey,
         require_physical_approval,
+        no_physical_approval,
         audit_signing_key_path,
+        allow_no_ipc,
+        allow_untargeted_input,
+        allow_terminal_input,
     })
     .await
 }
@@ -554,6 +593,9 @@ fn make_embedded_state(
         stream_notify: Arc::new(Notify::new()),
         ws_stream_subscribers: Arc::new(AtomicUsize::new(0)),
         ws_delta_subscribers: Arc::new(AtomicUsize::new(0)),
+        active_ws_live_clients: Arc::new(AtomicUsize::new(0)),
+        active_mjpeg_clients: Arc::new(AtomicUsize::new(0)),
+        epoch_transition_lock: Arc::new(parking_lot::Mutex::new(())),
         last_observe_ms: Arc::new(AtomicU64::new(0)),
         capture_healthy: Arc::new(AtomicBool::new(true)),
         capture_errors: Arc::new(AtomicU64::new(0)),
@@ -994,7 +1036,11 @@ fn cmd_approve_client(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let mut payload = json!({ "request_id": req_id, "approve": approve });
+    let mut payload = json!({
+        "request_id": req_id,
+        "approve": approve,
+        "idempotency_key": uuid::Uuid::new_v4().to_string(),
+    });
     if let Some(sig) = signature_hex {
         payload["signature_hex"] = json!(sig);
     }
@@ -1118,7 +1164,12 @@ fn cmd_clip_client(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2.0);
     let out_path = get_arg(args, "--out").map(|s| s.to_string());
-    let payload = json!({ "seconds": seconds, "fps": 30, "out_path": out_path });
+    let payload = json!({
+        "seconds": seconds,
+        "fps": 30,
+        "out_path": out_path,
+        "idempotency_key": uuid::Uuid::new_v4().to_string(),
+    });
     if let Some(v) = send_daemon_http("POST", "/clip", Some(&payload.to_string()), false) {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return Ok(());
@@ -1156,7 +1207,7 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
         json_arg.to_string()
     };
 
-    let req: ActBatchRequest = if raw.trim_start().starts_with('[') {
+    let mut req: ActBatchRequest = if raw.trim_start().starts_with('[') {
         let steps: Vec<ActionStep> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         ActBatchRequest {
             steps,
@@ -1166,11 +1217,22 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
             settle_after: false,
             settle_quiet_ms: 80,
             return_observation: false,
-            idempotency_key: None,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
+            target_process: None,
+            target_app: None,
         }
     } else {
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
+    if req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        req.idempotency_key = Some(uuid::Uuid::new_v4().to_string());
+    }
 
     if let Some(v) = send_daemon_http(
         "POST",

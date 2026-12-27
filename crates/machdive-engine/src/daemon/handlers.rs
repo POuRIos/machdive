@@ -1,6 +1,5 @@
 use crate::daemon::actions::{
-    act_internal, act_requires_capture, preview_action_steps, summarize_approval_steps,
-    ActValidationError,
+    act_requires_capture, preview_action_steps, summarize_approval_steps, ActValidationError,
 };
 use crate::daemon::pipeline::{
     get_cached_foreground_window, get_cached_windows, privacy_stream_epoch,
@@ -114,6 +113,26 @@ fn check_stream_auth(
     Err(StatusCode::UNAUTHORIZED)
 }
 
+fn extract_required_idempotency_key(
+    body_key: Option<&str>,
+    call_id: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let hdr_key = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    let candidate = body_key.or(call_id).or(hdr_key);
+    match machdive_core::idempotency::normalize_idempotency_key(candidate) {
+        Some(k) => Ok(k),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "idempotency_key_required"
+            })),
+        )
+            .into_response()),
+    }
+}
+
 fn check_rate_limit(
     state: &AppState,
     key: &str,
@@ -145,6 +164,16 @@ pub async fn handle_cockpit() -> Html<&'static str> {
 /// Strictly minimal unauthenticated liveness probe (zero internal metadata disclosure).
 pub async fn handle_health() -> Json<Value> {
     Json(json!({ "ok": true }))
+}
+
+/// Minimal unauthenticated identity check so clients verify TCP loopback servers against `session.json`
+/// before sending any bearer credentials (H1).
+pub async fn handle_session_whoami(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "session_id": state.tokens.session_id(),
+        "daemon_pid": std::process::id(),
+    }))
 }
 
 pub async fn handle_ws_ticket(
@@ -278,6 +307,8 @@ pub async fn handle_session_refresh(
     let max_exp = format_utc_rfc3339(now_s.saturating_add(max_rem));
     let session = SessionInfo {
         pid: std::process::id(),
+        daemon_pid: std::process::id(),
+        daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
         token: op.clone(),
@@ -464,6 +495,8 @@ pub async fn handle_session_rotate(
     let max_exp = format_utc_rfc3339(now_s.saturating_add(max_rem));
     let session = SessionInfo {
         pid: std::process::id(),
+        daemon_pid: std::process::id(),
+        daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
         token: op.clone(),
@@ -531,20 +564,29 @@ pub async fn handle_session_rotate(
             .into_response();
     }
 
-    let snapshot = match state.tokens.commit_prepared(swap) {
-        Ok((_, snap)) => snap,
-        Err(e) => {
-            if let Some(ref prev) = prev_session {
-                let _ = write_session_file_secure_to(&state.session_path, prev);
+    let snapshot = {
+        let _epoch_guard = state.epoch_transition_lock.lock();
+        let old_epoch = state.tokens.token_epoch();
+        match state.tokens.commit_prepared(swap) {
+            Ok((_, snap)) => {
+                let (_aborted_tx, _closed_streams, _cleared_approvals) =
+                    finalize_epoch_invalidation(&state, old_epoch);
+                snap
             }
-            let _ = finalize_strict_tx_http(&state, receipt, false, "rotation epoch conflict");
-            return (
-                map_auth_err(e),
-                Json(
-                    json!({ "ok": false, "error": "Session state changed during rotation; retry" }),
-                ),
-            )
-                .into_response();
+            Err(e) => {
+                drop(_epoch_guard);
+                if let Some(ref prev) = prev_session {
+                    let _ = write_session_file_secure_to(&state.session_path, prev);
+                }
+                let _ = finalize_strict_tx_http(&state, receipt, false, "rotation epoch conflict");
+                return (
+                    map_auth_err(e),
+                    Json(
+                        json!({ "ok": false, "error": "Session state changed during rotation; retry" }),
+                    ),
+                )
+                    .into_response();
+            }
         }
     };
 
@@ -606,13 +648,54 @@ pub async fn handle_session_rotate(
     .into_response()
 }
 
+fn finalize_epoch_invalidation(state: &AppState, old_epoch: u64) -> (usize, usize, usize) {
+    let cleared_approvals = state.approvals.clear_all_for_epoch_change();
+    let aborted_tx = state
+        .idempotency
+        .abort_all_in_flight_for_epoch(old_epoch, "session_epoch_changed");
+    {
+        let mut waiters = state.idempotency_waiters.lock();
+        for notify in waiters.drain().map(|(_, n)| n) {
+            notify.notify_waiters();
+        }
+    }
+    let closed_streams = state.active_ws_live_clients.load(Ordering::Acquire)
+        + state.active_mjpeg_clients.load(Ordering::Acquire)
+        + state.ws_voice_subscribers.load(Ordering::Acquire);
+    let _ = state.voice_tx.send(json!({
+        "type": "session_epoch_changed",
+        "reason": "session_epoch_changed"
+    }));
+    state.frame_notify.notify_waiters();
+    state.stream_notify.notify_waiters();
+    (aborted_tx, closed_streams, cleared_approvals)
+}
+
 pub async fn handle_session_revoke(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     _body: axum::body::Bytes,
 ) -> Result<Json<Value>, StatusCode> {
-    check_auth(&state, &headers, Role::Admin)?;
-    state.tokens.revoke_all();
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if check_auth(&state, &headers, Role::Admin).is_err() {
+        // H2: Idempotent repeat revoke using the previously revoked admin token.
+        if state.tokens.matches_revoked_admin(auth_hdr) {
+            return Ok(Json(json!({
+                "ok": true,
+                "revoked": true,
+                "aborted_tx": 0,
+                "closed_streams": 0,
+                "cleared_approvals": 0
+            })));
+        }
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (aborted_tx, closed_streams, cleared_approvals) = {
+        let _epoch_guard = state.epoch_transition_lock.lock();
+        let old_epoch = state.tokens.token_epoch();
+        state.tokens.revoke_all();
+        finalize_epoch_invalidation(&state, old_epoch)
+    };
     {
         let _tx = state.privacy_transition_lock.lock();
         state.ring.clear_and_zeroize();
@@ -625,9 +708,17 @@ pub async fn handle_session_revoke(
         AuditCategory::Session,
         "admin",
         "revoked",
-        "All tokens revoked",
+        format!(
+            "All tokens revoked (aborted_tx={aborted_tx} closed_streams={closed_streams} cleared_approvals={cleared_approvals})"
+        ),
     );
-    Ok(Json(json!({ "ok": true, "revoked": true })))
+    Ok(Json(json!({
+        "ok": true,
+        "revoked": true,
+        "aborted_tx": aborted_tx,
+        "closed_streams": closed_streams,
+        "cleared_approvals": cleared_approvals
+    })))
 }
 
 pub async fn handle_status(
@@ -720,6 +811,11 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
                 .safety
                 .state_with_approvals(state.approvals.pending_count());
             s.require_physical_approval = state.approvals.requires_physical_approval();
+            s.physical_approval_mode = state
+                .approvals
+                .physical_approval_policy()
+                .as_str()
+                .to_string();
             s.approval_pubkey_configured = state.approvals.has_approval_verifier();
             s
         },
@@ -774,6 +870,7 @@ pub async fn handle_audit_reconcile(
         .reconcile_transaction(&req.tx_id, "admin", &req.confirmed_outcome, &req.note)
     {
         Ok(entry) => {
+            state.idempotency.mark_wal_reconciled(&req.tx_id);
             let sink = state.audit.sink_status();
             state
                 .safety
@@ -813,6 +910,121 @@ pub struct ApprovalRequestBody {
     reason: String,
     #[serde(default)]
     ttl_secs: Option<u64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+/// Shared approval registration helper used by BOTH HTTP `/approval/request` and voice/interact
+/// so every approval request carries `token_epoch`, `summary_hash`, `requires_physical`, and HUD
+/// display binding (H2, H5).
+pub(crate) fn register_approval_request(
+    state: &Arc<AppState>,
+    steps: &[ActionStep],
+    reason: String,
+    ttl_secs: u64,
+    role: Role,
+    source: &str,
+) -> Result<(machdive_core::security::PendingApprovalView, bool, String), String> {
+    let steps_hash = steps_fingerprint(steps);
+    let steps_preview = preview_action_steps(steps);
+    let summary = summarize_approval_steps(&steps_preview);
+    let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let auth_epoch = state.tokens.token_epoch();
+    let ttl_secs = ttl_secs.clamp(10, 300);
+    let policy = state.approvals.physical_approval_policy();
+    let batch_is_sensitive = steps.iter().any(|s| {
+        matches!(
+            s,
+            ActionStep::Type { .. }
+                | ActionStep::Paste { .. }
+                | ActionStep::Launch { .. }
+                | ActionStep::CloseWindow { .. }
+        ) || matches!(s, ActionStep::Press { combo, .. } if machdive_core::safety::SafetyGuard::is_destructive_combo(combo) || machdive_core::safety::SafetyGuard::is_system_shell_combo(combo))
+            || match s {
+                ActionStep::Type { target_process, .. }
+                | ActionStep::Paste { target_process, .. }
+                | ActionStep::Press { target_process, .. }
+                | ActionStep::KeyDown { target_process, .. }
+                | ActionStep::KeyUp { target_process, .. } => target_process
+                    .as_deref()
+                    .map(machdive_core::safety::SafetyGuard::is_sensitive_keyboard_target)
+                    .unwrap_or(false),
+                _ => false,
+            }
+    });
+    let requires_physical = match policy {
+        machdive_core::security::PhysicalApprovalPolicy::Always => true,
+        machdive_core::security::PhysicalApprovalPolicy::DisabledDev => false,
+        machdive_core::security::PhysicalApprovalPolicy::DefaultSensitive => batch_is_sensitive,
+    };
+    let redacted_hud_summary: String = steps_preview
+        .iter()
+        .take(4)
+        .map(|p| {
+            let proc_tag = p
+                .details
+                .get("target_process")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("@{s}"))
+                .unwrap_or_default();
+            if p.op == "type" || p.op == "paste" {
+                let len = p
+                    .details
+                    .get("text_len")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                format!("{}{}(len={len}, [REDACTED])", p.op, proc_tag)
+            } else {
+                format!("{}{}", p.op, proc_tag)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hud_label = format!(
+        "id={} {} fp={} role={} ttl={}s",
+        &req_id[..req_id.len().min(8)],
+        redacted_hud_summary,
+        &steps_hash[..12],
+        role.as_str(),
+        ttl_secs
+    );
+    let summary_hash = machdive_core::security::sha256_hex(
+        format!("{req_id}|{steps_hash}|{hud_label}|{}", role.as_str()).as_bytes(),
+    );
+    let view = state.approvals.request_with_epoch(
+        req_id.clone(),
+        steps_hash.clone(),
+        summary,
+        reason,
+        steps_preview,
+        ttl_secs,
+        auth_epoch,
+    )?;
+    state
+        .approvals
+        .set_request_binding(&req_id, summary_hash.clone(), requires_physical);
+    if state.approvals.displayed_request_id().is_none() {
+        state.approvals.set_displayed_request(
+            &req_id,
+            &summary_hash,
+            &steps_hash,
+            now_epoch_ms().saturating_add(ttl_secs * 1000),
+        );
+        state.hud.show_approval_prompt(hud_label, ttl_secs * 1000);
+    }
+    state.audit.record(
+        AuditCategory::Approval,
+        role.as_str(),
+        "requested",
+        format!(
+            "source={source} id={req_id} steps={} hash={} physical_required={requires_physical} summary_hash={}",
+            view.step_count,
+            &steps_hash[..12],
+            &summary_hash[..12]
+        ),
+    );
+    Ok((view, requires_physical, summary_hash))
 }
 
 pub async fn handle_approval_request(
@@ -830,6 +1042,11 @@ pub async fn handle_approval_request(
                 .into_response()
         }
     };
+    let _idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     let rkey = client_rate_key(&state, &headers, role, "/approval/request");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 6.0) {
         return resp;
@@ -841,31 +1058,21 @@ pub async fn handle_approval_request(
         )
             .into_response();
     }
-    let steps_hash = steps_fingerprint(&req.steps);
-    let steps_preview = preview_action_steps(&req.steps);
-    let summary = summarize_approval_steps(&steps_preview);
-    let req_id = uuid::Uuid::new_v4().simple().to_string();
-    match state.approvals.request(
-        req_id.clone(),
-        steps_hash.clone(),
-        summary,
+    match register_approval_request(
+        &state,
+        &req.steps,
         req.reason,
-        steps_preview,
         req.ttl_secs.unwrap_or(60),
+        role,
+        "http",
     ) {
-        Ok(view) => {
-            state.audit.record(
-                AuditCategory::Approval,
-                role.as_str(),
-                "requested",
-                format!(
-                    "id={req_id} steps={} hash={}",
-                    view.step_count,
-                    &steps_hash[..12]
-                ),
-            );
-            Json(json!({ "ok": true, "approval": view })).into_response()
-        }
+        Ok((view, requires_physical, summary_hash)) => Json(json!({
+            "ok": true,
+            "approval": view,
+            "requires_physical": requires_physical,
+            "displayed_summary_hash": summary_hash
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": e })),
@@ -891,6 +1098,8 @@ pub struct ApprovalDecideBody {
     approve: bool,
     #[serde(default)]
     signature_hex: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 pub async fn handle_approval_decide(
@@ -905,6 +1114,11 @@ pub async fn handle_approval_decide(
         )
             .into_response();
     }
+    let _idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     let _tx_guard = if req.approve {
         Some(state.strict_tx_mutex.lock().await)
     } else {
@@ -912,6 +1126,7 @@ pub async fn handle_approval_decide(
     };
 
     let mut physical_confirmed = false;
+    let mut displayed_summary_hash = String::new();
     if req.approve {
         if let Err(e) = state.approvals.can_decide(&req.request_id, true) {
             let status = if e.contains("truncated") {
@@ -923,16 +1138,34 @@ pub async fn handle_approval_decide(
             };
             return (status, Json(json!({ "ok": false, "error": e }))).into_response();
         }
-        if state.approvals.requires_physical_approval() {
-            if !state
-                .approvals
-                .consume_physical_approve(now_epoch_ms(), 15_000)
-            {
+        let (req_phys, sum_hash, st_hash) = state
+            .approvals
+            .approval_binding_info(&req.request_id)
+            .unwrap_or((true, String::new(), String::new()));
+        displayed_summary_hash = sum_hash.clone();
+        if req_phys {
+            if state.safety.is_hardware_hooks_degraded() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Physical approval blocked: hardware safety hooks are degraded"
+                    })),
+                )
+                    .into_response();
+            }
+            if !state.approvals.consume_physical_approve_bound(
+                &req.request_id,
+                &sum_hash,
+                &st_hash,
+                now_epoch_ms(),
+                15_000,
+            ) {
                 return (
                     StatusCode::PRECONDITION_REQUIRED,
                     Json(json!({
                         "ok": false,
-                        "error": "Physical confirmation required: press Ctrl+Alt+Shift+Y within 15 seconds before approving"
+                        "error": "Physical confirmation required: press Ctrl+Alt+Shift+Y for this displayed request within 15 seconds"
                     })),
                 )
                     .into_response();
@@ -947,7 +1180,10 @@ pub async fn handle_approval_decide(
             AuditCategory::Approval,
             "admin",
             "approval_grant",
-            &format!("id={} physical={physical_confirmed}", req.request_id),
+            &format!(
+                "id={} physical={physical_confirmed} displayed_summary_hash={displayed_summary_hash}",
+                req.request_id
+            ),
         ) {
             Ok(rc) => rc,
             Err(resp) => return resp,
@@ -993,7 +1229,11 @@ pub async fn handle_approval_decide(
                     ),
                 );
             }
-            Json(json!({ "ok": true, "decision": view })).into_response()
+            if state.approvals.displayed_request_id().as_deref() == Some(req.request_id.as_str()) {
+                state.approvals.clear_displayed_request();
+                state.hud.clear_approval_prompt();
+            }
+            Json(json!({ "ok": true, "decision": view, "displayed_summary_hash": displayed_summary_hash })).into_response()
         }
         Err(e) => {
             let _ = finalize_strict_tx_http(&state, receipt, false, &e);
@@ -1511,7 +1751,7 @@ pub async fn handle_events(
 pub async fn handle_act(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ActBatchRequest>,
+    Json(mut req): Json<ActBatchRequest>,
 ) -> Response {
     let role = match check_auth(&state, &headers, Role::Operator) {
         Ok(r) => r,
@@ -1523,6 +1763,13 @@ pub async fn handle_act(
                 .into_response()
         }
     };
+    let auth_epoch = state.tokens.token_epoch();
+    let idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/act");
     if let Err(resp) = check_rate_limit(&state, &rkey, 30.0, 60.0) {
         return resp;
@@ -1541,8 +1788,16 @@ pub async fn handle_act(
     } else {
         None
     };
-    match act_internal(&state, req, role).await {
-        Ok(r) => Json(r).into_response(),
+    match crate::daemon::actions::act_internal_with_epoch(&state, req, role, auth_epoch).await {
+        Ok(r) => {
+            let replayed = r.idempotent_replay;
+            let mut resp = Json(r).into_response();
+            if replayed {
+                resp.headers_mut()
+                    .insert("Idempotent-Replayed", HeaderValue::from_static("true"));
+            }
+            resp
+        }
         Err(ActValidationError::Forbidden(e)) => (
             StatusCode::FORBIDDEN,
             Json(json!({ "ok": false, "error": e })),
@@ -1600,6 +1855,11 @@ pub async fn handle_clip(
                 .into_response()
         }
     };
+    let _idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
     let rkey = client_rate_key(&state, &headers, role, "/clip");
     if let Err(resp) = check_rate_limit(&state, &rkey, 2.0, 4.0) {
         return resp;
@@ -1785,6 +2045,8 @@ pub struct SafetyReq {
     blocklist: Option<Vec<String>>,
     allowlist: Option<Vec<String>>,
     privacy_mode: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 /// Shared safety & privacy-policy execution path used identically by BOTH HTTP (`POST /safety`)
@@ -2112,6 +2374,13 @@ pub async fn handle_safety(
     if let Err(resp) = check_rate_limit(&state, &rkey, 20.0, 30.0) {
         return resp;
     }
+    if req.action != "status" {
+        if let Err(resp) =
+            extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers)
+        {
+            return resp;
+        }
+    }
     match execute_safety_action(
         &state,
         &req.action,
@@ -2123,12 +2392,20 @@ pub async fn handle_safety(
     )
     .await
     {
-        Ok(safety) => Json(json!({
-            "ok": true,
-            "policy_epoch": state.safety.policy_epoch(),
-            "safety": safety
-        }))
-        .into_response(),
+        Ok(mut safety) => {
+            safety.require_physical_approval = state.approvals.requires_physical_approval();
+            safety.physical_approval_mode = state
+                .approvals
+                .physical_approval_policy()
+                .as_str()
+                .to_string();
+            Json(json!({
+                "ok": true,
+                "policy_epoch": state.safety.policy_epoch(),
+                "safety": safety
+            }))
+            .into_response()
+        }
         Err((status, msg)) => (
             status,
             Json(json!({
@@ -2173,11 +2450,17 @@ pub async fn handle_mjpeg(
     Query(q): Query<StreamQuery>,
 ) -> Result<Response, StatusCode> {
     check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
+    let auth_epoch = state.tokens.token_epoch();
     let fps = q.fps.unwrap_or(30).clamp(2, 60);
     let interval = Duration::from_millis((1000 / fps) as u64);
 
     let sub_counter = state.ws_stream_subscribers.clone();
     sub_counter.fetch_add(1, Ordering::AcqRel);
+    let mjpeg_counter = state.active_mjpeg_clients.clone();
+    mjpeg_counter.fetch_add(1, Ordering::AcqRel);
+    let mjpeg_guard = Arc::new(SubGuard {
+        counter: mjpeg_counter,
+    });
     state.capture_wanted.store(true, Ordering::Release);
     {
         let _lk = state.capture_wake.0.lock();
@@ -2188,10 +2471,20 @@ pub async fn handle_mjpeg(
     });
 
     let stream = stream::unfold(
-        (state, guard, 0u64, 0u64, Option::<Instant>::None),
-        move |(st, g, mut last_seq, mut last_epoch, mut last_emit)| async move {
+        (
+            state,
+            guard,
+            mjpeg_guard,
+            0u64,
+            0u64,
+            Option::<Instant>::None,
+        ),
+        move |(st, g, mg, mut last_seq, mut last_epoch, mut last_emit)| async move {
             loop {
-                if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                if st.shutdown.load(Ordering::Relaxed)
+                    || st.tokens.is_revoked()
+                    || st.tokens.token_epoch() != auth_epoch
+                {
                     return None;
                 }
                 if let Some(prev) = last_emit {
@@ -2202,7 +2495,10 @@ pub async fn handle_mjpeg(
                             _ = st.shutdown_notify.notified() => return None,
                             _ = tokio::time::sleep(wait_left) => {}
                         }
-                        if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                        if st.shutdown.load(Ordering::Relaxed)
+                            || st.tokens.is_revoked()
+                            || st.tokens.token_epoch() != auth_epoch
+                        {
                             return None;
                         }
                     }
@@ -2215,7 +2511,10 @@ pub async fn handle_mjpeg(
 
                 let candidate = {
                     let _tx = st.privacy_transition_lock.lock();
-                    if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                    if st.shutdown.load(Ordering::Relaxed)
+                        || st.tokens.is_revoked()
+                        || st.tokens.token_epoch() != auth_epoch
+                    {
                         return None;
                     }
                     match privacy_stream_epoch(&st) {
@@ -2234,12 +2533,16 @@ pub async fn handle_mjpeg(
                 };
 
                 if let Some((cur_epoch, img)) = candidate {
-                    // Re-verify privacy & revocation immediately before yielding with zero .await gap.
+                    // Re-verify privacy, revocation, & session epoch immediately before yielding.
                     if st.shutdown.load(Ordering::Relaxed)
                         || st.tokens.is_revoked()
+                        || st.tokens.token_epoch() != auth_epoch
                         || privacy_stream_epoch(&st) != Ok(cur_epoch)
                     {
-                        if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                        if st.shutdown.load(Ordering::Relaxed)
+                            || st.tokens.is_revoked()
+                            || st.tokens.token_epoch() != auth_epoch
+                        {
                             return None;
                         }
                         continue;
@@ -2257,7 +2560,7 @@ pub async fn handle_mjpeg(
                     part.extend_from_slice(&img.bytes);
                     part.extend_from_slice(b"\r\n");
                     let chunk = Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part));
-                    return Some((chunk, (st, g, last_seq, last_epoch, last_emit)));
+                    return Some((chunk, (st, g, mg, last_seq, last_epoch, last_emit)));
                 }
 
                 tokio::select! {
@@ -2287,10 +2590,13 @@ pub async fn handle_ws_live(
     Query(q): Query<StreamQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
+    let auth_epoch = state.tokens.token_epoch();
     let send_frames = q.frames.unwrap_or(0) != 0;
     let fps = q.fps.unwrap_or(30).clamp(2, 60);
     let delta_mode = q.mode.as_deref() == Some("delta");
-    Ok(ws.on_upgrade(move |socket| ws_live_loop(socket, state, send_frames, fps, delta_mode)))
+    Ok(ws.on_upgrade(move |socket| {
+        ws_live_loop(socket, state, send_frames, fps, delta_mode, auth_epoch)
+    }))
 }
 
 async fn ws_live_loop(
@@ -2299,7 +2605,13 @@ async fn ws_live_loop(
     send_frames: bool,
     fps: u32,
     delta_mode: bool,
+    auth_epoch: u64,
 ) {
+    let live_counter = state.active_ws_live_clients.clone();
+    live_counter.fetch_add(1, Ordering::AcqRel);
+    let _live_guard = SubGuard {
+        counter: live_counter,
+    };
     let _sub_guard = if send_frames {
         let counter = if delta_mode {
             state.ws_delta_subscribers.clone()
@@ -2335,11 +2647,16 @@ async fn ws_live_loop(
         if state.shutdown.load(Ordering::Relaxed) {
             break;
         }
-        if state.tokens.is_revoked() {
+        if state.tokens.is_revoked() || state.tokens.token_epoch() != auth_epoch {
+            let reason = if state.tokens.is_revoked() {
+                "session_revoked"
+            } else {
+                "session_epoch_changed"
+            };
             let _ = socket
                 .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                     code: 1008,
-                    reason: "session_revoked".into(),
+                    reason: reason.into(),
                 })))
                 .await;
             break;
@@ -2759,7 +3076,7 @@ pub async fn handle_http_mcp(
 pub async fn handle_interact(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<machdive_core::voice::InteractRequest>,
+    Json(mut req): Json<machdive_core::voice::InteractRequest>,
 ) -> Response {
     let role = match check_auth(&state, &headers, Role::Observer) {
         Ok(r) => r,
@@ -2771,6 +3088,12 @@ pub async fn handle_interact(
                 .into_response()
         }
     };
+    let idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/interact");
     if let Err(resp) = check_rate_limit(&state, &rkey, 10.0, 20.0) {
         return resp;
@@ -2943,12 +3266,17 @@ pub async fn handle_tx_status(
             .into_response();
     };
     match found {
-        Some(rec) => Json(json!({
-            "ok": true,
-            "transaction": rec,
-            "audit_sink": state.audit.sink_status()
-        }))
-        .into_response(),
+        Some(rec) => {
+            let stale_epoch =
+                rec.created_epoch > 0 && rec.created_epoch != state.tokens.token_epoch();
+            Json(json!({
+                "ok": true,
+                "stale_epoch": stale_epoch,
+                "transaction": rec,
+                "audit_sink": state.audit.sink_status()
+            }))
+            .into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Transaction not found" })),
@@ -3017,13 +3345,20 @@ pub async fn handle_voice_tool_call(
     if let Err(resp) = check_rate_limit(&state, &rkey, 15.0, 30.0) {
         return resp;
     }
-    let idem_key = req.idempotency_key.as_deref().or(req.call_id.as_deref());
+    let idem_key = match extract_required_idempotency_key(
+        req.idempotency_key.as_deref(),
+        req.call_id.as_deref(),
+        &headers,
+    ) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     match crate::daemon::voice::execute_voice_tool_call_with_id(
         &state,
         &req.name,
         req.arguments,
         role,
-        idem_key,
+        Some(&idem_key),
     )
     .await
     {
@@ -3397,10 +3732,11 @@ pub async fn handle_ws_voice(
     Query(q): Query<StreamQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let role = check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
-    Ok(ws.on_upgrade(move |socket| ws_voice_loop(socket, state, role)))
+    let auth_epoch = state.tokens.token_epoch();
+    Ok(ws.on_upgrade(move |socket| ws_voice_loop(socket, state, role, auth_epoch)))
 }
 
-async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) {
+async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role, auth_epoch: u64) {
     state.ws_voice_subscribers.fetch_add(1, Ordering::AcqRel);
     let _sub_guard = SubGuard {
         counter: state.ws_voice_subscribers.clone(),
@@ -3421,13 +3757,33 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
     let mut inbound_count = 0u32;
 
     loop {
-        if state.shutdown.load(Ordering::Relaxed) || state.tokens.is_revoked() {
+        if state.shutdown.load(Ordering::Relaxed)
+            || state.tokens.is_revoked()
+            || state.tokens.token_epoch() != auth_epoch
+        {
+            if state.tokens.is_revoked() || state.tokens.token_epoch() != auth_epoch {
+                let _ = socket
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 1008,
+                        reason: "session_epoch_changed".into(),
+                    })))
+                    .await;
+            }
             break;
         }
         tokio::select! {
             ev = rx.recv() => {
                 match ev {
                     Ok(payload) => {
+                        if state.tokens.is_revoked() || state.tokens.token_epoch() != auth_epoch {
+                            let _ = socket
+                                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1008,
+                                    reason: "session_epoch_changed".into(),
+                                })))
+                                .await;
+                            break;
+                        }
                         if tokio::time::timeout(
                             WS_SEND_TIMEOUT,
                             socket.send(Message::Text(payload.to_string()))
@@ -3578,6 +3934,8 @@ mod session_atomicity_tests {
         ));
         let init_sess = SessionInfo {
             pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_exe: crate::daemon::session::current_daemon_exe(),
             port: 17499,
             session_id: "sid_atom".into(),
             token: "op_init".into(),

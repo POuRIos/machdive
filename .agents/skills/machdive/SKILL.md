@@ -1,11 +1,13 @@
 ---
 name: machdive
 description: >
-  Operate any desktop application in real time with MachDive v3.2.5 ("Sentinel Velocity"): a lazy, on-demand
+  Operate any desktop application in real time with MachDive v3.2.6: a lazy, on-demand
   60 FPS Windows.Graphics.Capture (WGC) GPU video ring buffer with auto-idle stop (0% idle GPU &
-  automatic border dismissal), owner-only local IPC fast path (256 KB reusable buffers), 8-core DRI/RST
-  parallel JPEG, P0 target-window gate for Type/Paste, Hybrid SHA-256 + Ed25519 approval & WAL signing,
-  low-level hardware ESC/mouse/approval hooks (`Ctrl+Alt+Shift+Y/N`) with heartbeat watchdog, native Win32 ACLs,
+  automatic border dismissal), random-nonce verified local IPC fast path, atomic `token_epoch` invalidation,
+  mandatory `idempotency_key` deduplication with 24 h tombstones, 8-core DRI/RST parallel JPEG with fallback,
+  unified `target_process` gate for ALL keyboard ops (`Type`/`Paste`/`Press`/`KeyDown`/`KeyUp`),
+  Hybrid SHA-256 + Ed25519 approval & WAL signing, default HUD-bound physical approvals (`Ctrl+Alt+Shift+Y/N`),
+  active `VK_F24` + 0 px mouse low-level hook probe, native Win32 ACLs,
   failure-atomic session refresh, idempotent WAL strict-audit transactions (`GET /tx/status`), atomic
   `policy_epoch` privacy redaction (blocklist or allowlist mode), DeltaPatch & Foveal Delta Vision, optical
   event timeline, single-shot visual reflexes (`machdive_reflex`), security audit log (`machdive_audit`),
@@ -19,9 +21,9 @@ description: >
   "machdive", "visual reflex", "record screen clip", or any GUI task.
 ---
 
-# MachDive v3.2.5 ("Sentinel Velocity") — Hardened Live-Video & Voice Desktop Control
+# MachDive v3.2.6 — Hardened Live-Video & Voice Desktop Control
 
-MachDive v3.2.5 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback, 8-core `DRI`/`RST` parallel JPEG, owner-only local IPC Named Pipe fast path with native Win32 ACLs) with **experimental non-60-FPS capture on Linux (RAM stdout pipes + `0600` Unix socket IPC) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (real speaker playback via WinMM/subprocess sinks, bounded 64-chunk output queue, `BridgeHealth` / `POST /voice/health`, strict `wss://` OpenAI Realtime GA & Gemini Live GA `models/gemini-live-1` handshake-gated bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation + Hybrid `SHA-256 + Ed25519` signing, and provides **12 universal MCP tools**.
+MachDive v3.2.6 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback, 8-core `DRI`/`RST` parallel JPEG, random-nonce verified local IPC Named Pipe fast path with native Win32 ACLs) with **experimental non-60-FPS capture on Linux (RAM stdout pipes + `0600` Unix socket IPC) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (real speaker playback via WinMM/subprocess sinks, bounded 64-chunk output queue, `BridgeHealth` / `POST /voice/health`, strict `wss://` OpenAI Realtime GA & Gemini Live GA `models/gemini-live-1` handshake-gated bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation + Hybrid `SHA-256 + Ed25519` signing, and provides **12 universal MCP tools**.
 
 ## Core Mental Model: The Live-Video Reactive Loop
 
@@ -41,7 +43,7 @@ MachDive v3.2.5 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Wi
        "trigger": { "kind": "window_appear", "process_name": "notepad.exe" },
        "then_steps": [
          { "op": "focus", "app": "Notepad" },
-         { "op": "paste", "text": "Fired by live WGC visual reflex!", "enter": true }
+         { "op": "paste", "text": "Fired by live WGC visual reflex!", "enter": true, "target_process": "notepad.exe" }
        ],
        "timeout_ms": 5000
      }
@@ -70,8 +72,9 @@ MachDive v3.2.5 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Wi
 - `admin_token` is **never** stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` env var or `--print-admin-token`).
 - `allow_destructive` is removed from MCP schemas; `Operator` self-approval is rejected with `403`. Use out-of-band approval (`POST /approval/request` -> human `POST /approval/decide` or `machdive approve <id>`).
 - Strict Audit (`--strict-audit`) uses serialized write-ahead WAL transactions (`INTENT -> mutate -> COMMITTED|FAILED`), full startup recovery with monotonic IDs, idempotent `call_id -> idempotency_key` deduplication (`GET /tx/status`), HTTP `503` `AuditFinalizationFailed` reporting, and Admin-only reconciliation (`POST /audit/reconcile`).
-- Session refresh/rotation is failure-atomic (persist-before-commit with rollback). Local IPC (`\\.\pipe\machdive-<port>` / `~/.machdive/machdive-<port>.sock`) serves the exact same Axum security middleware as loopback TCP.
-- Windows low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) distinguish physical `ESC` and `Ctrl+Alt+Shift+R` from synthetic `SendInput` (`MACHDIVE_INPUT_MAGIC`). Locked desktops fail closed.
+- Session refresh/rotation is failure-atomic (persist-before-commit with rollback) and atomically bumps `token_epoch`, closing old streams and clearing approvals/latches (H2). Local IPC uses random 128-bit nonces (`\\.\pipe\machdive-<port>-<nonce>` / `~/.machdive/machdive-<port>-<nonce>.sock`) with server PID/SID/exe and `SO_PEERCRED` verification plus TCP `/session/whoami` (H1).
+- All keyboard ops (`Type`, `Paste`, `Press`, `KeyDown`, `KeyUp`) require exact `target_process` (H4); sensitive/terminal targets and system shell combos require approval. Default HUD-bound physical confirmation (`Ctrl+Alt+Shift+Y/N`) is enabled for sensitive/destructive/launch batches (H5).
+- Windows low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) distinguish physical `ESC` and `Ctrl+Alt+Shift+R` from synthetic `SendInput` (`MACHDIVE_INPUT_MAGIC`), backed by an active `VK_F24` + 0 px mouse probe (M1). Locked desktops fail closed.
 - Privacy masking supports expanded default blocklist (`27` keywords) and opt-in `--privacy-mode allowlist --privacy-allowlist "..."`, with `16 px` drag-safe padding and atomic `policy_epoch` invalidation across HTTP, WS, MJPEG, and clip endpoints.
 
 ## References

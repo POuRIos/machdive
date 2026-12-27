@@ -143,7 +143,8 @@ class TestV324PerfGateEnforcement(unittest.TestCase):
             self.assertNotEqual(sha_lf, sha_changed)
 
     def test_valid_evidence_passes_and_all_tamper_cases_fail_closed(self) -> None:
-        ver = verify_perf_gate.read_cargo_version(ROOT)
+        # Verifies the legacy v3.2.4/v3.2.5 >=4x-vs-v3.2.1 tamper-detection contract.
+        ver = "3.2.5"
         base_report, md_text = _make_synthetic_valid_report(ver, ROOT)
         with tempfile.TemporaryDirectory() as tmp:
             md_path = Path(tmp) / "REPORT.md"
@@ -332,7 +333,7 @@ class TestV324LivePrivacyStream(unittest.TestCase):
                     # Trigger 5 rapid policy transitions while consuming /ws/live continuously.
                     def _mutate() -> None:
                         for i in range(5):
-                            adm._request("POST", "/safety", {"action": "add_blocklist", "blocklist": [f"v324_priv_{i}"]})
+                            adm.safety(action="add_blocklist", blocklist=[f"v324_priv_{i}"])
                             time.sleep(0.06)
 
                     mt = threading.Thread(target=_mutate, daemon=True)

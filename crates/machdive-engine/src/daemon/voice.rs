@@ -198,6 +198,33 @@ pub async fn execute_voice_tool_call_with_id(
                         ),
                     ));
                 }
+                BeginOutcome::StaleEpoch(existing_id) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Idempotency key belongs to a previous session epoch (tx_id={existing_id})"
+                        ),
+                    ));
+                }
+                BeginOutcome::Tombstoned(ts) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "idempotency_key_evicted_tombstone: key already processed in tx_id={} state={}",
+                            ts.tx_id,
+                            ts.state.as_str()
+                        ),
+                    ));
+                }
+                BeginOutcome::OutcomeUnknown { tx_id, wal_tx_id } => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "outcome_unknown: unresolved WAL INTENT tx_id={tx_id} wal_tx_id={}; admin reconcile required",
+                            wal_tx_id.as_deref().unwrap_or("none")
+                        ),
+                    ));
+                }
                 BeginOutcome::Completed(rec) => {
                     if let Some(mut val) = rec.result {
                         if let Some(obj) = val.as_object_mut() {
@@ -809,43 +836,78 @@ pub async fn interact_internal(
         }
         ParsedIntent::PlannedBatch {
             label,
-            steps,
+            mut steps,
             destructive,
         } => {
-            // Always redact raw Type/Paste text in conversation responses (Observer-safe).
-            planned_steps = Some(redact_steps_for_response(&steps));
             if !eff_role.satisfies(Role::Operator) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "Operator role required to execute desktop actions".to_string(),
                 ));
             }
+            // H4: Bind untargeted voice keyboard steps to the verified foreground process, or refuse.
+            let has_untargeted_kb = steps.iter().any(|s| match s {
+                ActionStep::Type { target_process, .. }
+                | ActionStep::Paste { target_process, .. }
+                | ActionStep::Press { target_process, .. }
+                | ActionStep::KeyDown { target_process, .. }
+                | ActionStep::KeyUp { target_process, .. } => target_process
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .is_none(),
+                _ => false,
+            });
+            if has_untargeted_kb {
+                let fg_proc = redacted_windows
+                    .iter()
+                    .find(|w| w.is_foreground)
+                    .map(|w| w.process_name.trim().to_string())
+                    .filter(|p| !p.is_empty());
+                match fg_proc {
+                    Some(proc_name) => {
+                        for s in &mut steps {
+                            match s {
+                                ActionStep::Type { target_process, .. }
+                                | ActionStep::Paste { target_process, .. }
+                                | ActionStep::Press { target_process, .. }
+                                | ActionStep::KeyDown { target_process, .. }
+                                | ActionStep::KeyUp { target_process, .. }
+                                    if target_process
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|p| !p.is_empty())
+                                        .is_none() =>
+                                {
+                                    *target_process = Some(proc_name.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    None => {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "Cannot execute keyboard action via voice: foreground process could not be resolved"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            // Always redact raw Type/Paste text in conversation responses (Observer-safe).
+            planned_steps = Some(redact_steps_for_response(&steps));
             if destructive && req.approval_token.is_none() {
-                let steps_hash = steps_fingerprint(&steps);
-                let steps_preview = preview_action_steps(&steps);
-                let summary = summarize_approval_steps(&steps_preview);
-                let req_id = uuid::Uuid::new_v4().simple().to_string();
-                let view = state
-                    .approvals
-                    .request(
-                        req_id.clone(),
-                        steps_hash.clone(),
-                        summary,
+                let (view, requires_physical, summary_hash) =
+                    crate::daemon::handlers::register_approval_request(
+                        state,
+                        &steps,
                         format!("Requested via {}: {redacted_user_text}", req.mode.as_str()),
-                        steps_preview,
                         60,
+                        eff_role,
+                        req.mode.as_str(),
                     )
                     .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e))?;
-                state.audit.record(
-                    AuditCategory::Approval,
-                    eff_role.as_str(),
-                    "requested",
-                    format!(
-                        "source={} id={req_id} hash={}",
-                        req.mode.as_str(),
-                        &steps_hash[..12]
-                    ),
-                );
+                let req_id = view.request_id.clone();
                 requires_approval = true;
                 approval_request = Some(json!({
                     "request_id": view.request_id,
@@ -853,7 +915,9 @@ pub async fn interact_internal(
                     "step_count": view.step_count,
                     "state": view.state,
                     "expires_in_secs": view.expires_in_secs,
-                    "reason": view.reason
+                    "reason": view.reason,
+                    "requires_physical": requires_physical,
+                    "displayed_summary_hash": summary_hash
                 }));
                 next_state = VoiceSessionState::AwaitingApproval;
                 reply_text = format!(
@@ -869,6 +933,8 @@ pub async fn interact_internal(
                     settle_quiet_ms: 80,
                     return_observation: false,
                     idempotency_key: req.idempotency_key.clone(),
+                    target_process: None,
+                    target_app: None,
                 };
                 let _lease = if act_requires_capture(&batch) {
                     Some(

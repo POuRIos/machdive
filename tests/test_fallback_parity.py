@@ -34,7 +34,18 @@ class TestFallbackDaemonParity(unittest.TestCase):
         env["MACHDIVE_ADMIN_TOKEN"] = cls.admin_tok
         env["PYTHONPATH"] = str(ROOT / "python")
         cls.proc = subprocess.Popen(
-            [sys.executable, "-m", "machdive.fallback_daemon", "--port", str(cls.port), "--fps", "5", "--token-ttl-secs", "2"],
+            [
+                sys.executable,
+                "-m",
+                "machdive.fallback_daemon",
+                "--i-understand-no-security-guarantees",
+                "--port",
+                str(cls.port),
+                "--fps",
+                "5",
+                "--token-ttl-secs",
+                "2",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,

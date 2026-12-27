@@ -192,6 +192,7 @@ async fn execute_mcp_tool(
                 seconds: 2.0,
                 out_path: None,
                 fps: 30,
+                idempotency_key: None,
             });
             let tmp_root = std::env::temp_dir();
             let target_path = validate_clip_path(

@@ -1,6 +1,6 @@
 # MachDive Architecture & Technical Decisions Context
 
-> **Current Version:** `v3.2.4` ("Sentinel Velocity")
+> **Current Version:** `v3.2.6` (codename pending developer review)
 > **Repository:** `POuRIos/machdive` (public GitHub repository, Immutable Releases enabled)
 > **Scope:** Complete architectural decisions, module ownership, security boundaries, lazy capture lifecycle, parallel JPEG & local IPC fast path, voice provider architecture, and data flows accumulated across `v2.1` -> `v3.0` -> `v3.1` -> `v3.2.0` -> `v3.2.1` -> `v3.2.2`.
 

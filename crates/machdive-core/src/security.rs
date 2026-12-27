@@ -110,6 +110,7 @@ struct TokenState {
     ttl_secs: u64,
     max_session_secs: u64,
     revoked: bool,
+    revoked_admin_hash: Option<String>,
     ws_tickets: HashMap<String, WsTicket>,
 }
 
@@ -195,6 +196,7 @@ impl SessionTokenStore {
                 ttl_secs: ttl,
                 max_session_secs: max_secs,
                 revoked: false,
+                revoked_admin_hash: None,
                 ws_tickets: HashMap::new(),
             }),
         }
@@ -202,6 +204,34 @@ impl SessionTokenStore {
 
     pub fn session_id(&self) -> String {
         self.inner.read().session_id.clone()
+    }
+
+    /// Monotonically increasing session credential epoch bumped on every refresh, rotate, rollback, or revoke (H2).
+    pub fn token_epoch(&self) -> u64 {
+        self.inner.read().token_epoch
+    }
+
+    /// Checks whether an `Authorization: Bearer <token>` header matches the admin token that was
+    /// revoked on this session. Strictly for making `POST /session/revoke` idempotent (H2).
+    pub fn matches_revoked_admin(&self, auth_header: Option<&str>) -> bool {
+        let Some(raw) = auth_header else {
+            return false;
+        };
+        let Some(tok) = raw.strip_prefix("Bearer ") else {
+            return false;
+        };
+        if tok.is_empty() {
+            return false;
+        }
+        let presented_hash = sha256_hex(tok.as_bytes());
+        let st = self.inner.read();
+        if !st.revoked {
+            return false;
+        }
+        match st.revoked_admin_hash.as_deref() {
+            Some(saved) => ct_eq(presented_hash.as_bytes(), saved.as_bytes()),
+            None => false,
+        }
     }
 
     pub fn expires_in_secs(&self) -> u64 {
@@ -645,10 +675,16 @@ impl SessionTokenStore {
         st.ws_tickets.clear();
     }
 
-    /// Immediately revokes all tokens and live WS tickets for this session.
+    /// Immediately revokes all tokens and live WS tickets for this session, bumps `token_epoch`,
+    /// and retains a SHA-256 hash of the revoked admin token so repeated `POST /session/revoke`
+    /// calls remain idempotent.
     pub fn revoke_all(&self) {
         let mut st = self.inner.write();
+        if !st.revoked && !st.admin_token.is_empty() {
+            st.revoked_admin_hash = Some(sha256_hex(st.admin_token.as_bytes()));
+        }
         st.revoked = true;
+        st.token_epoch = st.token_epoch.wrapping_add(1);
         st.ws_tickets.clear();
         st.observer_token.zeroize();
         st.operator_token.zeroize();
@@ -704,6 +740,45 @@ pub struct ApprovalStatusView {
     pub signature_verified: bool,
 }
 
+/// Default physical-confirmation policy for out-of-band human approvals (H5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalApprovalPolicy {
+    /// Enabled by default: requires physical `Ctrl+Alt+Shift+Y` for Type, Paste, sensitive-target
+    /// keyboard steps, Launch, and destructive/system-shell batches.
+    #[default]
+    DefaultSensitive,
+    /// Requires physical confirmation for every approval request.
+    Always,
+    /// Explicit audited development opt-out (`--no-physical-approval`).
+    DisabledDev,
+}
+
+impl PhysicalApprovalPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PhysicalApprovalPolicy::DefaultSensitive => "default_sensitive",
+            PhysicalApprovalPolicy::Always => "always",
+            PhysicalApprovalPolicy::DisabledDev => "disabled_dev",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DisplayedApproval {
+    request_id: String,
+    summary_hash: String,
+    steps_hash: String,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PhysicalLatch {
+    request_id: String,
+    summary_hash: String,
+    latched_at_ms: u64,
+}
+
 struct ApprovalRecord {
     request_id: String,
     steps_hash: String,
@@ -715,15 +790,22 @@ struct ApprovalRecord {
     token: Option<Zeroizing<String>>,
     physical_approved: bool,
     signature_verified: bool,
+    created_epoch: u64,
+    summary_hash: String,
+    requires_physical: bool,
 }
 
 /// Out-of-band single-use human approval store binding approvals to exact SHA-256 action hashes,
-/// with optional Ed25519 asymmetric public-key verification and physical hotkey attestation.
+/// HUD-displayed request summaries, optional Ed25519 asymmetric public-key verification, and
+/// physical hotkey attestation (H5).
 pub struct ApprovalStore {
     inner: RwLock<HashMap<String, ApprovalRecord>>,
     approval_verifier: RwLock<Option<crate::crypto::Ed25519Verifier>>,
+    physical_policy: RwLock<PhysicalApprovalPolicy>,
     require_physical_approval: std::sync::atomic::AtomicBool,
     physical_approve_at_ms: std::sync::atomic::AtomicU64,
+    displayed: RwLock<Option<DisplayedApproval>>,
+    physical_latch: RwLock<Option<PhysicalLatch>>,
 }
 
 impl ApprovalStore {
@@ -731,9 +813,24 @@ impl ApprovalStore {
         Self {
             inner: RwLock::new(HashMap::new()),
             approval_verifier: RwLock::new(None),
+            physical_policy: RwLock::new(PhysicalApprovalPolicy::DefaultSensitive),
             require_physical_approval: std::sync::atomic::AtomicBool::new(false),
             physical_approve_at_ms: std::sync::atomic::AtomicU64::new(0),
+            displayed: RwLock::new(None),
+            physical_latch: RwLock::new(None),
         }
+    }
+
+    pub fn set_physical_approval_policy(&self, policy: PhysicalApprovalPolicy) {
+        *self.physical_policy.write() = policy;
+        self.require_physical_approval.store(
+            policy == PhysicalApprovalPolicy::Always,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub fn physical_approval_policy(&self) -> PhysicalApprovalPolicy {
+        *self.physical_policy.read()
     }
 
     pub fn set_approval_verifier(&self, verifier: Option<crate::crypto::Ed25519Verifier>) {
@@ -747,22 +844,95 @@ impl ApprovalStore {
     pub fn set_require_physical_approval(&self, required: bool) {
         self.require_physical_approval
             .store(required, std::sync::atomic::Ordering::Release);
+        *self.physical_policy.write() = if required {
+            PhysicalApprovalPolicy::Always
+        } else {
+            PhysicalApprovalPolicy::DisabledDev
+        };
     }
 
     pub fn requires_physical_approval(&self) -> bool {
-        self.require_physical_approval
-            .load(std::sync::atomic::Ordering::Acquire)
+        *self.physical_policy.read() == PhysicalApprovalPolicy::Always
+            || self
+                .require_physical_approval
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets which pending request is currently shown on the HUD. Changing the displayed request
+    /// immediately clears any previously latched physical confirmation (H5).
+    pub fn set_displayed_request(
+        &self,
+        request_id: &str,
+        summary_hash: &str,
+        steps_hash: &str,
+        expires_at_ms: u64,
+    ) {
+        let mut disp = self.displayed.write();
+        let changed = disp
+            .as_ref()
+            .map(|d| {
+                d.request_id != request_id
+                    || d.summary_hash != summary_hash
+                    || d.steps_hash != steps_hash
+            })
+            .unwrap_or(true);
+        if changed {
+            self.clear_physical_approve();
+        }
+        *disp = Some(DisplayedApproval {
+            request_id: request_id.to_string(),
+            summary_hash: summary_hash.to_string(),
+            steps_hash: steps_hash.to_string(),
+            expires_at_ms,
+        });
+    }
+
+    pub fn clear_displayed_request(&self) {
+        *self.displayed.write() = None;
+        self.clear_physical_approve();
+    }
+
+    pub fn displayed_request_id(&self) -> Option<String> {
+        self.displayed.read().as_ref().map(|d| d.request_id.clone())
     }
 
     /// Records a genuine non-injected physical approval hotkey (`Ctrl+Alt+Shift+Y`) timestamp.
     pub fn record_physical_approve(&self, now_ms: u64) {
         self.physical_approve_at_ms
             .store(now_ms, std::sync::atomic::Ordering::Release);
+        if let Some(d) = self.displayed.read().clone() {
+            if now_ms <= d.expires_at_ms {
+                *self.physical_latch.write() = Some(PhysicalLatch {
+                    request_id: d.request_id,
+                    summary_hash: d.summary_hash,
+                    latched_at_ms: now_ms,
+                });
+            }
+        }
+    }
+
+    /// Binds physical `Ctrl+Alt+Shift+Y` strictly to the currently displayed request (H5).
+    /// Returns `None` and records nothing if no non-expired request is displayed.
+    pub fn record_physical_approve_for_displayed(&self, now_ms: u64) -> Option<(String, String)> {
+        let d = self.displayed.read().clone()?;
+        if now_ms > d.expires_at_ms {
+            self.clear_displayed_request();
+            return None;
+        }
+        *self.physical_latch.write() = Some(PhysicalLatch {
+            request_id: d.request_id.clone(),
+            summary_hash: d.summary_hash.clone(),
+            latched_at_ms: now_ms,
+        });
+        self.physical_approve_at_ms
+            .store(now_ms, std::sync::atomic::Ordering::Release);
+        Some((d.request_id, d.summary_hash))
     }
 
     pub fn clear_physical_approve(&self) {
         self.physical_approve_at_ms
             .store(0, std::sync::atomic::Ordering::Release);
+        *self.physical_latch.write() = None;
     }
 
     /// Atomically consumes a physical approval attestation if it occurred within `max_age_ms`.
@@ -770,10 +940,86 @@ impl ApprovalStore {
         let ts = self
             .physical_approve_at_ms
             .swap(0, std::sync::atomic::Ordering::AcqRel);
+        *self.physical_latch.write() = None;
         if ts == 0 {
             return false;
         }
         now_ms.saturating_sub(ts) <= max_age_ms
+    }
+
+    /// Atomically consumes a physical approval ONLY if it matches the exact `request_id`,
+    /// `expected_summary_hash`, and `expected_steps_hash` displayed to the user within `max_age_ms` (H5).
+    pub fn consume_physical_approve_bound(
+        &self,
+        request_id: &str,
+        expected_summary_hash: &str,
+        expected_steps_hash: &str,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> bool {
+        let latch = self.physical_latch.write().take();
+        self.physical_approve_at_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+        let Some(l) = latch else {
+            return false;
+        };
+        if now_ms.saturating_sub(l.latched_at_ms) > max_age_ms {
+            return false;
+        }
+        if l.request_id != request_id || l.summary_hash != expected_summary_hash {
+            return false;
+        }
+        let map = self.inner.read();
+        let Some(rec) = map.get(request_id) else {
+            return false;
+        };
+        ct_eq(rec.steps_hash.as_bytes(), expected_steps_hash.as_bytes())
+            && ct_eq(
+                rec.summary_hash.as_bytes(),
+                expected_summary_hash.as_bytes(),
+            )
+    }
+
+    /// Returns `(requires_physical, summary_hash, steps_hash)` for a pending request.
+    pub fn approval_binding_info(&self, request_id: &str) -> Option<(bool, String, String)> {
+        let map = self.inner.read();
+        let rec = map.get(request_id)?;
+        Some((
+            rec.requires_physical,
+            rec.summary_hash.clone(),
+            rec.steps_hash.clone(),
+        ))
+    }
+
+    /// Sets the computed display metadata and physical-approval requirement on a newly created request.
+    pub fn set_request_binding(
+        &self,
+        request_id: &str,
+        summary_hash: String,
+        requires_physical: bool,
+    ) {
+        if let Some(rec) = self.inner.write().get_mut(request_id) {
+            rec.summary_hash = summary_hash;
+            rec.requires_physical = requires_physical;
+        }
+    }
+
+    /// Denies the currently displayed pending request (triggered by physical `Ctrl+Alt+Shift+N`).
+    pub fn deny_displayed_pending(&self) -> Option<String> {
+        let disp_id = self.displayed.read().as_ref().map(|d| d.request_id.clone());
+        self.clear_displayed_request();
+        let Some(target_id) = disp_id else {
+            return self.deny_oldest_pending();
+        };
+        let mut map = self.inner.write();
+        if let Some(rec) = map.get_mut(&target_id) {
+            if rec.state == ApprovalState::Pending {
+                rec.state = ApprovalState::Denied;
+                rec.token = None;
+                return Some(target_id);
+            }
+        }
+        None
     }
 
     /// Denies the oldest pending approval request (triggered by physical `Ctrl+Alt+Shift+N`).
@@ -797,6 +1043,24 @@ impl ApprovalStore {
         map.retain(|_, r| r.expires_at > now && r.state != ApprovalState::Consumed);
     }
 
+    /// Clears all pending requests, approved-but-unconsumed tokens, and the physical approval latch
+    /// on session rotate or revoke (H2). Returns the count of invalidated records.
+    pub fn clear_all_for_epoch_change(&self) -> usize {
+        self.clear_displayed_request();
+        let mut map = self.inner.write();
+        let mut cleared = 0usize;
+        for rec in map.values_mut() {
+            if matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved) {
+                cleared = cleared.saturating_add(1);
+            }
+            if let Some(mut tok) = rec.token.take() {
+                tok.zeroize();
+            }
+        }
+        map.clear();
+        cleared
+    }
+
     pub fn request(
         &self,
         request_id: String,
@@ -805,6 +1069,28 @@ impl ApprovalStore {
         reason: String,
         steps_preview: Vec<ApprovalStepPreview>,
         ttl_secs: u64,
+    ) -> Result<PendingApprovalView, String> {
+        self.request_with_epoch(
+            request_id,
+            steps_hash,
+            summary,
+            reason,
+            steps_preview,
+            ttl_secs,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_with_epoch(
+        &self,
+        request_id: String,
+        steps_hash: String,
+        summary: String,
+        reason: String,
+        steps_preview: Vec<ApprovalStepPreview>,
+        ttl_secs: u64,
+        created_epoch: u64,
     ) -> Result<PendingApprovalView, String> {
         let mut map = self.inner.write();
         let now = Instant::now();
@@ -824,6 +1110,9 @@ impl ApprovalStore {
             token: None,
             physical_approved: false,
             signature_verified: false,
+            created_epoch,
+            summary_hash: String::new(),
+            requires_physical: *self.physical_policy.read() == PhysicalApprovalPolicy::Always,
         };
         let view = PendingApprovalView {
             request_id: rec.request_id.clone(),
@@ -968,31 +1257,43 @@ impl ApprovalStore {
         })
     }
 
-    /// Read-only check that an approval token is valid, approved, unexpired, and matches `expected_steps_hash`.
-    /// Call before durable write-ahead audit `INTENT` so a failed audit write never consumes the token.
+    /// Read-only check that an approval token is valid, approved, unexpired, matches `expected_steps_hash`,
+    /// and (when `current_epoch > 0`) belongs to the active session epoch (H2).
     pub fn verify_unconsumed(
         &self,
         approval_token: &str,
         expected_steps_hash: &str,
+    ) -> Result<(), String> {
+        self.verify_unconsumed_in_epoch(approval_token, expected_steps_hash, 0)
+    }
+
+    pub fn verify_unconsumed_in_epoch(
+        &self,
+        approval_token: &str,
+        expected_steps_hash: &str,
+        current_epoch: u64,
     ) -> Result<(), String> {
         if approval_token.is_empty() {
             return Err("Empty approval_token".to_string());
         }
         let map = self.inner.read();
         let now = Instant::now();
-        let mut matched_hash: Option<String> = None;
+        let mut matched: Option<(String, u64)> = None;
         for rec in map.values() {
             if rec.state == ApprovalState::Approved && rec.expires_at > now {
                 if let Some(ref tok) = rec.token {
                     if ct_eq(approval_token.as_bytes(), tok.as_bytes()) {
-                        matched_hash = Some(rec.steps_hash.clone());
+                        matched = Some((rec.steps_hash.clone(), rec.created_epoch));
                     }
                 }
             }
         }
-        let Some(steps_hash) = matched_hash else {
+        let Some((steps_hash, created_epoch)) = matched else {
             return Err("Invalid, expired, or already-used approval_token".to_string());
         };
+        if current_epoch > 0 && created_epoch > 0 && created_epoch != current_epoch {
+            return Err("Approval token epoch mismatch (session rotated or revoked)".to_string());
+        }
         if !ct_eq(expected_steps_hash.as_bytes(), steps_hash.as_bytes()) {
             return Err("approval_token does not match the submitted action steps".to_string());
         }
@@ -1024,8 +1325,18 @@ impl ApprovalStore {
         Ok(())
     }
 
-    /// Atomically consumes a single-use approval token if it matches `expected_steps_hash`.
+    /// Atomically consumes a single-use approval token if it matches `expected_steps_hash`
+    /// and (when `current_epoch > 0`) belongs to the active session epoch (H2).
     pub fn consume(&self, approval_token: &str, expected_steps_hash: &str) -> Result<(), String> {
+        self.consume_in_epoch(approval_token, expected_steps_hash, 0)
+    }
+
+    pub fn consume_in_epoch(
+        &self,
+        approval_token: &str,
+        expected_steps_hash: &str,
+        current_epoch: u64,
+    ) -> Result<(), String> {
         if approval_token.is_empty() {
             return Err("Empty approval_token".to_string());
         }
@@ -1049,6 +1360,9 @@ impl ApprovalStore {
         let rec = map
             .get_mut(&id)
             .ok_or_else(|| "Approval record missing".to_string())?;
+        if current_epoch > 0 && rec.created_epoch > 0 && rec.created_epoch != current_epoch {
+            return Err("Approval token epoch mismatch (session rotated or revoked)".to_string());
+        }
         if !ct_eq(expected_steps_hash.as_bytes(), rec.steps_hash.as_bytes()) {
             return Err("approval_token does not match the submitted action steps".to_string());
         }
@@ -2348,5 +2662,114 @@ mod tests {
         assert!(verify_owner_only_acl(&file).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h2_epoch_change_clears_approvals_latch_and_rejects_old_tokens() {
+        let tokens = SessionTokenStore::new(
+            "sid".into(),
+            "obs1".into(),
+            "op1".into(),
+            "adm1".into(),
+            "ref1".into(),
+            3600,
+            7200,
+        );
+        let e1 = tokens.token_epoch();
+        let approvals = ApprovalStore::new();
+        approvals.record_physical_approve(1_000);
+        approvals
+            .request_with_epoch(
+                "req_ep1".into(),
+                "hash1".into(),
+                "sum".into(),
+                "reason".into(),
+                Vec::new(),
+                60,
+                e1,
+            )
+            .unwrap();
+        let decided = approvals
+            .decide("req_ep1", true, "atok_ep1".into())
+            .unwrap();
+        let tok = decided.approval_token.unwrap();
+        assert!(approvals
+            .verify_unconsumed_in_epoch(&tok, "hash1", e1)
+            .is_ok());
+        assert!(approvals
+            .verify_unconsumed_in_epoch(&tok, "hash1", e1 + 1)
+            .is_err());
+
+        let cleared = approvals.clear_all_for_epoch_change();
+        assert_eq!(cleared, 1);
+        assert!(!approvals.consume_physical_approve(1_500, 15_000));
+        assert!(approvals
+            .verify_unconsumed_in_epoch(&tok, "hash1", e1)
+            .is_err());
+
+        tokens.revoke_all();
+        assert!(tokens.token_epoch() > e1);
+        assert!(tokens.matches_revoked_admin(Some("Bearer adm1")));
+        assert!(!tokens.matches_revoked_admin(Some("Bearer op1")));
+    }
+
+    #[test]
+    fn h5_physical_approval_bound_to_displayed_request_and_summary() {
+        let store = ApprovalStore::new();
+        assert_eq!(
+            store.physical_approval_policy(),
+            PhysicalApprovalPolicy::DefaultSensitive
+        );
+        // Y with nothing displayed MUST record no latch.
+        assert!(store.record_physical_approve_for_displayed(1_000).is_none());
+
+        store
+            .request_with_epoch(
+                "req_a".into(),
+                "fp_a".into(),
+                "sum A".into(),
+                "r".into(),
+                Vec::new(),
+                60,
+                1,
+            )
+            .unwrap();
+        store.set_request_binding("req_a", "sh_a".into(), true);
+        store
+            .request_with_epoch(
+                "req_b".into(),
+                "fp_b".into(),
+                "sum B".into(),
+                "r".into(),
+                Vec::new(),
+                60,
+                1,
+            )
+            .unwrap();
+        store.set_request_binding("req_b", "sh_b".into(), true);
+
+        // Display A, press Y for A -> attempting to approve B MUST fail!
+        store.set_displayed_request("req_a", "sh_a", "fp_a", 60_000);
+        assert_eq!(
+            store.record_physical_approve_for_displayed(2_000),
+            Some(("req_a".into(), "sh_a".into()))
+        );
+        assert!(!store.consume_physical_approve_bound("req_b", "sh_b", "fp_b", 3_000, 15_000));
+
+        // Latch is single-use and cleared on mismatch; re-latch A then switch display to B -> latch cleared!
+        assert_eq!(
+            store.record_physical_approve_for_displayed(4_000),
+            Some(("req_a".into(), "sh_a".into()))
+        );
+        store.set_displayed_request("req_b", "sh_b", "fp_b", 60_000);
+        assert!(!store.consume_physical_approve_bound("req_a", "sh_a", "fp_a", 5_000, 15_000));
+
+        // Press Y for B, wait > 15s -> denied!
+        store.record_physical_approve_for_displayed(10_000);
+        assert!(!store.consume_physical_approve_bound("req_b", "sh_b", "fp_b", 26_000, 15_000));
+
+        // Press Y for B, approve B within 15s with matching summary & steps hash -> succeeds!
+        store.record_physical_approve_for_displayed(30_000);
+        assert!(store.consume_physical_approve_bound("req_b", "sh_b", "fp_b", 35_000, 15_000));
     }
 }

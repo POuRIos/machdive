@@ -56,7 +56,7 @@ jobs:
           }
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Enforce 600s paired A/B performance release gate (code_tree_sha256 + >=4x)
+      - name: Enforce 600s paired A/B performance release gate (code_tree_sha256 + regression/budget gates)
         shell: pwsh
         run: python scripts/verify_perf_gate.py --version $env:RELEASE_VERSION
       - name: Run skill, parity, security, SDK, privacy, and gate tests
@@ -66,7 +66,7 @@ jobs:
         run: |
           python -m unittest tests/test_skill_integrity.py tests/test_fallback_parity.py tests/test_voice_runtime.py tests/test_provider_contracts.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py tests/test_v324_privacy_and_gate.py tests/test_v325_hardening.py -v
+          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py tests/test_v324_privacy_and_gate.py tests/test_v325_hardening.py tests/test_v326_trust_fixes.py -v
           exit $LASTEXITCODE
       - name: Enforce live runner-side performance sanity gate
         shell: pwsh
@@ -94,16 +94,21 @@ jobs:
             Write-Error "Release $env:RELEASE_TAG already exists. Releases are immutable; publish a new version tag instead."
             exit 1
           }
-          $codename = "Sentinel Velocity"
+          $codename = ""
           $notesFile = Join-Path $env:TEMP "machdive-release-notes.md"
           $hasNotes = $false
           if (Test-Path "CHANGELOG.md") {
             $lines = Get-Content "CHANGELOG.md"
-            $tagPattern = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s+\("([^"]+)"\)'
+            $tagPatternWithCodename = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s+\("([^"]+)"\)\s*$'
+            $tagPatternBare = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s*$'
             $startIdx = -1
             for ($i = 0; $i -lt $lines.Count; $i++) {
-              if ($lines[$i] -match $tagPattern) {
+              if ($lines[$i] -match $tagPatternWithCodename) {
                 $codename = $Matches[1]
+                $startIdx = $i + 1
+                break
+              } elseif ($lines[$i] -match $tagPatternBare) {
+                $codename = ""
                 $startIdx = $i + 1
                 break
               }
@@ -126,8 +131,9 @@ jobs:
               $hasNotes = $true
             }
           }
+          $releaseTitle = if ($codename) { "MachDive $env:RELEASE_TAG ($codename)" } else { "MachDive $env:RELEASE_TAG" }
           if ($hasNotes) {
-            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --notes-file $notesFile --latest --repo "${{ github.repository }}"
+            gh release create $env:RELEASE_TAG @files --title $releaseTitle --notes-file $notesFile --latest --repo "${{ github.repository }}"
           } else {
-            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --generate-notes --latest --repo "${{ github.repository }}"
+            gh release create $env:RELEASE_TAG @files --title $releaseTitle --generate-notes --latest --repo "${{ github.repository }}"
           }

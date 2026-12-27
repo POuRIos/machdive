@@ -133,7 +133,11 @@ pub struct DaemonConfig {
     pub hide_wgc_border: bool,
     pub approval_pubkey: Option<String>,
     pub require_physical_approval: bool,
+    pub no_physical_approval: bool,
     pub audit_signing_key_path: Option<PathBuf>,
+    pub allow_no_ipc: bool,
+    pub allow_untargeted_input: bool,
+    pub allow_terminal_input: bool,
 }
 
 impl Default for DaemonConfig {
@@ -159,7 +163,11 @@ impl Default for DaemonConfig {
             hide_wgc_border: true,
             approval_pubkey: None,
             require_physical_approval: false,
+            no_physical_approval: false,
             audit_signing_key_path: None,
+            allow_no_ipc: false,
+            allow_untargeted_input: false,
+            allow_terminal_input: false,
         }
     }
 }
@@ -198,6 +206,9 @@ pub struct AppState {
     pub stream_notify: Arc<Notify>,
     pub ws_stream_subscribers: Arc<AtomicUsize>,
     pub ws_delta_subscribers: Arc<AtomicUsize>,
+    pub active_ws_live_clients: Arc<AtomicUsize>,
+    pub active_mjpeg_clients: Arc<AtomicUsize>,
+    pub epoch_transition_lock: Arc<parking_lot::Mutex<()>>,
     pub last_observe_ms: Arc<AtomicU64>,
     pub capture_healthy: Arc<AtomicBool>,
     pub capture_errors: Arc<AtomicU64>,
@@ -329,6 +340,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         input.hardware_hooks_error(),
     );
     safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
+    safety.set_allow_untargeted_input(cfg.allow_untargeted_input);
+    safety.set_allow_terminal_input(cfg.allow_terminal_input);
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
     let audit_signing_key = match cfg.audit_signing_key_path.as_ref() {
@@ -348,11 +361,35 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     };
     let init_sink = audit.sink_status();
     safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
-    let idempotency = Arc::new(machdive_core::idempotency::IdempotencyStore::default());
+    if cfg.allow_untargeted_input {
+        audit.record(
+            machdive_core::audit::AuditCategory::Safety,
+            "system",
+            "allow_untargeted_input_enabled",
+            "Daemon started with --allow-untargeted-input (dev override)",
+        );
+    }
+    if cfg.allow_terminal_input {
+        audit.record(
+            machdive_core::audit::AuditCategory::Safety,
+            "system",
+            "allow_terminal_input_enabled",
+            "Daemon started with --allow-terminal-input (dev override)",
+        );
+    }
+    let idempotency_path =
+        session::machdive_home_dir().join(format!("idempotency-{}.jsonl", cfg.port));
+    let idempotency = Arc::new(
+        machdive_core::idempotency::IdempotencyStore::with_persistence(
+            machdive_core::idempotency::MAX_IDEMPOTENCY_ENTRIES,
+            machdive_core::idempotency::DEFAULT_IDEMPOTENCY_TTL_MS,
+            idempotency_path,
+        ),
+    );
     for (rec_role, rec_key, rec_wal_id, rec_phase) in audit.recovered_idempotency_keys() {
         let lc_state = match rec_phase {
             machdive_core::audit::AuditTxPhase::Intent => {
-                machdive_core::idempotency::ActionTxLifecycle::FinalizationFailed
+                machdive_core::idempotency::ActionTxLifecycle::OutcomeUnknown
             }
             machdive_core::audit::AuditTxPhase::Committed => {
                 machdive_core::idempotency::ActionTxLifecycle::Committed
@@ -371,7 +408,24 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         let verifier = machdive_core::crypto::Ed25519Verifier::from_hex_or_file(pubkey_spec)?;
         approvals.set_approval_verifier(Some(verifier));
     }
-    approvals.set_require_physical_approval(cfg.require_physical_approval);
+    if cfg.no_physical_approval {
+        approvals.set_physical_approval_policy(
+            machdive_core::security::PhysicalApprovalPolicy::DisabledDev,
+        );
+        audit.record(
+            machdive_core::audit::AuditCategory::Approval,
+            "system",
+            "physical_approval_disabled_dev",
+            "Daemon started with --no-physical-approval (dev opt-out)",
+        );
+    } else if cfg.require_physical_approval {
+        approvals
+            .set_physical_approval_policy(machdive_core::security::PhysicalApprovalPolicy::Always);
+    } else {
+        approvals.set_physical_approval_policy(
+            machdive_core::security::PhysicalApprovalPolicy::DefaultSensitive,
+        );
+    }
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
     let (voice_tx, _) = broadcast::channel(64);
 
@@ -411,6 +465,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let max_expires_at = session::format_utc_rfc3339(now_s.saturating_add(max_session_secs));
     let session_info = session::SessionInfo {
         pid: std::process::id(),
+        daemon_pid: std::process::id(),
+        daemon_exe: session::current_daemon_exe(),
         port: actual_port,
         session_id,
         token: op_token.clone(),
@@ -466,6 +522,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         stream_notify: Arc::new(Notify::new()),
         ws_stream_subscribers: Arc::new(AtomicUsize::new(0)),
         ws_delta_subscribers: Arc::new(AtomicUsize::new(0)),
+        active_ws_live_clients: Arc::new(AtomicUsize::new(0)),
+        active_mjpeg_clients: Arc::new(AtomicUsize::new(0)),
+        epoch_transition_lock: Arc::new(parking_lot::Mutex::new(())),
         last_observe_ms: Arc::new(AtomicU64::new(session::now_epoch_ms())),
         capture_healthy: Arc::new(AtomicBool::new(true)),
         capture_errors: Arc::new(AtomicU64::new(0)),
@@ -514,6 +573,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let app = Router::new()
         .route("/", get(handlers::handle_cockpit))
         .route("/health", get(handlers::handle_health))
+        .route("/session/whoami", get(handlers::handle_session_whoami))
         .route("/auth/ws-ticket", post(handlers::handle_ws_ticket))
         .route("/session/refresh", post(handlers::handle_session_refresh))
         .route("/session/rotate", post(handlers::handle_session_rotate))
@@ -559,7 +619,31 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         ))
         .with_state(state.clone());
 
-    let ipc_path = ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone());
+    let ipc_path =
+        match ipc::spawn_local_ipc_server(actual_port, app.clone(), shutdown_notify.clone()) {
+            Ok(path) => {
+                state.safety.set_ipc_status(true, None);
+                Some(path)
+            }
+            Err(err) => {
+                eprintln!("WARNING: local IPC endpoint creation failed: {err}");
+                state.audit.record(
+                    machdive_core::audit::AuditCategory::Session,
+                    "system",
+                    "ipc_bind_failed",
+                    &err,
+                );
+                state.safety.set_ipc_status(false, Some(err.clone()));
+                if !cfg.allow_no_ipc {
+                    shutdown.store(true, Ordering::Relaxed);
+                    shutdown_notify.notify_waiters();
+                    return Err(format!(
+                    "Refusing to start without local IPC (pass --allow-no-ipc to override): {err}"
+                ));
+                }
+                None
+            }
+        };
     *state.ipc_path.write() = ipc_path.clone();
     let mut final_session_info = session_info;
     final_session_info.ipc_path = ipc_path;

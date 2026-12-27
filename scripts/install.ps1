@@ -55,7 +55,7 @@ if ($FoundBin) {
         Write-Host "Installed native binary -> $BinDstDir\machdive.exe"
     }
 } else {
-    Write-Host "Note: Native binary not found locally; Python fallback or GitHub Release binary can be used."
+    Write-Host "Note: Native binary not found locally; download the GitHub Release binary (Python fallback_daemon.py is non-production only)."
 }
 
 Write-Host "MachDive installation complete."

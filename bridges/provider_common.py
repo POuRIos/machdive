@@ -1,5 +1,5 @@
 """Shared strict tool schemas, async dispatch, health telemetry, and bidirectional PCM16 audio I/O
-for MachDive v3.2.5 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
+for MachDive v3.2.6 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
 
 Security & reliability invariants:
 - Zero `allow_destructive` anywhere in schemas or forwarded payloads.
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlsplit
@@ -101,7 +102,7 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "scroll": {"required": ["x", "y", "delta"], "props": {"x": ("int", COORD_MIN, COORD_MAX), "y": ("int", COORD_MIN, COORD_MAX), "delta": ("int", -120, 120)}},
     "type": {
-        "required": ["text"],
+        "required": ["text", "target_process"],
         "props": {
             "text": ("str", 0, MAX_STRING_LEN),
             "enter": ("bool",),
@@ -110,7 +111,7 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
         },
     },
     "paste": {
-        "required": ["text"],
+        "required": ["text", "target_process"],
         "props": {
             "text": ("str", 0, MAX_PASTE_LEN),
             "enter": ("bool",),
@@ -119,9 +120,30 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "target_process": ("str", 1, 256),
         },
     },
-    "press": {"required": ["combo"], "props": {"combo": ("str", 1, 128)}},
-    "key_down": {"required": ["key"], "props": {"key": ("str", 1, 64)}},
-    "key_up": {"required": ["key"], "props": {"key": ("str", 1, 64)}},
+    "press": {
+        "required": ["combo", "target_process"],
+        "props": {
+            "combo": ("str", 1, 128),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
+    "key_down": {
+        "required": ["key", "target_process"],
+        "props": {
+            "key": ("str", 1, 64),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
+    "key_up": {
+        "required": ["key", "target_process"],
+        "props": {
+            "key": ("str", 1, 64),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
     "wait_motion": {"required": [], "props": {"timeout_ms": ("int", 50, 30000)}},
     "wait_settle": {"required": [], "props": {"quiet_ms": ("int", 10, 10000), "timeout_ms": ("int", 50, 30000)}},
     "wait_region_change": {"required": ["region"], "props": {"region": ("rect",), "timeout_ms": ("int", 50, 30000)}},
@@ -230,7 +252,10 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "additionalProperties": False,
-            "properties": {"action": {"type": "string", "enum": ["on", "off", "clear", "status"]}},
+            "properties": {
+                "action": {"type": "string", "enum": ["on", "off", "clear", "status"]},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
             "required": ["action"],
         },
     },
@@ -249,6 +274,7 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                     "maxItems": 64,
                     "items": {"type": "string", "minLength": 1, "maxLength": 128},
                 },
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
             "required": ["action"],
         },
@@ -282,6 +308,8 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                 "return_observation": {"type": "boolean"},
                 "approval_token": {"type": "string", "minLength": 8, "maxLength": 256},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+                "target_process": {"type": "string", "minLength": 1, "maxLength": 256},
+                "target_app": {"type": "string", "minLength": 1, "maxLength": 256},
             },
             "required": ["steps"],
         },
@@ -628,9 +656,10 @@ def dispatch_validated_tool_call(
     except ToolValidationError as exc:
         return {"ok": False, "error": str(exc), "error_class": "ToolValidationError"}
     fn = client.voice_tool_call
+    eff_key = call_id or (str(uuid.uuid4()) if not is_read_only_tool(name) else None)
     try:
         if _supports_idempotency_kwargs(fn):
-            return fn(name, safe_args, call_id=call_id, idempotency_key=call_id)
+            return fn(name, safe_args, call_id=eff_key, idempotency_key=eff_key)
         return fn(name, safe_args)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "error_class": type(exc).__name__}
@@ -813,7 +842,11 @@ class AsyncToolDispatcher:
             self._health.tool_failed += 1
             return {"ok": False, "error": str(exc), "error_class": "ToolValidationError"}
 
+        read_only = is_read_only_tool(name)
         dedup_key = (call_id or "").strip()
+        if not dedup_key and not read_only:
+            # H3: Every mutating bridge call carries an explicit UUIDv4 idempotency_key.
+            dedup_key = str(uuid.uuid4())
         if dedup_key:
             async with self._lock:
                 if dedup_key in self._dedup:
@@ -831,7 +864,31 @@ class AsyncToolDispatcher:
                 return dict(await asyncio.shield(task_to_wait))
 
         eff_timeout = timeout_secs if timeout_secs is not None else self._timeout
-        safe_retry = is_read_only_tool(name) or bool(dedup_key)
+        safe_retry = read_only or bool(dedup_key)
+
+        async def _reconcile_before_retry(err: Exception) -> Tuple[bool, Optional[Dict[str, Any]]]:
+            """H3: Returns `(should_retry, recovered_or_terminal_result)` after querying `/tx/status`."""
+            if read_only or not dedup_key:
+                return True, None
+            tx = await self._query_tx_status(dedup_key)
+            if not tx or not isinstance(tx.get("transaction"), dict):
+                return True, None
+            trec = tx["transaction"]
+            state = str(trec.get("state") or "")
+            if state in ("committed", "result_delivered") and isinstance(trec.get("result"), dict):
+                return False, dict(trec["result"])
+            if state in ("executing", "prepared", "outcome_unknown", "finalization_failed"):
+                return False, {
+                    "ok": False,
+                    "error": self._health._scrub(
+                        f"Ambiguous error ({err}); server tx state={state}, refusing unsafe retry"
+                    ),
+                    "error_class": type(err).__name__,
+                    "tx_id": trec.get("tx_id"),
+                    "tx_state": state,
+                    "action_executed": trec.get("action_executed"),
+                }
+            return True, None
 
         async def _execute() -> Dict[str, Any]:
             self._health.tool_in_flight += 1
@@ -870,6 +927,10 @@ class AsyncToolDispatcher:
                             retryable = safe_retry and status in (429, 502, 503, 504) and not non_retryable_503
                             if not retryable or attempt >= self._max_retries:
                                 break
+                            if status >= 500 and exc.payload is None:
+                                should_retry, rec = await _reconcile_before_retry(exc)
+                                if not should_retry and rec is not None:
+                                    return rec
                             self._health.tool_retries += 1
                             base_wait = exc.retry_after if (status == 429 and exc.retry_after) else (
                                 self._backoff_base * (2**attempt)
@@ -883,6 +944,9 @@ class AsyncToolDispatcher:
                             last_exc = exc
                             if not safe_retry or attempt >= self._max_retries:
                                 break
+                            should_retry, rec = await _reconcile_before_retry(exc)
+                            if not should_retry and rec is not None:
+                                return rec
                             self._health.tool_retries += 1
                             wait_s = min(
                                 self._backoff_base * (2**attempt) + random.uniform(0.0, 0.02),
@@ -968,7 +1032,7 @@ class AsyncToolDispatcher:
         return result
 
     async def cancel_call(self, call_id: str) -> Dict[str, Any]:
-        """Cancels an in-flight call and reports whether the daemon already committed it."""
+        """Cancels an in-flight call and queries the server as source of truth for its outcome (H3)."""
         cid = call_id.strip()
         async with self._lock:
             task = self._in_flight.get(cid)
@@ -979,7 +1043,7 @@ class AsyncToolDispatcher:
                 return await task
             except asyncio.CancelledError:
                 pass
-        if sent:
+        if cid:
             tx = await self._query_tx_status(cid)
             if tx and isinstance(tx.get("transaction"), dict):
                 trec = tx["transaction"]
@@ -993,7 +1057,8 @@ class AsyncToolDispatcher:
                     "tx_state": trec.get("state"),
                     "action_executed": trec.get("action_executed"),
                 }
-            return {"ok": False, "cancel_state": "in_progress_uncertain"}
+            if sent:
+                return {"ok": False, "cancel_state": "in_progress_uncertain"}
         return {"ok": True, "cancel_state": "cancelled_before_start", "action_executed": False}
 
     async def close(self) -> None:

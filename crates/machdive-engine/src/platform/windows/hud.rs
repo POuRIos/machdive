@@ -187,6 +187,19 @@ impl HudBackend for WindowsHud {
     fn clear(&self) {
         let _ = self.tx.send(HudMsg::Clear);
     }
+
+    fn show_approval_prompt(&self, summary: String, ttl_ms: u64) {
+        let _ = self.tx.send(HudMsg::SetEnabled(true));
+        let _ = self.tx.send(HudMsg::Annotate {
+            rect: Rect::new(24, 24, 620, 72),
+            label: format!("{summary} [Ctrl+Alt+Shift+Y approve | Ctrl+Alt+Shift+N deny]"),
+            expires_at: Instant::now() + Duration::from_millis(ttl_ms.max(1_000)),
+        });
+    }
+
+    fn clear_approval_prompt(&self) {
+        let _ = self.tx.send(HudMsg::Clear);
+    }
 }
 
 /// Window procedure for the transparent MachHUD overlay window.

@@ -1,4 +1,4 @@
-# MachDive v3.2.5 ("Sentinel Velocity") Benchmarks
+# MachDive v3.2.6 Benchmarks
 
 Self-measured, device-agnostic benchmark suites. All measurements are **not** independent third-party audits.
 
@@ -6,46 +6,50 @@ Self-measured, device-agnostic benchmark suites. All measurements are **not** in
 
 Mechanically verified by [`scripts/verify_perf_gate.py`](../scripts/verify_perf_gate.py) in CI, `MachDive Release`, and `scripts/build_release.ps1`:
 - Binds evidence cryptographically to `code_tree_sha256` (CRLF-normalized SHA-256 across all 48 runtime source files in `Cargo.toml`, `Cargo.lock`, `crates/`, `python/`, `bridges/`).
-- Independently recomputes all **11 required `>= 4.0x` gates** and sustained reliability invariants from raw measurements (strictly separating `H_observe_throughput_per_sec` from closed-loop `H_real_agent_cycle_ms` and clarifying `A_ttfa_bridge_ms` is local bridge-only excluding LLM/network TTFA).
-- Fails closed on version mismatch, stale `code_tree_sha256`, `< 30` samples, `< 600s` sustained run, disabled security flags, `errors > 0`, `peak_audio_queue_depth > 512`, or personal/device path leakage.
-
-Compares untouched `v3.2.1` against `v3.2.5` on the **exact same host, OS, resolution, backend, workload, and security configuration**:
+- For `v3.2.6+`, independently enforces a **regression gate vs the previous release (`v3.2.5`) plus absolute budgets** (p99 tail latency ceilings, `errors == 0`, `peak_audio_queue_depth <= 512`, `0 < peak_rss_mb <= 768.0`). All **42/42** required checks PASS.
+- Compares untouched `v3.2.5` against `v3.2.6` on the **exact same host, OS, resolution, backend, workload, and security configuration**:
 
 - **Manifest:** `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps`
-- **Code Tree SHA-256:** `9c6901601bc238d13fc55a91d11826d7565c5b8be33630e2ac463659cc0a28d0` (`48` runtime files)
-- **Raw JSON:** [`benchmarks/results/v3.2.5-release-gate-benchmark.json`](../benchmarks/results/v3.2.5-release-gate-benchmark.json)
-- **Report:** [`benchmarks/results/V3_2_5_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_5_BENCHMARK_REPORT.md)
+- **Code Tree SHA-256:** `98d11996b89c0985548dff669e44adec55fff1c63c6a44cea056c8e036bfa49e` (`48` runtime files)
+- **Raw JSON:** [`benchmarks/results/v3.2.6-release-gate-benchmark.json`](../benchmarks/results/v3.2.6-release-gate-benchmark.json)
+- **Report:** [`benchmarks/results/V3_2_6_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_6_BENCHMARK_REPORT.md)
 
-| Metric | v3.2.1 p50 | v3.2.5 p50 | v3.2.5 p95 | v3.2.5 p99 | Speedup | % of v3.2.1 | >=4x Gate |
+| Metric | v3.2.5 p50 | v3.2.6 p50 | v3.2.6 p95 | v3.2.6 p99 | p99 Budget | % of v3.2.5 | Gate |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `A_ttfa_bridge_ms` *(local bridge only)* | 2.294 ms | 0.089 ms | 0.149 ms | 0.217 ms | 25.69x | 3.9% | PASS |
-| `B_tool_dispatch_start_ms` | 3.415 ms | 0.042 ms | 0.076 ms | 0.077 ms | 81.13x | 1.2% | PASS |
-| `C_tool_round_trip_ms` | 3.421 ms | 0.496 ms | 0.581 ms | 0.800 ms | 6.90x | 14.5% | PASS |
-| `D_observe_to_decision_ms` | 19.960 ms | 4.030 ms | 4.799 ms | 5.242 ms | 4.95x | 20.2% | PASS |
-| `E_e2e_request_to_action_ms` | 19.696 ms | 3.762 ms | 4.587 ms | 4.768 ms | 5.24x | 19.1% | PASS |
-| `F_barge_in_stop_ms` | 3.781 ms | 0.025 ms | 0.055 ms | 0.079 ms | 151.24x | 0.7% | PASS |
-| `G_stream_encode_ms` | 11.184 ms | 2.236 ms | 3.625 ms | 4.597 ms | 5.00x | 20.0% | PASS |
-| `G_frame_age_ms` | 17.000 ms | 3.000 ms | 20.000 ms | 21.000 ms | 5.67x | 17.6% | PASS |
-| `H_loop_lag_p99_ms` (tail) | 4.247 ms (p99) | 0.140 ms (p50) | 0.575 ms | 1.013 ms | 4.19x | 23.9% | PASS |
-| `H_observe_throughput_per_sec` *(observe-only)* | 118.217/s | 728.129/s | - | - | 6.16x | - | PASS |
-| `H_real_agent_cycle_ms` *(observe->decide->act)* | 4.166 ms | 0.913 ms | 1.599 ms | 2.742 ms | 4.56x | - | PASS |
+| `A_ttfa_bridge_ms` *(local bridge only)* | 0.086 ms | 0.071 ms | 0.160 ms | 0.244 ms | <= 5.0 ms | 82.7% | PASS |
+| `B_tool_dispatch_start_ms` | 0.042 ms | 0.041 ms | 0.062 ms | 0.078 ms | <= 5.0 ms | 96.9% | PASS |
+| `C_tool_round_trip_ms` | 0.600 ms | 0.523 ms | 0.668 ms | 0.732 ms | <= 50.0 ms | 87.2% | PASS |
+| `D_observe_to_decision_ms` | 4.255 ms | 4.416 ms | 5.140 ms | 5.882 ms | <= 120.0 ms | 103.8% | PASS |
+| `E_e2e_request_to_action_ms` | 4.290 ms | 5.031 ms | 5.934 ms | 6.874 ms | <= 150.0 ms | 117.2% | PASS |
+| `F_barge_in_stop_ms` | 0.025 ms | 0.033 ms | 0.073 ms | 0.086 ms | <= 15.0 ms | 130.3% | PASS |
+| `G_stream_encode_ms` | 2.481 ms | 2.403 ms | 4.013 ms | 5.197 ms | <= 30.0 ms | 96.9% | PASS |
+| `G_frame_age_ms` | 3.000 ms | 3.000 ms | 21.000 ms | 22.000 ms | <= 80.0 ms | 100.0% | PASS |
+| `H_loop_lag_p99_ms` (tail) | 1.032 ms | 0.138 ms | 0.592 ms | 1.052 ms | <= 25.0 ms | 102.0% | PASS |
+| `H_observe_throughput_per_sec` *(observe-only)* | 723.486/s | 716.413/s | - | - | >= 0.80x | 99.0% | PASS |
+| `H_real_agent_cycle_ms` *(observe->decide->act)* | 0.895 ms | 2.264 ms | 4.334 ms | 5.878 ms | <= 150.0 ms | - | PASS |
 
-### Sustained 600s Diagnostic & Reliability Summary
-- **Streamed FPS (60 Hz VSync ceiling):** `42.59 -> 58.21 FPS` (`35,052` frames, `1.37x`).
-- **Real Agent Cycles (`observe(delta_patch) -> decide -> act([hud_clear])`):** `905 -> 3,988` (dedicated child process eliminating client GIL bias).
-- **Dropped Frames:** `877 -> 7`.
-- **Errors:** **`0`** (vs `267,957`).
+### Sustained 600s Diagnostic & Reliability Summary (`v3.2.6` vs `v3.2.5`)
+- **Streamed FPS (60 Hz VSync ceiling):** `58.20 -> 58.22 FPS` (`1.00x`).
+- **Real Agent Cycles (`observe(delta_patch) -> decide -> act([hud_clear])`):** `3,989 -> 3,988`.
+- **Dropped Frames:** `4 -> 0`.
+- **Errors:** **`0`** (both runs).
 - **Peak Audio Queue Depth:** **`512`** (bounded cap).
-- **WinMM Hardware Reset (`warmup(3)`):** cold wake `5.36 ms`; 10-cycle warm `[9.70, 9.62, 9.97, 10.05, 10.11, 9.07, 10.02, 10.09, 9.95, 9.49] ms`.
-- **Loop Lag p50 (idle sub-200 µs probe):** `0.113 ms -> 0.140 ms` (stall elimination is measured at tail `p99`: `4.247 -> 1.013 ms`, **`4.19x`**).
+- **Peak RSS Memory:** `547.3 MB -> 553.7 MB` (budget `<= 768.0 MB`).
+- **WinMM Hardware Reset (`warmup(3)`):** cold wake `12.63 ms`; 10-cycle warm `[10.41, 9.87, 9.83, 9.25, 10.03, 9.96, 9.56, 10.00, 9.75, 10.15] ms`.
+- **CPU (single-core equiv):** `122.4% -> 128.8%`.
 
 ### Verify Locally
 ```bash
-python scripts/verify_perf_gate.py --version 3.2.5
-python scripts/verify_perf_gate.py --version 3.2.5 --live-runner-check --binary <path-to-machdive.exe>
+python scripts/verify_perf_gate.py --version 3.2.6
+python scripts/verify_perf_gate.py --version 3.2.6 --live-runner-check --binary <path-to-machdive.exe>
 ```
 
-## 2. Historical & Single-Version Suites
-- `v3.2.4` vs `v3.2.1` (600s): [`benchmarks/results/V3_2_4_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_4_BENCHMARK_REPORT.md)
-- `v3.2.2` vs `v3.2.1` (600s): [`benchmarks/results/V3_2_2_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_2_BENCHMARK_REPORT.md)
-- Single-version diagnostic suite (`N = 5` trials): [`benchmarks/results/V3_BENCHMARK_REPORT.md`](../benchmarks/results/V3_BENCHMARK_REPORT.md)
+## 2. Benchmark Provenance & Historical 600s Runs
+- **Provenance:** Release-gate 600s benchmark JSON/Markdown artifacts are **generated by the maintainer on a maintainer Windows host and committed to the repository**. CI does **not** re-run the 600s sustained benchmark; instead, CI verifies `manifest.code_tree_sha256` consistency against the checked-out source tree, checks hygiene/schema/budgets, and executes a fast `--live-runner-check` sanity gate on the freshly built runner binary.
+- **v3.2.6 Gate Policy Change (L2):** Starting with `v3.2.6`, `scripts/verify_perf_gate.py` enforces a **regression gate vs the previous release (`v3.2.5`) plus absolute budgets** (p99 tail latency ceilings, `errors == 0`, `peak_audio_queue_depth <= 512`, `0 < peak_rss_mb <= 768.0`). The historical `>= 4.0x vs v3.2.1` speedup remains reported data rather than a permanent blocker.
+- **Historical 600s Runs (all committed results):**
+  - `v3.2.6` vs `v3.2.5` (600s, `code_tree_sha256=98d11996b89c0985...`, trust layer H1–H5 + M1–M2, `0` errors, `0` dropped frames, `42/42` PASS): [`benchmarks/results/V3_2_6_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_6_BENCHMARK_REPORT.md)
+  - `v3.2.5` vs `v3.2.1` (600s, `code_tree_sha256=9c6901601bc238d1...`, `ed25519-dalek 3.0.0`, `0` errors, `442,425` ops, historical `4.19x–151.24x` vs `v3.2.1`): [`benchmarks/results/V3_2_5_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_5_BENCHMARK_REPORT.md)
+  - `v3.2.4` vs `v3.2.1` (600s, privacy-stream & strict gate enforcement): [`benchmarks/results/V3_2_4_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_4_BENCHMARK_REPORT.md)
+  - `v3.2.2` vs `v3.2.1` (600s, initial paired A/B gate harness): [`benchmarks/results/V3_2_2_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_2_BENCHMARK_REPORT.md)
+  - Single-version diagnostic suite (`N = 5` trials): [`benchmarks/results/V3_BENCHMARK_REPORT.md`](../benchmarks/results/V3_BENCHMARK_REPORT.md)

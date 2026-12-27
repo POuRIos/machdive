@@ -107,6 +107,17 @@ pub trait InputBackend: Send + Sync {
     }
     /// Marks hardware hooks degraded after a missed liveness heartbeat.
     fn report_hooks_heartbeat_lost(&self, _age_ms: u64) {}
+    /// Runs an active low-level hook probe verifying both WH_KEYBOARD_LL and WH_MOUSE_LL
+    /// are still installed and delivering injected events (M1).
+    fn run_hardware_hook_probe(&self, _timeout_ms: u64) -> Result<u64, String> {
+        Ok(0)
+    }
+    /// Epoch timestamp (ms) of the last successful active hook probe, if supported.
+    fn hardware_hooks_last_probe_ok_ms(&self) -> Option<u64> {
+        None
+    }
+    /// Marks hardware hooks degraded after an active probe failure and triggers bounded reinstall.
+    fn report_hooks_probe_failed(&self, _reason: String) {}
     /// Returns true if the OS workstation/desktop is locked, on a secure desktop, or unknown (fail-closed).
     fn is_desktop_locked(&self) -> bool {
         false
@@ -146,6 +157,11 @@ pub trait A11yBackend: Send + Sync {
     fn try_list_windows(&self) -> Result<Vec<WindowInfo>, String> {
         Ok(self.list_windows())
     }
+    /// Returns `Ok(true)` if `pid` runs at a higher OS integrity level than MachDive (H4).
+    /// Returns `Err` if integrity cannot be determined (callers must fail closed).
+    fn is_process_elevated_above_self(&self, _pid: u32) -> Result<bool, String> {
+        Ok(false)
+    }
     fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement>;
     fn focus_window(&self, app: &str) -> Result<(), String>;
     fn minimize_window(&self, app: &str) -> Result<(), String>;
@@ -161,6 +177,8 @@ pub trait HudBackend: Send + Sync {
     fn is_enabled(&self) -> bool;
     fn annotate(&self, rect: Rect, label: String, color: String, ttl_ms: u64);
     fn click_ripple(&self, x: i32, y: i32);
+    fn show_approval_prompt(&self, _summary: String, _ttl_ms: u64) {}
+    fn clear_approval_prompt(&self) {}
     fn clear(&self);
 }
 

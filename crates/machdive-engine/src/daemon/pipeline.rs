@@ -1101,6 +1101,9 @@ pub fn spawn_background_threads(
             elevate_safety_thread_priority();
             let mut lock_check_tick = 0u32;
             let mut prev_hooks_degraded = st_safe.input.hardware_hooks_degraded();
+            let mut last_probe_at = Instant::now()
+                .checked_sub(Duration::from_secs(9))
+                .unwrap_or_else(Instant::now);
             while !st_safe.shutdown.load(Ordering::Relaxed) {
                 let batch_active = st_safe.safety.is_batch_active();
 
@@ -1129,6 +1132,32 @@ pub fn spawn_background_threads(
                                 "hooks_heartbeat_lost",
                                 format!("ping_ok={ping_ok} heartbeat_age_ms={stale_age}"),
                             );
+                        } else if !is_locked {
+                            // M1: Active hook probe every 2s during active batch / 10s otherwise.
+                            let probe_interval = if batch_active {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_secs(10)
+                            };
+                            if last_probe_at.elapsed() >= probe_interval {
+                                last_probe_at = Instant::now();
+                                match st_safe.input.run_hardware_hook_probe(250) {
+                                    Ok(ts) => {
+                                        st_safe
+                                            .safety
+                                            .set_hardware_hooks_last_probe_ok_ms(Some(ts));
+                                    }
+                                    Err(reason) => {
+                                        st_safe.input.report_hooks_probe_failed(reason.clone());
+                                        st_safe.audit.record(
+                                            AuditCategory::Safety,
+                                            "hardware",
+                                            "hooks_probe_failed",
+                                            reason,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     let hooks_active = st_safe.input.hardware_hooks_active();
@@ -1139,6 +1168,11 @@ pub fn spawn_background_threads(
                         hooks_degraded,
                         hooks_err.clone(),
                     );
+                    if let Some(ts) = st_safe.input.hardware_hooks_last_probe_ok_ms() {
+                        st_safe
+                            .safety
+                            .set_hardware_hooks_last_probe_ok_ms(Some(ts));
+                    }
                     if hooks_degraded != prev_hooks_degraded {
                         prev_hooks_degraded = hooks_degraded;
                         st_safe.audit.record(
@@ -1159,25 +1193,30 @@ pub fn spawn_background_threads(
                         .set_audit_sink_health(sink.degraded, sink.write_errors);
                 }
 
-                // Physical hardware approval/deny hotkeys (Ctrl+Alt+Shift+Y / N).
+                // Physical hardware approval/deny hotkeys (Ctrl+Alt+Shift+Y / N) bound to displayed request (H5).
                 if let Some(ts) = st_safe.input.consume_hardware_approve() {
-                    st_safe.approvals.record_physical_approve(ts);
-                    st_safe.audit.record(
-                        AuditCategory::Approval,
-                        "hardware",
-                        "physical_approve_attested",
-                        "Physical Ctrl+Alt+Shift+Y latched (15s single-use window)",
-                    );
+                    if let Some((req_id, sum_hash)) =
+                        st_safe.approvals.record_physical_approve_for_displayed(ts)
+                    {
+                        st_safe.audit.record(
+                            AuditCategory::Approval,
+                            "hardware",
+                            "physical_approve_attested",
+                            format!(
+                                "Physical Ctrl+Alt+Shift+Y bound to request_id={req_id} displayed_summary_hash={sum_hash}"
+                            ),
+                        );
+                    }
                 }
                 if st_safe.input.consume_hardware_deny() {
-                    st_safe.approvals.clear_physical_approve();
-                    if let Some(req_id) = st_safe.approvals.deny_oldest_pending() {
+                    st_safe.hud.clear_approval_prompt();
+                    if let Some(req_id) = st_safe.approvals.deny_displayed_pending() {
                         st_safe.audit.record(
                             AuditCategory::Approval,
                             "hardware",
                             "physical_deny_triggered",
                             format!(
-                                "Denied pending approval request {req_id} via Ctrl+Alt+Shift+N"
+                                "Denied displayed approval request {req_id} via Ctrl+Alt+Shift+N"
                             ),
                         );
                     }

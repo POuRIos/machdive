@@ -28,7 +28,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.admin = MachDiveClient(port=17431, fps=60, role="admin")
+        cls.admin = MachDiveClient(port=17431, fps=60, role="admin", extra_args=["--no-physical-approval"])
         cls.admin.ensure_running()
         cls.op = MachDiveClient(port=17431, fps=60, role="operator", auto_start=False)
         cls.obs = MachDiveClient(port=17431, fps=60, role="observer", auto_start=False)
@@ -154,7 +154,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         for path, body in (
             ("/stop", {}),
             ("/session/rotate", {}),
-            ("/safety", {"action": "set_blocklist", "blocklist": []}),
+            ("/safety", {"action": "set_blocklist", "blocklist": [], "idempotency_key": "t06-idem-safety"}),
         ):
             code, _ = self._raw_http(
                 "POST",
@@ -166,25 +166,27 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
 
     def test_07_operator_cannot_self_approve_destructive_and_oob_approval_works(self) -> None:
         # Operator self-approval with allow_destructive=True MUST fail with HTTP 403
-        for steps in (
+        for i, steps in enumerate((
             [{"op": "launch", "command": "cmd /c calc"}],
             [{"op": "launch", "command": "python"}],
             [{"op": "close_window", "app": "Notepad"}],
             [{"op": "press", "combo": "f4+lalt"}],
             [{"op": "key_down", "key": "lalt"}, {"op": "press", "combo": "f4"}],
-        ):
+        )):
+            import uuid as _uuid
+
             code, _ = self._raw_http(
                 "POST",
                 "/act",
                 {"Authorization": f"Bearer {self.op._token}", "Content-Type": "application/json"},
-                json.dumps({"steps": steps, "allow_destructive": True}),
+                json.dumps({"steps": steps, "allow_destructive": True, "idempotency_key": f"t07-{i}-{_uuid.uuid4()}"}),
             )
             self.assertEqual(code, 403, f"Expected 403 for self-approved operator steps={steps}")
 
         # Out-of-band human approval workflow
         target_steps = [
-            {"op": "press", "combo": "ctrl+s"},
-            {"op": "paste", "text": "approval preview payload", "enter": False},
+            {"op": "press", "combo": "ctrl+s", "target_process": "notepad.exe"},
+            {"op": "paste", "text": "approval preview payload", "enter": False, "target_process": "notepad.exe"},
             {"op": "close_window", "app": "NonExistentMachDiveWindow"},
         ]
         req_res = self.op.request_approval(target_steps, reason="security test")
@@ -239,7 +241,21 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
         if os.name == "nt":
             self.assertTrue(st["safety"]["hardware_hooks_active"], "Expected WH_KEYBOARD_LL/WH_MOUSE_LL hooks active")
         # Sending a synthetic Escape key must NOT trigger emergency stop when hardware hooks are active.
-        res = self.op.act([{"op": "press", "combo": "escape"}], settle_after=False, return_observation=False)
+        wins = self.op.windows().get("windows", [])
+        fg_proc = next(
+            (w.get("process_name") for w in wins if w.get("is_foreground") and w.get("process_name")),
+            "explorer.exe",
+        )
+        steps = [{"op": "press", "combo": "escape", "target_process": fg_proc}]
+        req_res = self.op.request_approval(steps, reason="synthetic esc hook test")
+        dec = self.admin.decide_approval(req_res["approval"]["request_id"], approve=True)
+        app_tok = dec["decision"]["approval_token"]
+        res = self.op.act(
+            steps,
+            approval_token=app_tok,
+            settle_after=False,
+            return_observation=False,
+        )
         self.assertTrue(res["ok"])
         time.sleep(0.1)
         st_after = self.op.status()
@@ -326,12 +342,12 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
 
     def test_14_rate_limiter_returns_429_on_clip_burst(self) -> None:
         got_429 = False
-        for _ in range(7):
+        for idx in range(7):
             code, _ = self._raw_http(
                 "POST",
                 "/clip",
                 {"Authorization": f"Bearer {self.op._token}", "Content-Type": "application/json"},
-                json.dumps({"seconds": 0.2, "fps": 15, "out_path": "../reject.mp4"}),
+                json.dumps({"seconds": 0.2, "fps": 15, "out_path": "../reject.mp4", "idempotency_key": f"t14-clip-{idx}"}),
             )
             if code == 429:
                 got_429 = True
@@ -574,7 +590,12 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             })
 
             def req_port(method: str, path: str, tok: str | None, body: dict | None = None) -> tuple[int, dict]:
+                import uuid as _uuid
+
                 conn = http.client.HTTPConnection("127.0.0.1", 17437, timeout=5)
+                if body is not None and path in ("/safety", "/approval/decide", "/approval/request", "/act", "/clip", "/hud", "/interact"):
+                    body = dict(body)
+                    body.setdefault("idempotency_key", str(_uuid.uuid4()))
                 raw = json.dumps(body).encode("utf-8") if body is not None else None
                 hdrs: dict[str, str] = {}
                 if tok:
@@ -603,6 +624,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                         "--audit-log",
                         str(wal_path),
                         "--strict-audit",
+                        "--no-physical-approval",
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

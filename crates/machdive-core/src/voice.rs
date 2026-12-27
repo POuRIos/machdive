@@ -644,10 +644,19 @@ pub fn parse_utterance_for_mode(raw: &str, mode: InteractionMode) -> ParsedInten
             .to_lowercase()
             .replace(' ', "+");
         if !combo.is_empty() {
-            let destructive = input_requires_approval || SafetyGuard::is_destructive_combo(&combo);
+            if mode == InteractionMode::Voice && SafetyGuard::is_system_shell_combo(&combo) {
+                return ParsedIntent::RefuseSelfApproval;
+            }
+            let destructive = input_requires_approval
+                || SafetyGuard::is_destructive_combo(&combo)
+                || SafetyGuard::is_system_shell_combo(&combo);
             return ParsedIntent::PlannedBatch {
                 label: format!("press {combo}"),
-                steps: vec![ActionStep::Press { combo }],
+                steps: vec![ActionStep::Press {
+                    combo,
+                    target_app: None,
+                    target_process: None,
+                }],
                 destructive,
             };
         }

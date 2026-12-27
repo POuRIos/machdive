@@ -59,17 +59,30 @@ Query status by `tx_id` or `idempotency_key`:
 - `GET /tx/status?tx_id=<id>`
 - `GET /tx/status?idempotency_key=<key>`
 
-Repeated or concurrent retries carrying the same `(role_scope, idempotency_key)` and **matching payload hash** return the stable cached result without executing the desktop action again (`duplicate_hits` increments). Reusing the same key with a **different** payload returns HTTP `409 Conflict`. Queries to `GET /tx/status` require `Operator` minimum (`Observer` receives `403`); `Operator` cannot read `Admin`-scoped transactions. Entries are bounded (`1024` max, `10`-minute TTL, with `2x TTL` safety-valve eviction for stale non-terminal entries) and seeded from WAL recovery on startup.
+Repeated or concurrent retries carrying the same `(role_scope, idempotency_key)` and **matching payload hash** return the stable cached result without executing the desktop action again (`duplicate_hits` increments and HTTP header `Idempotent-Replayed: true` is returned on `/act`). Reusing the same key with a **different** payload returns HTTP `409 Conflict`.
+
+### Mandatory Idempotency & Retry Contract (v3.2.6 / H3)
+- **Required on all mutating endpoints:** `/act`, `/interact`, `/voice/tool-call`, `/clip`, `/hud`, `/safety` (`action != "status"`), `/approval/request`, and `/approval/decide` require an `idempotency_key` (body field, `call_id` alias, or `Idempotency-Key` header). Missing keys return HTTP `400` (`idempotency_key_required`). Read-only endpoints remain exempt.
+- **Durable tombstones (24 h, max 8,192):** Persisted in owner-only `idempotency-<port>.jsonl` even in non-strict mode so evicted or post-restart replays are refused (`409 idempotency_key_evicted_tombstone`) rather than re-executed.
+- **WAL `INTENT` recovery:** Recovered unresolved `INTENT` entries map to `outcome_unknown` (`409 outcome_unknown`) and refuse automatic re-execution until an Admin runs `POST /audit/reconcile`.
+- **Safe client retries:** `MachDiveClient`, `AsyncMachDiveClient`, and `AsyncToolDispatcher` generate UUIDv4 keys per logical mutating call, check `GET /tx/status?idempotency_key=...` before retrying any timeout/connection-reset/5xx-without-body failure, and respect bounded `Retry-After` on `429`.
+
+Queries to `GET /tx/status` require `Operator` minimum (`Observer` receives `403`); `Operator` cannot read `Admin`-scoped transactions. Entries belonging to an earlier `token_epoch` are marked `stale_epoch: true` for Admin inspection and cannot be replayed (H2).
 
 ---
 
 ## 3. Local IPC Fast Path
 
 `machdive daemon` exposes an owner-only local IPC endpoint alongside loopback TCP (`127.0.0.1:17420`, `.tcp_nodelay(true)`):
-- **Windows:** `\\.\pipe\machdive-<port>` with owner-only SDDL `D:P(A;;GA;;;<USER_SID>)` and `reject_remote_clients(true)`.
-- **Linux / macOS:** `~/.machdive/machdive-<port>.sock` with `0600` permissions and symlink rejection.
+- **Windows:** `\\.\pipe\machdive-<port>-<nonce>` (128-bit random nonce) with owner-only SDDL `D:P(A;;GA;;;<USER_SID>)`, `first_pipe_instance(true)`, and `reject_remote_clients(true)`.
+- **Linux / macOS:** `~/.machdive/machdive-<port>-<nonce>.sock` with `0600` permissions, symlink rejection, and `SO_PEERCRED` verification.
 
-The daemon records `ipc_path` in `~/.machdive/session.json` (and preserves it across session refresh/rotation). `python/machdive/client.py` connects via a pure-stdlib keep-alive pool (`_LocalIpcHttpConn`) and falls back transparently to loopback TCP if the local IPC path is unavailable. Both transports execute the **exact same Axum `Router`**, keeping `host_origin_guard`, RBAC, rate limits, privacy redaction, and strict-audit WAL identical.
+The daemon records `ipc_path`, `daemon_pid`, and `daemon_exe` in `~/.machdive/session.json` (preserved across session refresh/rotation) and fails closed on startup if IPC binding fails unless `--allow-no-ipc` is passed. `python/machdive/client.py` uses ONLY `ipc_path` from `session.json` (never deriving predictable names unless `insecure_ipc_name=True`), verifies server PID, token user SID, and canonical executable path (or Unix `SO_PEERCRED`) before sending any bearer token, and verifies unauthenticated `GET /session/whoami` on TCP loopback. It never silently falls back to TCP on identity mismatch (H1). Both transports execute the **exact same Axum `Router`**, keeping `host_origin_guard`, RBAC, rate limits, privacy redaction, and strict-audit WAL identical.
+
+### Session Epoch Invalidation, Keyboard Target Gate & Physical Approvals (H2, H4, H5)
+- **H2 (Epoch Invalidation):** Rotating or revoking sessions atomically bumps `token_epoch`, aborts in-flight batches and `Type` chunks, closes `/ws/live`, `/stream/mjpeg`, and `/ws/voice` streams (`1008 session_epoch_changed`), clears pending/approved tokens and the physical latch, and marks older idempotency keys `stale_epoch`. `POST /session/revoke` is idempotent.
+- **H4 (Keyboard Target Gate):** `Type`, `Paste`, `Press`, `KeyDown`, and `KeyUp` all pass through `verify_input_target()` requiring an exact case-insensitive `target_process` (step-level or batch-level; HTTP `400` if missing unless `--allow-untargeted-input`). Window titles (`target_app`) are untrusted narrowing hints only. Sensitive terminals/elevation tools (`cmd.exe`, `powershell.exe`, `pwsh.exe`, `wt.exe`, `WindowsTerminal.exe`, `conhost.exe`, `consent.exe`, `LogonUI.exe`, `CredentialUIBroker.exe`, `mmc.exe`, `regedit.exe`, `taskmgr.exe`) and system shell combos (`Win+*`, `Alt+Tab`, `Alt+F4`, `Ctrl+Shift+Esc`, `Alt+Space`, `Alt+Esc`, `Ctrl+Esc`) require approval; higher-integrity targets are blocked.
+- **H5 (HUD-Bound Physical Approvals):** Enabled **by default** (`default_sensitive`) for `Type`, `Paste`, sensitive-target keyboard steps, `Launch`, and destructive/shell batches. `Ctrl+Alt+Shift+Y`/`N` binds strictly to the currently displayed request ID, summary hash, and steps fingerprint (15s single-use window). Use `--require-physical-approval` for `always`, or audited dev opt-out `--no-physical-approval` for `disabled_dev`.
 
 ---
 

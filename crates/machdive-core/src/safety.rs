@@ -41,6 +41,24 @@ pub const DEFAULT_PRIVACY_BLOCKLIST: &[&str] = &[
     "secret",
 ];
 
+/// Sensitive terminals, elevation prompts, credential UI, and system admin consoles (H4).
+/// Keyboard input targeting these processes requires explicit single-use approval (and physical
+/// confirmation per H5) even for Admin unless `--allow-terminal-input` is set.
+pub const SENSITIVE_KEYBOARD_TARGETS: &[&str] = &[
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "wt.exe",
+    "conhost.exe",
+    "consent.exe",
+    "logonui.exe",
+    "credentialuibroker.exe",
+    "mmc.exe",
+    "regedit.exe",
+    "taskmgr.exe",
+];
+
 /// Controls whether capture redaction masks blocklisted windows (`blocklist`)
 /// or everything EXCEPT explicitly allowlisted windows (`allowlist`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -78,6 +96,9 @@ pub struct SafetyGuard {
     hardware_hooks_degraded: AtomicBool,
     workstation_locked: AtomicBool,
     audit_degraded: AtomicBool,
+    ipc_available: AtomicBool,
+    allow_untargeted_input: AtomicBool,
+    allow_terminal_input: AtomicBool,
     policy_epoch: AtomicU64,
     inner: RwLock<SafetyInner>,
 }
@@ -94,8 +115,10 @@ struct SafetyInner {
     last_takeover_reason: Option<String>,
     hardware_hooks_error: Option<String>,
     hook_heartbeat_age_ms: Option<u64>,
+    hardware_hooks_last_probe_ok_ms: Option<u64>,
     workstation_lock_state: String,
     audit_write_errors: u64,
+    ipc_error: Option<String>,
     launch_allowlist: Vec<String>,
 }
 
@@ -138,6 +161,9 @@ impl SafetyGuard {
             hardware_hooks_degraded: AtomicBool::new(false),
             workstation_locked: AtomicBool::new(false),
             audit_degraded: AtomicBool::new(false),
+            ipc_available: AtomicBool::new(true),
+            allow_untargeted_input: AtomicBool::new(false),
+            allow_terminal_input: AtomicBool::new(false),
             policy_epoch: AtomicU64::new(1),
             inner: RwLock::new(SafetyInner {
                 paused_by_human: false,
@@ -151,8 +177,10 @@ impl SafetyGuard {
                 last_takeover_reason: None,
                 hardware_hooks_error: None,
                 hook_heartbeat_age_ms: None,
+                hardware_hooks_last_probe_ok_ms: None,
                 workstation_lock_state: "unknown".to_string(),
                 audit_write_errors: 0,
+                ipc_error: None,
                 launch_allowlist,
             }),
         }
@@ -187,6 +215,14 @@ impl SafetyGuard {
         self.inner.write().hook_heartbeat_age_ms = age_ms;
     }
 
+    pub fn set_hardware_hooks_last_probe_ok_ms(&self, ts_ms: Option<u64>) {
+        self.inner.write().hardware_hooks_last_probe_ok_ms = ts_ms;
+    }
+
+    pub fn hardware_hooks_last_probe_ok_ms(&self) -> Option<u64> {
+        self.inner.read().hardware_hooks_last_probe_ok_ms
+    }
+
     pub fn hook_heartbeat_age_ms(&self) -> Option<u64> {
         self.inner.read().hook_heartbeat_age_ms
     }
@@ -212,6 +248,36 @@ impl SafetyGuard {
     pub fn set_audit_sink_health(&self, degraded: bool, write_errors: u64) {
         self.audit_degraded.store(degraded, Ordering::Release);
         self.inner.write().audit_write_errors = write_errors;
+    }
+
+    pub fn set_ipc_status(&self, available: bool, error: Option<String>) {
+        self.ipc_available.store(available, Ordering::Release);
+        self.inner.write().ipc_error = error;
+    }
+
+    pub fn set_allow_untargeted_input(&self, allow: bool) {
+        self.allow_untargeted_input.store(allow, Ordering::Release);
+    }
+
+    pub fn allow_untargeted_input(&self) -> bool {
+        self.allow_untargeted_input.load(Ordering::Acquire)
+    }
+
+    pub fn set_allow_terminal_input(&self, allow: bool) {
+        self.allow_terminal_input.store(allow, Ordering::Release);
+    }
+
+    pub fn allow_terminal_input(&self) -> bool {
+        self.allow_terminal_input.load(Ordering::Acquire)
+    }
+
+    /// Returns true if `process_name` is a terminal, elevation, credential, or admin console (H4).
+    pub fn is_sensitive_keyboard_target(process_name: &str) -> bool {
+        let norm = process_name.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        SENSITIVE_KEYBOARD_TARGETS.iter().any(|t| *t == norm)
     }
 
     pub fn is_workstation_locked(&self) -> bool {
@@ -392,6 +458,12 @@ impl SafetyGuard {
             hook_heartbeat_age_ms: inner.hook_heartbeat_age_ms,
             require_physical_approval: false,
             approval_pubkey_configured: false,
+            ipc_available: self.ipc_available.load(Ordering::Acquire),
+            ipc_error: inner.ipc_error.clone(),
+            allow_untargeted_input: self.allow_untargeted_input.load(Ordering::Acquire),
+            allow_terminal_input: self.allow_terminal_input.load(Ordering::Acquire),
+            physical_approval_mode: String::new(),
+            hardware_hooks_last_probe_ok_ms: inner.hardware_hooks_last_probe_ok_ms,
         }
     }
 
@@ -603,6 +675,43 @@ impl SafetyGuard {
             }
         }
         Self::is_destructive_key_set(&combined)
+    }
+
+    fn is_system_shell_key_set(keys: &BTreeSet<String>) -> bool {
+        // Any combo containing the Win/Meta/Super key targets the OS shell (H4).
+        if keys.contains("win") {
+            return true;
+        }
+        const SHELL_SETS: &[&[&str]] = &[
+            &["alt", "tab"],
+            &["alt", "escape"],
+            &["ctrl", "escape"],
+            &["ctrl", "alt", "delete"],
+            &["alt", "f4"],
+            &["ctrl", "shift", "escape"],
+            &["alt", "space"],
+        ];
+        SHELL_SETS
+            .iter()
+            .any(|blocked| blocked.iter().all(|k| keys.contains(*k)))
+    }
+
+    /// Returns true if `combo` targets the OS shell rather than the focused application (H4).
+    pub fn is_system_shell_combo(combo: &str) -> bool {
+        let keys = Self::key_set(combo);
+        Self::is_system_shell_key_set(&keys)
+    }
+
+    /// Detects multi-step shell combos (e.g., `KeyDown("win")` followed by `Press("r")`).
+    pub fn is_system_shell_with_held(held_keys: &[String], next_combo_or_key: &str) -> bool {
+        let mut combined = Self::key_set(next_combo_or_key);
+        for h in held_keys {
+            let ck = Self::canonical_key(h);
+            if !ck.is_empty() {
+                combined.insert(ck);
+            }
+        }
+        Self::is_system_shell_key_set(&combined)
     }
 }
 
