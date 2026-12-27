@@ -94,16 +94,21 @@ jobs:
             Write-Error "Release $env:RELEASE_TAG already exists. Releases are immutable; publish a new version tag instead."
             exit 1
           }
-          $codename = "Sentinel Trust"
+          $codename = ""
           $notesFile = Join-Path $env:TEMP "machdive-release-notes.md"
           $hasNotes = $false
           if (Test-Path "CHANGELOG.md") {
             $lines = Get-Content "CHANGELOG.md"
-            $tagPattern = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s+\("([^"]+)"\)'
+            $tagPatternWithCodename = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s+\("([^"]+)"\)\s*$'
+            $tagPatternBare = '^##\s+' + [regex]::Escape($env:RELEASE_TAG) + '\s*$'
             $startIdx = -1
             for ($i = 0; $i -lt $lines.Count; $i++) {
-              if ($lines[$i] -match $tagPattern) {
+              if ($lines[$i] -match $tagPatternWithCodename) {
                 $codename = $Matches[1]
+                $startIdx = $i + 1
+                break
+              } elseif ($lines[$i] -match $tagPatternBare) {
+                $codename = ""
                 $startIdx = $i + 1
                 break
               }
@@ -126,8 +131,9 @@ jobs:
               $hasNotes = $true
             }
           }
+          $releaseTitle = if ($codename) { "MachDive $env:RELEASE_TAG ($codename)" } else { "MachDive $env:RELEASE_TAG" }
           if ($hasNotes) {
-            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --notes-file $notesFile --latest --repo "${{ github.repository }}"
+            gh release create $env:RELEASE_TAG @files --title $releaseTitle --notes-file $notesFile --latest --repo "${{ github.repository }}"
           } else {
-            gh release create $env:RELEASE_TAG @files --title "MachDive $env:RELEASE_TAG ($codename)" --generate-notes --latest --repo "${{ github.repository }}"
+            gh release create $env:RELEASE_TAG @files --title $releaseTitle --generate-notes --latest --repo "${{ github.repository }}"
           }

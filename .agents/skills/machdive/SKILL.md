@@ -1,7 +1,7 @@
 ---
 name: machdive
 description: >
-  Operate any desktop application in real time with MachDive v3.2.6 ("Sentinel Trust"): a lazy, on-demand
+  Operate any desktop application in real time with MachDive v3.2.6: a lazy, on-demand
   60 FPS Windows.Graphics.Capture (WGC) GPU video ring buffer with auto-idle stop (0% idle GPU &
   automatic border dismissal), random-nonce verified local IPC fast path, atomic `token_epoch` invalidation,
   mandatory `idempotency_key` deduplication with 24 h tombstones, 8-core DRI/RST parallel JPEG with fallback,
@@ -21,7 +21,7 @@ description: >
   "machdive", "visual reflex", "record screen clip", or any GUI task.
 ---
 
-# MachDive v3.2.6 ("Sentinel Trust") — Hardened Live-Video & Voice Desktop Control
+# MachDive v3.2.6 — Hardened Live-Video & Voice Desktop Control
 
 MachDive v3.2.6 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback, 8-core `DRI`/`RST` parallel JPEG, random-nonce verified local IPC Named Pipe fast path with native Win32 ACLs) with **experimental non-60-FPS capture on Linux (RAM stdout pipes + `0600` Unix socket IPC) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (real speaker playback via WinMM/subprocess sinks, bounded 64-chunk output queue, `BridgeHealth` / `POST /voice/health`, strict `wss://` OpenAI Realtime GA & Gemini Live GA `models/gemini-live-1` handshake-gated bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation + Hybrid `SHA-256 + Ed25519` signing, and provides **12 universal MCP tools**.
 

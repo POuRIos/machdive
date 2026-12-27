@@ -92,7 +92,7 @@
 - **Approval Verification Public Key (`--approval-pubkey <hex-or-file>`):** Public verification key passed at daemon startup.
 - **Honest Limit:** Against a **same-user attacker** with arbitrary filesystem access, the signed WAL is **tamper-evident after the fact** (modifications break the SHA-256 chain / Ed25519 signatures), **not preventive** against deletion or replacement by that same OS user.
 
-## 10. Threat-Model Table (H1–H5, v3.2.6 "Sentinel Trust")
+## 10. Threat-Model Table (H1–H5, v3.2.6)
 
 | Item | Control | Attacker Stopped | Attacker NOT Stopped |
 | :--- | :--- | :--- | :--- |

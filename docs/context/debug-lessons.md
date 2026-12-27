@@ -120,7 +120,7 @@ Clean `$env:TEMP\machdive-link-shim` after builds during cache cleanup.
 
 ---
 
-## 6. Trust-Layer Lessons (`v3.2.6 "Sentinel Trust"`)
+## 6. Trust-Layer Lessons (`v3.2.6`)
 
 ### 6.1 Windows Drops `0 px` Relative Mouse Moves and `0`-Delta Wheel Events Before `WH_MOUSE_LL`
 - **Bug (`v3.2.6` M1 live smoke check):** `run_active_hook_probe` initially sent `MOUSEEVENTF_MOVE` with `dx=0, dy=0`, which produced `kb_ok=true mouse_ok=false` in the live audit log. Empirically, `MOUSEEVENTF_WHEEL` with `mouseData=0` is also dropped.

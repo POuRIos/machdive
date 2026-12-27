@@ -1,6 +1,6 @@
 # Changelog
 
-## v3.2.6 ("Sentinel Trust")
+## v3.2.6
 ### Trust Layer: Nonce IPC Identity, Atomic Epoch Invalidation, Mandatory Idempotency, Unified Keyboard Target Gate & HUD-Bound Physical Approvals
 
 #### 1. High-Priority Trust Fixes (`H1`–`H5`)

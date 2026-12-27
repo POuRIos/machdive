@@ -1,4 +1,4 @@
-# MachDive v3.2.6 ("Sentinel Trust") Benchmarks
+# MachDive v3.2.6 Benchmarks
 
 Self-measured, device-agnostic benchmark suites. All measurements are **not** independent third-party audits.
 

@@ -14,8 +14,8 @@
 ---
 
 ## 2. Naming & Branding Conventions
-- **Current Release Codename:** `"Sentinel Trust"` for `v3.2.6` (historical `v3.2.2`–`v3.2.5` used `"Sentinel Velocity"`, `v3.2.0`–`v3.2.1` used `"Sentinel Live"`; keep current codename consistent across `README.md`, `CHANGELOG.md`, docs, skills, and GitHub Release title).
-- **GitHub Release Title Format:** `MachDive vX.Y.Z (<Codename>)` — e.g., `MachDive v3.2.6 (Sentinel Trust)`. `.github/workflows/release.yml` derives the codename dynamically from `CHANGELOG.md` so titles never drift from docs (never hardcode stale codenames like `"Sentinel Hardened"`).
+- **Current Release Codename:** None assigned yet for `v3.2.6` (intentionally omitted pending final developer review; historical `v3.2.2`–`v3.2.5` used `"Sentinel Velocity"`, `v3.2.0`–`v3.2.1` used `"Sentinel Live"`).
+- **GitHub Release Title Format:** `MachDive vX.Y.Z` (or `MachDive vX.Y.Z (<Codename>)` when a codename is specified in `CHANGELOG.md`). `.github/workflows/release.yml` derives the optional codename dynamically from `CHANGELOG.md` so titles never drift from docs.
 - **Voice Feature Wording:** Always describe the voice layer honestly as:
   > **"first experimental real-time voice layer, provider-agnostic by design"**
 - **Benchmark & Claim Honesty:**

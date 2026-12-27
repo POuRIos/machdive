@@ -1,4 +1,4 @@
-"""Strict TDD verification suite for MachDive v3.2.6 (Sentinel Trust) fixes:
+"""Strict TDD verification suite for MachDive v3.2.6 fixes:
 H1: Named pipe / Unix socket squatting & server identity verification
 H2: Atomic session epoch invalidation on rotate & revoke
 H3: Mandatory idempotency_key, durable tombstones & safe client retries
