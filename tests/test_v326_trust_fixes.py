@@ -358,5 +358,141 @@ class TestL1FallbackStatus(unittest.TestCase):
         self.assertIn("no-security-guarantees", res.stderr.lower())
 
 
+class TestL2PerfGateAndDocs(unittest.TestCase):
+    """L2: Regression-based perf gate for v3.2.6+ and honest H1-H5 threat-model table."""
+
+    def _make_v326_report(self, *, cand_p99_c: float = 2.0, cand_rss_mb: float = 120.0, cand_errors: int = 0) -> dict[str, object]:
+        def m(p50: float, p95: float, p99: float, n: int = 30) -> dict[str, object]:
+            return {"n": n, "p50": p50, "p95": p95, "p99": p99, "mean": p50}
+
+        return {
+            "manifest": {
+                "warmup_iterations": 5,
+                "samples_per_metric": 30,
+                "sustained_load_seconds": 600,
+                "code_tree_sha256": "a" * 64,
+                "code_tree_file_count": 48,
+                "baseline_binary_sha256": "b" * 64,
+                "candidate_binary_sha256": "c" * 64,
+                "security_enabled": {
+                    "rbac": True,
+                    "privacy_ingress_redaction": True,
+                    "hardware_hooks": True,
+                    "host_origin_guard": True,
+                    "strict_schema_validation": True,
+                },
+                "metric_definitions": {
+                    "A_ttfa_bridge_ms": "local_bridge_only",
+                    "H_observe_throughput_per_sec": "observe_only",
+                    "H_real_agent_cycle_ms": "closed_loop",
+                },
+            },
+            "baseline": {
+                "version": "3.2.5",
+                "screen": [1920, 1080],
+                "capture_backend": "wgc_gpu_60fps",
+                "metrics": {
+                    "A_ttfa_bridge_ms": m(0.1, 0.2, 0.3),
+                    "B_tool_dispatch_start_ms": m(0.05, 0.1, 0.2),
+                    "C_tool_round_trip_ms": m(0.5, 0.7, 1.0),
+                    "D_observe_to_decision_ms": m(4.0, 5.0, 6.0),
+                    "E_e2e_request_to_action_ms": m(4.0, 5.0, 6.0),
+                    "F_barge_in_stop_ms": m(0.03, 0.06, 0.1),
+                    "G_stream_encode_ms": m(2.2, 3.6, 4.6),
+                    "G_frame_age_ms": m(3.0, 20.0, 21.0),
+                    "H_real_agent_cycle_ms": m(1.0, 1.8, 3.0),
+                    "H_loop_lag_ms": m(0.15, 0.6, 1.0),
+                },
+                "sustained": {
+                    "duration_s": 600.0,
+                    "observe_throughput_per_sec": 700.0,
+                    "dropped_frames": 10,
+                    "streamed_fps": 58.0,
+                    "streamed_frames": 34800,
+                    "agent_cycles": 3900,
+                    "real_agent_cycles": 3900,
+                },
+            },
+            "candidate": {
+                "version": "3.2.6",
+                "screen": [1920, 1080],
+                "capture_backend": "wgc_gpu_60fps",
+                "metrics": {
+                    "A_ttfa_bridge_ms": m(0.1, 0.2, 0.4),
+                    "B_tool_dispatch_start_ms": m(0.05, 0.1, 0.25),
+                    "C_tool_round_trip_ms": m(0.6, 0.9, cand_p99_c),
+                    "D_observe_to_decision_ms": m(4.2, 5.2, 6.5),
+                    "E_e2e_request_to_action_ms": m(4.1, 5.1, 6.5),
+                    "F_barge_in_stop_ms": m(0.03, 0.06, 0.12),
+                    "G_stream_encode_ms": m(2.3, 3.7, 5.0),
+                    "G_frame_age_ms": m(3.5, 20.0, 22.0),
+                    "H_real_agent_cycle_ms": m(1.1, 1.9, 3.5),
+                    "H_loop_lag_ms": m(0.16, 0.7, 1.2),
+                },
+                "sustained": {
+                    "duration_s": 600.0,
+                    "observe_throughput_per_sec": 680.0,
+                    "errors": cand_errors,
+                    "peak_audio_queue_depth": 512,
+                    "peak_rss_mb": cand_rss_mb,
+                    "dropped_frames": 10,
+                    "streamed_fps": 57.5,
+                    "streamed_frames": 34500,
+                    "agent_cycles": 3850,
+                    "real_agent_cycles": 3850,
+                },
+            },
+        }
+
+    def test_verify_perf_gate_v326_uses_regression_and_absolute_budgets(self) -> None:
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import verify_perf_gate
+
+        ok_res = verify_perf_gate.evaluate_perf_gate(
+            self._make_v326_report(),
+            expected_version="3.2.6",
+            repo_root=REPO_ROOT,
+            check_code_tree=False,
+            check_companion_md=False,
+        )
+        self.assertTrue(ok_res["passed"], f"expected v3.2.6 regression gate PASS, failed={ok_res['failed_checks']}")
+
+        bad_p99 = verify_perf_gate.evaluate_perf_gate(
+            self._make_v326_report(cand_p99_c=999.0),
+            expected_version="3.2.6",
+            repo_root=REPO_ROOT,
+            check_code_tree=False,
+            check_companion_md=False,
+        )
+        self.assertFalse(bad_p99["passed"], "expected absolute p99 breach to fail")
+
+        bad_zero_rss = verify_perf_gate.evaluate_perf_gate(
+            self._make_v326_report(cand_rss_mb=0.0),
+            expected_version="3.2.6",
+            repo_root=REPO_ROOT,
+            check_code_tree=False,
+            check_companion_md=False,
+        )
+        self.assertFalse(bad_zero_rss["passed"], "expected missing/zero peak_rss_mb to fail")
+
+        bad_rss = verify_perf_gate.evaluate_perf_gate(
+            self._make_v326_report(cand_rss_mb=1024.0),
+            expected_version="3.2.6",
+            repo_root=REPO_ROOT,
+            check_code_tree=False,
+            check_companion_md=False,
+        )
+        self.assertFalse(bad_rss["passed"], "expected peak_rss_mb > 768 to fail")
+
+    def test_security_model_has_h1_to_h5_threat_model_table(self) -> None:
+        doc = (REPO_ROOT / "docs" / "SECURITY_MODEL.md").read_text(encoding="utf-8")
+        for tag in ("H1", "H2", "H3", "H4", "H5"):
+            self.assertIn(tag, doc, f"docs/SECURITY_MODEL.md must document {tag}")
+        self.assertIn("tamper-evident", doc.lower())
+        self.assertIn("attacker stopped", doc.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

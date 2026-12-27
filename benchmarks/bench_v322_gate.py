@@ -675,8 +675,26 @@ print(json.dumps({
 '''
     native_cap = _bench_native_capture(binary, frames=60, runs=3)
     proc, sess, adm_tok = _start_daemon(binary, port, fps=60)
+    peak_rss_mb = 0.0
+    rss_stop = None
+    rss_thread = None
     try:
+        import threading as _threading
+
         rss_before, cpu_before = _rss_and_cpu(proc.pid)
+        peak_rss_mb = rss_before
+        rss_stop = _threading.Event()
+
+        def _poll_peak_rss() -> None:
+            nonlocal peak_rss_mb
+            while not rss_stop.is_set():
+                r_mb, _ = _rss_and_cpu(proc.pid)
+                if r_mb > peak_rss_mb:
+                    peak_rss_mb = r_mb
+                rss_stop.wait(10.0)
+
+        rss_thread = _threading.Thread(target=_poll_peak_rss, daemon=True)
+        rss_thread.start()
         payload = json.dumps({
             "repo_dir": str(repo_dir),
             "port": port,
@@ -692,7 +710,10 @@ print(json.dumps({
             timeout=max(120, sustained_seconds + 300),
         )
         raw = json.loads(out.strip().splitlines()[-1])
+        rss_stop.set()
+        rss_thread.join(timeout=3.0)
         rss_after, cpu_after = _rss_and_cpu(proc.pid)
+        peak_rss_mb = max(peak_rss_mb, rss_after)
         sus = raw["G_H_sustained"]
         cpu_pct = round(((cpu_after - cpu_before) / max(1.0, float(sus["duration_s"]))) * 100.0, 2)
         return {
@@ -733,10 +754,15 @@ print(json.dumps({
                 "winmm_hardware_flush_ms": raw.get("winmm_hardware_flush_ms", []),
                 "rss_before_mb": round(rss_before, 2),
                 "rss_after_mb": round(rss_after, 2),
+                "peak_rss_mb": round(peak_rss_mb, 2),
                 "cpu_pct_single_core_equiv": cpu_pct,
             },
         }
     finally:
+        if rss_stop is not None:
+            rss_stop.set()
+        if rss_thread is not None:
+            rss_thread.join(timeout=2.0)
         _stop_daemon(proc, port, adm_tok)
 
 
@@ -795,6 +821,21 @@ def main() -> int:
         "G_stream_encode_ms",
         "G_frame_age_ms",
     ]
+    cand_ver_tuple = tuple(int(p) for p in cand_ver.split(".")[:3]) if cand_ver else (0, 0, 0)
+    is_v326_plus = cand_ver_tuple >= (3, 2, 6)
+    abs_p99_budgets = {
+        "A_ttfa_bridge_ms": 5.0,
+        "B_tool_dispatch_start_ms": 5.0,
+        "C_tool_round_trip_ms": 50.0,
+        "D_observe_to_decision_ms": 120.0,
+        "E_e2e_request_to_action_ms": 150.0,
+        "F_barge_in_stop_ms": 15.0,
+        "G_stream_encode_ms": 30.0,
+        "G_frame_age_ms": 80.0,
+        "H_real_agent_cycle_ms": 150.0,
+        "H_loop_lag_ms": 25.0,
+    }
+
     for k in required_latency_keys:
         b_p50 = float(base["metrics"][k]["p50"])
         c_p50 = float(cand["metrics"][k]["p50"])
@@ -802,6 +843,8 @@ def main() -> int:
         c_p99 = float(cand["metrics"][k]["p99"])
         speedup = round(b_p50 / c_p50, 2) if c_p50 > 0 else 0.0
         p99_speedup = round(b_p99 / c_p99, 2) if c_p99 > 0 else 0.0
+        reg_limit = max(b_p50 * 1.30, b_p50 + 2.0)
+        p99_limit = abs_p99_budgets[k]
         comparison[k] = {
             "baseline_p50_ms": b_p50,
             "baseline_p95_ms": base["metrics"][k]["p95"],
@@ -813,6 +856,7 @@ def main() -> int:
             "p99_speedup_x": p99_speedup,
             "pct_of_baseline": round((c_p50 / b_p50) * 100.0, 2) if b_p50 > 0 else 0.0,
             "meets_4x_gate": speedup >= 4.0,
+            "meets_regression_gate": (b_p50 > 0 and c_p50 > 0 and c_p50 <= reg_limit and c_p99 > 0 and c_p99 <= p99_limit),
         }
 
     b_lag = base["metrics"]["H_loop_lag_ms"]
@@ -830,6 +874,7 @@ def main() -> int:
         "p99_speedup_x": lag_p99_speedup,
         "pct_of_baseline": round((float(c_lag["p50"]) / float(b_lag["p50"])) * 100.0, 2) if float(b_lag["p50"]) > 0 else 0.0,
         "meets_4x_gate": lag_p99_speedup >= 4.0,
+        "meets_regression_gate": (float(c_lag["p99"]) > 0 and float(c_lag["p99"]) <= abs_p99_budgets["H_loop_lag_ms"]),
         "gate_basis": "p99_tail_latency",
     }
 
@@ -840,6 +885,7 @@ def main() -> int:
     cyc_ratio = round(c_cyc / b_cyc, 2) if b_cyc > 0 else 0.0
     b_real_ms = float(base["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0))
     c_real_ms = float(cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0))
+    c_real_p99 = float(cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p99", 0.0))
     real_speedup = round(b_real_ms / c_real_ms, 2) if c_real_ms > 0 else 0.0
     comparison["G_streamed_fps"] = {
         "baseline": b_fps,
@@ -851,14 +897,21 @@ def main() -> int:
         "candidate": c_cyc,
         "ratio_x": cyc_ratio,
         "meets_4x_gate": cyc_ratio >= 4.0,
+        "meets_regression_gate": cyc_ratio >= 0.80,
     }
     comparison["H_real_agent_cycle_ms"] = {
         "baseline_p50_ms": b_real_ms,
         "candidate_p50_ms": c_real_ms,
         "candidate_p95_ms": cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p95", 0.0),
-        "candidate_p99_ms": cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p99", 0.0),
+        "candidate_p99_ms": c_real_p99,
         "speedup_x": real_speedup,
         "meets_4x_gate": real_speedup >= 4.0,
+        "meets_regression_gate": (
+            b_real_ms > 0
+            and c_real_ms > 0
+            and c_real_ms <= max(b_real_ms * 1.30, b_real_ms + 2.0)
+            and c_real_p99 <= abs_p99_budgets["H_real_agent_cycle_ms"]
+        ),
     }
     comparison["H_agent_cycles_per_sec"] = comparison["H_observe_throughput_per_sec"]
 
@@ -883,28 +936,60 @@ def main() -> int:
         f"- **Baseline Binary SHA-256:** `{manifest['baseline_binary_sha256']}`",
         "- **Security/Privacy:** All RBAC, ingress redaction, hardware hooks, host/origin guard, and schema validation enabled on BOTH runs.",
         "",
-        "## Required Release-Gate Metrics (>= 4.0x Speedup)",
-        "",
-        f"| Metric | v{base_ver} p50 | v{cand_ver} p50 | v{cand_ver} p95 | v{cand_ver} p99 | Speedup | % of v{base_ver} | >=4x Gate |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
-    for k in required_latency_keys:
-        c = comparison[k]
-        gate = "PASS" if c["meets_4x_gate"] else "FAIL"
+    if is_v326_plus:
+        md_lines.extend([
+            f"## Release-Gate Metrics (Regression vs v{base_ver} + Absolute p99/Error/Memory Budgets)",
+            "",
+            f"| Metric | v{base_ver} p50 | v{cand_ver} p50 | v{cand_ver} p95 | v{cand_ver} p99 | p99 Budget | % of v{base_ver} | Gate |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for k in required_latency_keys:
+            c = comparison[k]
+            gate = "PASS" if c["meets_regression_gate"] else "FAIL"
+            md_lines.append(
+                f"| `{k}` | {c['baseline_p50_ms']:.3f} ms | {c['candidate_p50_ms']:.3f} ms | "
+                f"{c['candidate_p95_ms']:.3f} ms | {c['candidate_p99_ms']:.3f} ms | "
+                f"<= {abs_p99_budgets[k]:.1f} ms | {c['pct_of_baseline']:.1f}% | {gate} |"
+            )
         md_lines.append(
-            f"| `{k}` | {c['baseline_p50_ms']:.3f} ms | {c['candidate_p50_ms']:.3f} ms | "
-            f"{c['candidate_p95_ms']:.3f} ms | {c['candidate_p99_ms']:.3f} ms | "
-            f"{c['speedup_x']:.2f}x | {c['pct_of_baseline']:.1f}% | {gate} |"
+            f"| `H_loop_lag_p99_ms` (tail) | {b_lag['p99']:.3f} ms | {c_lag['p50']:.3f} ms | "
+            f"{c_lag['p95']:.3f} ms | {c_lag['p99']:.3f} ms | "
+            f"<= {abs_p99_budgets['H_loop_lag_ms']:.1f} ms | {(float(c_lag['p99']) / float(b_lag['p99']) * 100.0) if float(b_lag['p99']) > 0 else 0.0:.1f}% | "
+            f"{'PASS' if comparison['H_loop_lag_ms']['meets_regression_gate'] else 'FAIL'} |"
         )
-    md_lines.append(
-        f"| `H_loop_lag_p99_ms` (tail) | {b_lag['p99']:.3f} ms | {c_lag['p50']:.3f} ms | "
-        f"{c_lag['p95']:.3f} ms | {c_lag['p99']:.3f} ms | "
-        f"{lag_p99_speedup:.2f}x | {(float(c_lag['p99']) / float(b_lag['p99']) * 100.0) if float(b_lag['p99']) > 0 else 0.0:.1f}% | "
-        f"{'PASS' if lag_p99_speedup >= 4.0 else 'FAIL'} |"
-    )
+        md_lines.extend([
+            f"| `H_observe_throughput_per_sec` (observe-only) | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | - | >= 0.80x | {cyc_ratio * 100.0:.1f}% | {'PASS' if comparison['H_observe_throughput_per_sec']['meets_regression_gate'] else 'FAIL'} |",
+            f"| `H_real_agent_cycle_ms` (observe->decide->act) | {b_real_ms:.3f} ms | {c_real_ms:.3f} ms | {comparison['H_real_agent_cycle_ms']['candidate_p95_ms']:.3f} ms | {c_real_p99:.3f} ms | <= {abs_p99_budgets['H_real_agent_cycle_ms']:.1f} ms | - | {'PASS' if comparison['H_real_agent_cycle_ms']['meets_regression_gate'] else 'FAIL'} |",
+            "",
+            "> Note: Historical `4.19x–151.24x vs v3.2.1` speedups are archived in `V3_2_5_BENCHMARK_REPORT.md` as reported data; starting in `v3.2.6`, the release gate checks regression vs the previous release plus absolute p99/error/memory budgets.",
+        ])
+    else:
+        md_lines.extend([
+            "## Required Release-Gate Metrics (>= 4.0x Speedup)",
+            "",
+            f"| Metric | v{base_ver} p50 | v{cand_ver} p50 | v{cand_ver} p95 | v{cand_ver} p99 | Speedup | % of v{base_ver} | >=4x Gate |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for k in required_latency_keys:
+            c = comparison[k]
+            gate = "PASS" if c["meets_4x_gate"] else "FAIL"
+            md_lines.append(
+                f"| `{k}` | {c['baseline_p50_ms']:.3f} ms | {c['candidate_p50_ms']:.3f} ms | "
+                f"{c['candidate_p95_ms']:.3f} ms | {c['candidate_p99_ms']:.3f} ms | "
+                f"{c['speedup_x']:.2f}x | {c['pct_of_baseline']:.1f}% | {gate} |"
+            )
+        md_lines.append(
+            f"| `H_loop_lag_p99_ms` (tail) | {b_lag['p99']:.3f} ms | {c_lag['p50']:.3f} ms | "
+            f"{c_lag['p95']:.3f} ms | {c_lag['p99']:.3f} ms | "
+            f"{lag_p99_speedup:.2f}x | {(float(c_lag['p99']) / float(b_lag['p99']) * 100.0) if float(b_lag['p99']) > 0 else 0.0:.1f}% | "
+            f"{'PASS' if lag_p99_speedup >= 4.0 else 'FAIL'} |"
+        )
+        md_lines.extend([
+            f"| `H_observe_throughput_per_sec` (observe-only) | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | - | {cyc_ratio:.2f}x | - | {'PASS' if cyc_ratio >= 4.0 else 'FAIL'} |",
+            f"| `H_real_agent_cycle_ms` (observe->decide->act) | {b_real_ms:.3f} ms | {c_real_ms:.3f} ms | {comparison['H_real_agent_cycle_ms']['candidate_p95_ms']:.3f} ms | {c_real_p99:.3f} ms | {real_speedup:.2f}x | - | {'PASS' if real_speedup >= 4.0 else 'FAIL'} |",
+        ])
     md_lines.extend([
-        f"| `H_observe_throughput_per_sec` (observe-only) | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | - | {cyc_ratio:.2f}x | - | {'PASS' if cyc_ratio >= 4.0 else 'FAIL'} |",
-        f"| `H_real_agent_cycle_ms` (observe->decide->act) | {b_real_ms:.3f} ms | {c_real_ms:.3f} ms | {comparison['H_real_agent_cycle_ms']['candidate_p95_ms']:.3f} ms | {comparison['H_real_agent_cycle_ms']['candidate_p99_ms']:.3f} ms | {real_speedup:.2f}x | - | {'PASS' if real_speedup >= 4.0 else 'FAIL'} |",
         "",
         "> Note: `A_ttfa_bridge_ms` measures **local bridge event-to-audio queue latency only** (excludes external LLM inference and network TTFA). `H_observe_throughput_per_sec` (4-worker observe-only) is strictly separated from `H_real_agent_cycle_ms` (closed-loop observe->decide->act).",
         "",
@@ -917,7 +1002,7 @@ def main() -> int:
         f"- **Peak Audio Queue Depth:** v{base_ver} `{base['sustained'].get('peak_audio_queue_depth', 0)}` -> v{cand_ver} `{cand['sustained'].get('peak_audio_queue_depth', 0)}`",
         f"- **WinMM Cold Wake Reset (ms):** v{cand_ver} `{cand['sustained'].get('winmm_cold_flush_ms')}`",
         f"- **WinMM Warm Hardware Reset (ms):** v{cand_ver} `{cand['sustained'].get('winmm_hardware_flush_ms', [])}`",
-        f"- **RSS Memory (before -> after):** v{base_ver} `{base['sustained']['rss_before_mb']:.1f} -> {base['sustained']['rss_after_mb']:.1f} MB` | v{cand_ver} `{cand['sustained']['rss_before_mb']:.1f} -> {cand['sustained']['rss_after_mb']:.1f} MB`",
+        f"- **RSS Memory (before -> after, peak):** v{base_ver} `{base['sustained']['rss_before_mb']:.1f} -> {base['sustained']['rss_after_mb']:.1f} MB (peak {base['sustained'].get('peak_rss_mb', base['sustained']['rss_after_mb']):.1f} MB)` | v{cand_ver} `{cand['sustained']['rss_before_mb']:.1f} -> {cand['sustained']['rss_after_mb']:.1f} MB (peak {cand['sustained'].get('peak_rss_mb', cand['sustained']['rss_after_mb']):.1f} MB)`",
         f"- **CPU (single-core equiv):** v{base_ver} `{base['sustained']['cpu_pct_single_core_equiv']:.1f}%` -> v{cand_ver} `{cand['sustained']['cpu_pct_single_core_equiv']:.1f}%`",
         "",
     ])

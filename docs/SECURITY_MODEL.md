@@ -86,3 +86,18 @@
 6. **Safety Watchdog:** `machdive-safety-watch` and Win32 low-level hooks **stay active** during idle so physical `ESC` is never missed.
 7. **Workstation Lock:** Idle never weakens authorization; locked desktops fail closed on input actions.
 8. **Verification:** Covered by unit and live tests (concurrent wake burst, active reflex past idle timeout, idle -> active -> idle -> re-wake).
+
+## 9. Ed25519 Key Storage & Tamper-Evidence Scope (v3.2.6)
+- **WAL Audit Signing Key (`--audit-signing-key <path>`):** Stored as a user-supplied local seed file restricted to owner-only permissions. Readable by the owning OS user (and elevated Administrators / `SYSTEM`).
+- **Approval Verification Public Key (`--approval-pubkey <hex-or-file>`):** Public verification key passed at daemon startup.
+- **Honest Limit:** Against a **same-user attacker** with arbitrary filesystem access, the signed WAL is **tamper-evident after the fact** (modifications break the SHA-256 chain / Ed25519 signatures), **not preventive** against deletion or replacement by that same OS user.
+
+## 10. Threat-Model Table (H1–H5, v3.2.6 "Sentinel Trust")
+
+| Item | Control | Attacker Stopped | Attacker NOT Stopped |
+| :--- | :--- | :--- | :--- |
+| **H1** | Random 128-bit nonce IPC path in owner-only `session.json`, `SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION`, server PID/SID/exe verification, Unix `SO_PEERCRED`, TCP `/session/whoami` | Another user, low-privilege process, or earlier local process squatting predictable `\\.\pipe\machdive-<port>` or loopback port to steal bearer tokens | Same-user process with debugger/memory-read access into the daemon process |
+| **H2** | Atomic `token_epoch` invalidation on rotate/revoke across `/ws/live`, `/stream/mjpeg`, `/ws/voice`, `/act`, `Type` chunks, approvals, physical latch, and idempotency records | Holder of a rotated/revoked token, ticket, approval token, or open stream continuing to act or observe after rotate/revoke | Actions already physically injected into the target app before the epoch transition began |
+| **H3** | Mandatory `idempotency_key` on mutating endpoints, 24h durable tombstones, WAL `INTENT` -> `outcome_unknown`, client `/tx/status` check before retry | Duplicate desktop execution caused by client retries, timeouts, connection resets, eviction, or daemon restart | Caller intentionally sending two distinct `idempotency_key` values for the same logical action |
+| **H4** | Unified `verify_input_target` for `Type`, `Paste`, `Press`, `KeyDown`, `KeyUp`; mandatory exact `target_process`; sensitive denylist; shell combo approval; integrity-level comparison | Prompt-injected agent bypassing `Type` limits via `Press`/`KeyDown`, spoofing window titles, targeting terminals/UAC without approval, or injecting into higher-integrity processes | Approved action targeting a legitimate non-sensitive process where the user explicitly granted consent |
+| **H5** | HUD-bound per-request physical confirmation (`Ctrl+Alt+Shift+Y` / `N`) enabled by default for `Type`, `Paste`, sensitive targets, `Launch`, and destructive batches | Compromised Admin bearer token alone approving sensitive batches, cross-request latch hijacking, or stale (>15s) / injected confirmation hotkeys | Same-user attacker injecting input below `WH_KEYBOARD_LL` (driver/kernel/hardware) or compromising the OS user account |

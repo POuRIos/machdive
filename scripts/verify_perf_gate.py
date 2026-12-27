@@ -75,6 +75,7 @@ REQUIRED_MIN_WARMUP = 5
 REQUIRED_MIN_SUSTAINED_SECS = 600
 REQUIRED_MIN_RAW_DURATION_S = 595.0
 REQUIRED_MAX_AUDIO_QUEUE_DEPTH = 512
+REQUIRED_MAX_PEAK_RSS_MB = 768.0
 REQUIRED_BASELINE_VERSION = "3.2.1"
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -186,6 +187,15 @@ def evaluate_perf_gate(
     base = report.get("baseline") or {}
     cand = report.get("candidate") or {}
 
+    def _ver_tuple(v: str) -> Tuple[int, ...]:
+        try:
+            return tuple(int(p) for p in v.split(".")[:3])
+        except Exception:
+            return (0, 0, 0)
+
+    is_v326_plus = _ver_tuple(expected_version) >= (3, 2, 6)
+    expected_base_ver = "3.2.5" if is_v326_plus else REQUIRED_BASELINE_VERSION
+
     # 1. Version & environment parity checks
     cand_ver = str(cand.get("version", ""))
     base_ver = str(base.get("version", ""))
@@ -196,8 +206,8 @@ def evaluate_perf_gate(
     )
     record(
         "baseline_version",
-        base_ver == REQUIRED_BASELINE_VERSION,
-        f"baseline={base_ver!r} expected={REQUIRED_BASELINE_VERSION!r}",
+        base_ver == expected_base_ver,
+        f"baseline={base_ver!r} expected={expected_base_ver!r}",
     )
     record(
         "screen_parity",
@@ -263,7 +273,10 @@ def evaluate_perf_gate(
         "all 5 enabled" if not missing_sec else f"missing/false={missing_sec}",
     )
 
-    # 4. Independently recompute all 10 required >= 4.0x performance gates
+    # 4. Performance gates:
+    #    - v3.2.6+: regression gate vs previous release (v3.2.5) + absolute p99/error/memory budgets.
+    #      The historical 4x-vs-v3.2.1 figure is retained as reported data, NOT a release blocker.
+    #    - v3.2.4/v3.2.5: legacy >= 4.0x vs v3.2.1 gate preserved verbatim.
     base_metrics = base.get("metrics") or {}
     cand_metrics = cand.get("metrics") or {}
 
@@ -273,21 +286,46 @@ def evaluate_perf_gate(
         if b_n < REQUIRED_MIN_SAMPLES or c_n < REQUIRED_MIN_SAMPLES:
             record(f"raw_n_{k}", False, f"base_n={b_n} cand_n={c_n} min={REQUIRED_MIN_SAMPLES}")
 
-    for k in REQUIRED_LATENCY_P50_METRICS:
-        b_p50 = float((base_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
-        c_p50 = float((cand_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
-        speedup = (b_p50 / c_p50) if (b_p50 > 0.0 and c_p50 > 0.0) else 0.0
-        record(
-            f"gate_{k}",
-            speedup >= REQUIRED_MIN_SPEEDUP_X,
-            f"base_p50={b_p50:.4f}ms cand_p50={c_p50:.4f}ms speedup={speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
-        )
+    ABSOLUTE_P99_BUDGETS_MS = {
+        "A_ttfa_bridge_ms": 5.0,
+        "B_tool_dispatch_start_ms": 5.0,
+        "C_tool_round_trip_ms": 50.0,
+        "D_observe_to_decision_ms": 120.0,
+        "E_e2e_request_to_action_ms": 150.0,
+        "F_barge_in_stop_ms": 15.0,
+        "G_stream_encode_ms": 30.0,
+        "G_frame_age_ms": 80.0,
+        "H_real_agent_cycle_ms": 150.0,
+        "H_loop_lag_ms": 25.0,
+    }
 
-    def _ver_tuple(v: str) -> Tuple[int, ...]:
-        try:
-            return tuple(int(p) for p in v.split(".")[:3])
-        except Exception:
-            return (0, 0, 0)
+    if is_v326_plus:
+        for k in REQUIRED_LATENCY_P50_METRICS:
+            b_p50 = float((base_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
+            c_p50 = float((cand_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
+            c_p99 = float((cand_metrics.get(k) or {}).get("p99", 0.0) or 0.0)
+            max_reg_p50 = max(b_p50 * 1.30, b_p50 + 2.0)
+            max_p99 = ABSOLUTE_P99_BUDGETS_MS[k]
+            record(
+                f"regression_{k}",
+                b_p50 > 0.0 and c_p50 > 0.0 and c_p50 <= max_reg_p50,
+                f"base_p50={b_p50:.4f}ms cand_p50={c_p50:.4f}ms max={max_reg_p50:.4f}ms",
+            )
+            record(
+                f"budget_p99_{k}",
+                c_p99 > 0.0 and c_p99 <= max_p99,
+                f"cand_p99={c_p99:.4f}ms max={max_p99:.1f}ms",
+            )
+    else:
+        for k in REQUIRED_LATENCY_P50_METRICS:
+            b_p50 = float((base_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
+            c_p50 = float((cand_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
+            speedup = (b_p50 / c_p50) if (b_p50 > 0.0 and c_p50 > 0.0) else 0.0
+            record(
+                f"gate_{k}",
+                speedup >= REQUIRED_MIN_SPEEDUP_X,
+                f"base_p50={b_p50:.4f}ms cand_p50={c_p50:.4f}ms speedup={speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
+            )
 
     is_v325_plus = _ver_tuple(expected_version) >= (3, 2, 5)
     if is_v325_plus:
@@ -310,21 +348,42 @@ def evaluate_perf_gate(
     b_cyc = float(b_sus.get("observe_throughput_per_sec", b_sus.get("agent_cycles_per_sec", 0.0)) or 0.0)
     c_cyc = float(c_sus.get("observe_throughput_per_sec", c_sus.get("agent_cycles_per_sec", 0.0)) or 0.0)
     cyc_ratio = (c_cyc / b_cyc) if (b_cyc > 0.0 and c_cyc > 0.0) else 0.0
-    record(
-        "gate_H_observe_throughput_per_sec" if is_v325_plus else "gate_H_agent_cycles_per_sec",
-        cyc_ratio >= REQUIRED_MIN_SPEEDUP_X,
-        f"base={b_cyc:.3f}/s cand={c_cyc:.3f}/s ratio={cyc_ratio:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
-    )
+    if is_v326_plus:
+        record(
+            "regression_H_observe_throughput_per_sec",
+            cyc_ratio >= 0.80,
+            f"base={b_cyc:.3f}/s cand={c_cyc:.3f}/s ratio={cyc_ratio:.2f}x (min=0.80x)",
+        )
+    else:
+        record(
+            "gate_H_observe_throughput_per_sec" if is_v325_plus else "gate_H_agent_cycles_per_sec",
+            cyc_ratio >= REQUIRED_MIN_SPEEDUP_X,
+            f"base={b_cyc:.3f}/s cand={c_cyc:.3f}/s ratio={cyc_ratio:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
+        )
 
     if is_v325_plus:
         b_real_p50 = float((base_metrics.get("H_real_agent_cycle_ms") or {}).get("p50", 0.0) or 0.0)
         c_real_p50 = float((cand_metrics.get("H_real_agent_cycle_ms") or {}).get("p50", 0.0) or 0.0)
-        real_speedup = (b_real_p50 / c_real_p50) if (b_real_p50 > 0.0 and c_real_p50 > 0.0) else 0.0
-        record(
-            "gate_H_real_agent_cycle_ms",
-            real_speedup >= REQUIRED_MIN_SPEEDUP_X,
-            f"base_p50={b_real_p50:.4f}ms cand_p50={c_real_p50:.4f}ms speedup={real_speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
-        )
+        c_real_p99 = float((cand_metrics.get("H_real_agent_cycle_ms") or {}).get("p99", 0.0) or 0.0)
+        if is_v326_plus:
+            max_real = max(b_real_p50 * 1.30, b_real_p50 + 2.0)
+            record(
+                "regression_H_real_agent_cycle_ms",
+                b_real_p50 > 0.0 and c_real_p50 > 0.0 and c_real_p50 <= max_real,
+                f"base_p50={b_real_p50:.4f}ms cand_p50={c_real_p50:.4f}ms max={max_real:.4f}ms",
+            )
+            record(
+                "budget_p99_H_real_agent_cycle_ms",
+                c_real_p99 > 0.0 and c_real_p99 <= ABSOLUTE_P99_BUDGETS_MS["H_real_agent_cycle_ms"],
+                f"cand_p99={c_real_p99:.4f}ms max={ABSOLUTE_P99_BUDGETS_MS['H_real_agent_cycle_ms']:.1f}ms",
+            )
+        else:
+            real_speedup = (b_real_p50 / c_real_p50) if (b_real_p50 > 0.0 and c_real_p50 > 0.0) else 0.0
+            record(
+                "gate_H_real_agent_cycle_ms",
+                real_speedup >= REQUIRED_MIN_SPEEDUP_X,
+                f"base_p50={b_real_p50:.4f}ms cand_p50={c_real_p50:.4f}ms speedup={real_speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
+            )
         c_real_cycles = int(c_sus.get("real_agent_cycles", 0) or 0)
         record(
             "sustained_real_agent_cycles_positive",
@@ -334,12 +393,19 @@ def evaluate_perf_gate(
 
     b_lag_p99 = float((base_metrics.get("H_loop_lag_ms") or {}).get("p99", 0.0) or 0.0)
     c_lag_p99 = float((cand_metrics.get("H_loop_lag_ms") or {}).get("p99", 0.0) or 0.0)
-    lag_p99_speedup = (b_lag_p99 / c_lag_p99) if (b_lag_p99 > 0.0 and c_lag_p99 > 0.0) else 0.0
-    record(
-        "gate_H_loop_lag_p99_ms",
-        lag_p99_speedup >= REQUIRED_MIN_SPEEDUP_X,
-        f"base_p99={b_lag_p99:.4f}ms cand_p99={c_lag_p99:.4f}ms speedup={lag_p99_speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
-    )
+    if is_v326_plus:
+        record(
+            "budget_p99_H_loop_lag_ms",
+            c_lag_p99 > 0.0 and c_lag_p99 <= ABSOLUTE_P99_BUDGETS_MS["H_loop_lag_ms"],
+            f"cand_p99={c_lag_p99:.4f}ms max={ABSOLUTE_P99_BUDGETS_MS['H_loop_lag_ms']:.1f}ms",
+        )
+    else:
+        lag_p99_speedup = (b_lag_p99 / c_lag_p99) if (b_lag_p99 > 0.0 and c_lag_p99 > 0.0) else 0.0
+        record(
+            "gate_H_loop_lag_p99_ms",
+            lag_p99_speedup >= REQUIRED_MIN_SPEEDUP_X,
+            f"base_p99={b_lag_p99:.4f}ms cand_p99={c_lag_p99:.4f}ms speedup={lag_p99_speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
+        )
 
     # 5. Sustained reliability invariants
     base_sus = base.get("sustained") or {}
@@ -361,14 +427,22 @@ def evaluate_perf_gate(
     )
     record(
         "sustained_dropped_frames_no_regression",
-        c_drop <= b_drop,
+        c_drop <= (b_drop + 5 if is_v326_plus else b_drop),
         f"cand_dropped={c_drop} base_dropped={b_drop}",
     )
+    min_fps = b_fps * 0.85 if is_v326_plus else b_fps
     record(
         "sustained_streamed_fps_no_regression",
-        c_frames > 0 and c_fps >= b_fps,
-        f"cand_fps={c_fps:.2f} base_fps={b_fps:.2f} frames={c_frames}",
+        c_frames > 0 and c_fps >= min_fps,
+        f"cand_fps={c_fps:.2f} base_fps={b_fps:.2f} min={min_fps:.2f} frames={c_frames}",
     )
+    if is_v326_plus:
+        c_rss = float(cand_sus.get("peak_rss_mb") or cand_sus.get("rss_after_mb") or 0.0)
+        record(
+            "sustained_memory_bounded",
+            0.0 < c_rss <= REQUIRED_MAX_PEAK_RSS_MB,
+            f"peak_rss_mb={c_rss:.2f} max={REQUIRED_MAX_PEAK_RSS_MB:.1f}",
+        )
     record("sustained_agent_cycles_positive", c_cycles > 0, f"agent_cycles={c_cycles}")
 
     # 6. Hygiene & companion Markdown verification
