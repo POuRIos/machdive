@@ -90,6 +90,9 @@ class TestV323UnitHardening(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "WinMM is Windows-only")
     def test_a02_winmm_write_before_open_and_after_reset_no_deadlock(self) -> None:
+        winmm = ctypes.WinDLL("winmm")
+        if int(winmm.waveOutGetNumDevs()) <= 0:
+            self.skipTest("No physical Windows waveOut audio output device on this runner")
         sink = WinMMWaveOutSink()
         done = threading.Event()
         err: list[Exception] = []
