@@ -8,11 +8,11 @@ repository.workspace = true
 description.workspace = true
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = { version = "0.6", features = ["simd"] }
 parking_lot = "0.12"
-rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

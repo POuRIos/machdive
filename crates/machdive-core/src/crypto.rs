@@ -9,7 +9,6 @@
 
 use crate::security::{restrict_owner_only, sha256_hex};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -62,8 +61,9 @@ pub struct Ed25519Keypair {
 impl Ed25519Keypair {
     /// Generates a fresh cryptographically random Ed25519 keypair.
     pub fn generate() -> Self {
-        let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed).expect("OS CSPRNG unavailable for Ed25519 keygen");
+        let signing_key = SigningKey::from_bytes(&seed);
         Self { signing_key }
     }
 

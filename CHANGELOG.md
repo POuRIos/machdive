@@ -5,7 +5,7 @@
 
 #### 1. Security, Cryptography & Safety Hardening
 - **P0 Target-Window Gate for `Type`/`Paste` (`protocol.rs`, `actions.rs`, `voice.rs`, `provider_common.py`):** Added optional `target_app` / `target_process` constraints and enforced `verify_text_injection_target()` before injection, every 16-char `Type` chunk, and immediately before `Ctrl+V` / `Enter` in `Paste` (blocking privacy-protected windows, mismatches, and mid-step focus hijacks).
-- **Hybrid `SHA-256 + Ed25519` Security Layer (`machdive_core::crypto`, `security.rs`, `audit.rs`, `main.rs`):** Added `ed25519-dalek` v2 keypairs/verifiers, optional asymmetric `--approval-pubkey` enforcement on approvals, SHA-256 hash-chained & Ed25519-signed `--strict-audit` WAL records (`prev_hash`, `record_hash`, `sig_ed25519`), and CLI commands `keygen`, `sign-file`, `verify-sig`, `verify-audit`, and `approve --signing-key`.
+- **Hybrid `SHA-256 + Ed25519` Security Layer (`machdive_core::crypto`, `security.rs`, `audit.rs`, `main.rs`):** Added `ed25519-dalek` v3 (`curve25519-dalek` 5.1.1, patching `RUSTSEC-2026-0620`, with `getrandom` 0.4 OS CSPRNG) keypairs/verifiers, optional asymmetric `--approval-pubkey` enforcement on approvals, SHA-256 hash-chained & Ed25519-signed `--strict-audit` WAL records (`prev_hash`, `record_hash`, `sig_ed25519`), and CLI commands `keygen`, `sign-file`, `verify-sig`, `verify-audit`, and `approve --signing-key`.
 - **Physical Human Approval Hotkeys (`hooks.rs`, `pipeline.rs`, `handlers.rs`):** Added non-injected `Ctrl+Alt+Shift+Y` (15s single-use attestation) and `Ctrl+Alt+Shift+N` (deny) physical latches, plus opt-in `--require-physical-approval` returning HTTP `428 Precondition Required` without physical confirmation.
 - **Hook Liveness Heartbeat (`hooks.rs`, `pipeline.rs`):** Added `SetTimer(500 ms)` + `WM_APP_HEARTBEAT` thread health monitoring; Thread 4 marks hooks degraded and triggers bounded reinstall if heartbeat age exceeds `3,000 ms`.
 - **Native Win32 Security APIs (`security.rs`, `audit.rs`, `session.rs`):** Eliminated all 5 `icacls` / `whoami` subprocess spawns in Rust crates by implementing pure Win32 `win_acl` (`OpenProcessToken`, `GetTokenInformation`, `ConvertSidToStringSidW`, `ConvertStringSecurityDescriptorToSecurityDescriptorW`, `SetNamedSecurityInfoW`, `GetNamedSecurityInfoW`, `GetAclInformation`, `GetAce`) and `test_grant_broad_read_acl`.
@@ -18,19 +18,19 @@
 - **WinMM Warmup & Hardware Outlier Test (`bridges/provider_common.py`, `tests/test_provider_contracts.py`):** Added `WinMMWaveOutSink.warmup(3)` and a reproducible 10-cycle hardware reset median test (`<20 ms`, zero outliers).
 
 #### 3. Separated Release-Gate Benchmark (`v3.2.5` vs `v3.2.1`, `N = 35` + `600s`)
-- **Code Tree SHA-256:** `c5dfb00a38011086d70f4d8ebf0d8dccd8285e27a621da986925637e6f0db75a` (`48` runtime files) — **32/32 required checks PASSED**
-- `A_ttfa_bridge_ms` *(local bridge only, excludes LLM/network)*: `2.2416 ms` -> `0.0809 ms` (**`27.71x`**, p95 `0.1270`, p99 `0.1702`)
-- `B_tool_dispatch_start_ms`: `3.4994 ms` -> `0.0438 ms` (**`79.89x`**, p95 `0.0724`, p99 `0.0783`)
-- `C_tool_round_trip_ms`: `3.3504 ms` -> `0.5239 ms` (**`6.40x`**, p95 `0.6770`, p99 `0.7175`)
-- `D_observe_to_decision_ms`: `22.6717 ms` -> `4.0107 ms` (**`5.65x`**, p95 `4.8147`, p99 `5.1059`)
-- `E_e2e_request_to_action_ms`: `18.6628 ms` -> `4.2102 ms` (**`4.43x`**, p95 `5.2957`, p99 `5.4755`)
-- `F_barge_in_stop_ms`: `3.7398 ms` -> `0.0253 ms` (**`147.82x`**, p95 `0.0415`, p99 `0.0599`)
-- `G_stream_encode_ms`: `11.3041 ms` -> `2.2510 ms` (**`5.02x`**, p95 `3.7009`, p99 `4.7454`)
+- **Code Tree SHA-256:** `9c6901601bc238d13fc55a91d11826d7565c5b8be33630e2ac463659cc0a28d0` (`48` runtime files) — **32/32 required checks PASSED**
+- `A_ttfa_bridge_ms` *(local bridge only, excludes LLM/network)*: `2.2937 ms` -> `0.0893 ms` (**`25.69x`**, p95 `0.1495`, p99 `0.2168`)
+- `B_tool_dispatch_start_ms`: `3.4154 ms` -> `0.0421 ms` (**`81.13x`**, p95 `0.0759`, p99 `0.0773`)
+- `C_tool_round_trip_ms`: `3.4210 ms` -> `0.4961 ms` (**`6.90x`**, p95 `0.5809`, p99 `0.8000`)
+- `D_observe_to_decision_ms`: `19.9605 ms` -> `4.0303 ms` (**`4.95x`**, p95 `4.7991`, p99 `5.2419`)
+- `E_e2e_request_to_action_ms`: `19.6956 ms` -> `3.7621 ms` (**`5.24x`**, p95 `4.5869`, p99 `4.7676`)
+- `F_barge_in_stop_ms`: `3.7811 ms` -> `0.0250 ms` (**`151.24x`**, p95 `0.0546`, p99 `0.0793`)
+- `G_stream_encode_ms`: `11.1842 ms` -> `2.2357 ms` (**`5.00x`**, p95 `3.6246`, p99 `4.5968`)
 - `G_frame_age_ms`: `17.0000 ms` -> `3.0000 ms` (**`5.67x`**, p95 `20.0000`, p99 `21.0000`)
-- `H_loop_lag_p99_ms` (`600s` tail): `4.2391 ms` -> `1.0043 ms` (**`4.22x`**)
-- `H_observe_throughput_per_sec` *(4-worker observe-only)*: `118.153/s` -> `730.502/s` (**`6.18x`**, `439,891` ops)
-- `H_real_agent_cycle_ms` *(dedicated closed-loop observe->decide->act)*: `4.1506 ms` -> `0.8971 ms` (**`4.63x`**, `3,988` cycles vs `959`, p95 `1.6617`, p99 `2.8746`)
-- Sustained reliability (`600s`): `streamed_fps` `42.92 -> 58.29 FPS` (`35,099` frames, `1.36x`), `dropped_frames` `1,011 -> 1`, `errors` **`0`** (vs `274,103`), `peak_audio_queue_depth` `512`, WinMM cold wake `12.5203 ms`, 10-cycle warm `[9.739, 10.0738, 10.1497, 9.196, 10.1878, 9.915, 10.1985, 9.5673, 9.506, 9.9335] ms`.
+- `H_loop_lag_p99_ms` (`600s` tail): `4.2471 ms` -> `1.0132 ms` (**`4.19x`**)
+- `H_observe_throughput_per_sec` *(4-worker observe-only)*: `118.217/s` -> `728.129/s` (**`6.16x`**, `438,437` ops)
+- `H_real_agent_cycle_ms` *(dedicated closed-loop observe->decide->act)*: `4.1661 ms` -> `0.9133 ms` (**`4.56x`**, `3,988` cycles vs `905`, p95 `1.5986`, p99 `2.7417`)
+- Sustained reliability (`600s`): `streamed_fps` `42.59 -> 58.21 FPS` (`35,052` frames, `1.37x`), `dropped_frames` `877 -> 7`, `errors` **`0`** (vs `267,957`), `peak_audio_queue_depth` `512`, WinMM cold wake `5.3565 ms`, 10-cycle warm `[9.7048, 9.6235, 9.972, 10.0467, 10.1142, 9.0658, 10.0159, 10.0891, 9.9544, 9.4883] ms`.
 
 ## v3.2.4 ("Sentinel Velocity")
 ### Privacy Stream Closure & Mechanical Release-Gate Enforcement
