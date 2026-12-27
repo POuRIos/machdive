@@ -1101,6 +1101,7 @@ pub fn spawn_background_threads(
             elevate_safety_thread_priority();
             let mut lock_check_tick = 0u32;
             let mut prev_hooks_degraded = st_safe.input.hardware_hooks_degraded();
+            let mut last_probe_at = Instant::now();
             while !st_safe.shutdown.load(Ordering::Relaxed) {
                 let batch_active = st_safe.safety.is_batch_active();
 
@@ -1129,6 +1130,32 @@ pub fn spawn_background_threads(
                                 "hooks_heartbeat_lost",
                                 format!("ping_ok={ping_ok} heartbeat_age_ms={stale_age}"),
                             );
+                        } else if !is_locked {
+                            // M1: Active hook probe every 2s during active batch / 10s otherwise.
+                            let probe_interval = if batch_active {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_secs(10)
+                            };
+                            if last_probe_at.elapsed() >= probe_interval {
+                                last_probe_at = Instant::now();
+                                match st_safe.input.run_hardware_hook_probe(250) {
+                                    Ok(ts) => {
+                                        st_safe
+                                            .safety
+                                            .set_hardware_hooks_last_probe_ok_ms(Some(ts));
+                                    }
+                                    Err(reason) => {
+                                        st_safe.input.report_hooks_probe_failed(reason.clone());
+                                        st_safe.audit.record(
+                                            AuditCategory::Safety,
+                                            "hardware",
+                                            "hooks_probe_failed",
+                                            reason,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     let hooks_active = st_safe.input.hardware_hooks_active();
@@ -1139,6 +1166,11 @@ pub fn spawn_background_threads(
                         hooks_degraded,
                         hooks_err.clone(),
                     );
+                    if let Some(ts) = st_safe.input.hardware_hooks_last_probe_ok_ms() {
+                        st_safe
+                            .safety
+                            .set_hardware_hooks_last_probe_ok_ms(Some(ts));
+                    }
                     if hooks_degraded != prev_hooks_degraded {
                         prev_hooks_degraded = hooks_degraded;
                         st_safe.audit.record(

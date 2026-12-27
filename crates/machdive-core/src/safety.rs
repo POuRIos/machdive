@@ -115,6 +115,7 @@ struct SafetyInner {
     last_takeover_reason: Option<String>,
     hardware_hooks_error: Option<String>,
     hook_heartbeat_age_ms: Option<u64>,
+    hardware_hooks_last_probe_ok_ms: Option<u64>,
     workstation_lock_state: String,
     audit_write_errors: u64,
     ipc_error: Option<String>,
@@ -176,6 +177,7 @@ impl SafetyGuard {
                 last_takeover_reason: None,
                 hardware_hooks_error: None,
                 hook_heartbeat_age_ms: None,
+                hardware_hooks_last_probe_ok_ms: None,
                 workstation_lock_state: "unknown".to_string(),
                 audit_write_errors: 0,
                 ipc_error: None,
@@ -211,6 +213,14 @@ impl SafetyGuard {
 
     pub fn set_hook_heartbeat_age_ms(&self, age_ms: Option<u64>) {
         self.inner.write().hook_heartbeat_age_ms = age_ms;
+    }
+
+    pub fn set_hardware_hooks_last_probe_ok_ms(&self, ts_ms: Option<u64>) {
+        self.inner.write().hardware_hooks_last_probe_ok_ms = ts_ms;
+    }
+
+    pub fn hardware_hooks_last_probe_ok_ms(&self) -> Option<u64> {
+        self.inner.read().hardware_hooks_last_probe_ok_ms
     }
 
     pub fn hook_heartbeat_age_ms(&self) -> Option<u64> {
@@ -453,6 +463,7 @@ impl SafetyGuard {
             allow_untargeted_input: self.allow_untargeted_input.load(Ordering::Acquire),
             allow_terminal_input: self.allow_terminal_input.load(Ordering::Acquire),
             physical_approval_mode: String::new(),
+            hardware_hooks_last_probe_ok_ms: inner.hardware_hooks_last_probe_ok_ms,
         }
     }
 

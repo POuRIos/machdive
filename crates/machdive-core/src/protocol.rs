@@ -627,6 +627,8 @@ pub struct SafetyState {
     pub allow_terminal_input: bool,
     #[serde(default)]
     pub physical_approval_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_hooks_last_probe_ok_ms: Option<u64>,
 }
 
 /// Overall daemon status.

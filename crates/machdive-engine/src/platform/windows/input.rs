@@ -197,6 +197,18 @@ impl InputBackend for WindowsInput {
         hooks::mark_hooks_heartbeat_lost(age_ms);
     }
 
+    fn run_hardware_hook_probe(&self, timeout_ms: u64) -> Result<u64, String> {
+        hooks::run_active_hook_probe(timeout_ms)
+    }
+
+    fn hardware_hooks_last_probe_ok_ms(&self) -> Option<u64> {
+        hooks::last_probe_ok_ms()
+    }
+
+    fn report_hooks_probe_failed(&self, reason: String) {
+        hooks::mark_hooks_probe_failed(reason);
+    }
+
     fn is_desktop_locked(&self) -> bool {
         hooks::is_desktop_locked()
     }

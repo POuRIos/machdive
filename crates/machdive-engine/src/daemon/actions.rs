@@ -411,6 +411,36 @@ pub fn validate_batch_steps(
         }
     }
 
+    // M1: When hardware safety hooks are degraded, block ALL input-injecting steps fail-closed
+    // until an active hook probe succeeds.
+    if state.safety.is_hardware_hooks_degraded() {
+        let injects_input = req.steps.iter().any(|s| {
+            matches!(
+                s,
+                ActionStep::Type { .. }
+                    | ActionStep::Paste { .. }
+                    | ActionStep::Press { .. }
+                    | ActionStep::KeyDown { .. }
+                    | ActionStep::KeyUp { .. }
+                    | ActionStep::Click { .. }
+                    | ActionStep::RClick { .. }
+                    | ActionStep::DblClick { .. }
+                    | ActionStep::TripleClick { .. }
+                    | ActionStep::MouseDown { .. }
+                    | ActionStep::MouseUp { .. }
+                    | ActionStep::Drag { .. }
+                    | ActionStep::Move { .. }
+                    | ActionStep::Hover { .. }
+                    | ActionStep::Scroll { .. }
+            )
+        });
+        if injects_input {
+            return Err(ActValidationError::ServiceUnavailable(
+                "Input injection blocked: hardware_hooks_degraded (active hook probe failed or pending recovery)".to_string(),
+            ));
+        }
+    }
+
     // When hardware safety hooks are degraded, fallback GetAsyncKeyState cannot distinguish
     // synthetic Escape from physical Escape, so block non-Admin synthetic escape injection.
     if state.safety.is_hardware_hooks_degraded() && role != Role::Admin {
@@ -2497,6 +2527,41 @@ pub(crate) mod tests {
             validate_batch_steps(&state, &req_term, Role::Admin),
             Err(ActValidationError::Forbidden(_) | ActValidationError::ServiceUnavailable(_))
         ));
+
+        // 9. M1: Degraded hardware hooks block ALL input-injecting steps (Type, Press, Click).
+        state.safety.set_hardware_hooks_status(false, true, Some("probe timeout".into()));
+        for step in [
+            ActionStep::Type {
+                text: "a".into(),
+                enter: false,
+                target_app: None,
+                target_process: Some("notepad.exe".into()),
+            },
+            ActionStep::Press {
+                combo: "a".into(),
+                target_app: None,
+                target_process: Some("notepad.exe".into()),
+            },
+            ActionStep::Click { x: 10, y: 10 },
+        ] {
+            let req_deg = ActBatchRequest {
+                steps: vec![step],
+                verify_change: false,
+                allow_destructive: false,
+                approval_token: None,
+                settle_after: false,
+                settle_quiet_ms: 60,
+                return_observation: false,
+                idempotency_key: Some("m1-deg".into()),
+                target_process: None,
+                target_app: None,
+            };
+            assert!(matches!(
+                validate_batch_steps(&state, &req_deg, Role::Admin),
+                Err(ActValidationError::ServiceUnavailable(_))
+            ));
+        }
+        state.safety.set_hardware_hooks_status(true, false, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

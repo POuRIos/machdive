@@ -107,6 +107,17 @@ pub trait InputBackend: Send + Sync {
     }
     /// Marks hardware hooks degraded after a missed liveness heartbeat.
     fn report_hooks_heartbeat_lost(&self, _age_ms: u64) {}
+    /// Runs an active low-level hook probe verifying both WH_KEYBOARD_LL and WH_MOUSE_LL
+    /// are still installed and delivering injected events (M1).
+    fn run_hardware_hook_probe(&self, _timeout_ms: u64) -> Result<u64, String> {
+        Ok(0)
+    }
+    /// Epoch timestamp (ms) of the last successful active hook probe, if supported.
+    fn hardware_hooks_last_probe_ok_ms(&self) -> Option<u64> {
+        None
+    }
+    /// Marks hardware hooks degraded after an active probe failure and triggers bounded reinstall.
+    fn report_hooks_probe_failed(&self, _reason: String) {}
     /// Returns true if the OS workstation/desktop is locked, on a secure desktop, or unknown (fail-closed).
     fn is_desktop_locked(&self) -> bool {
         false
