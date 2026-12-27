@@ -147,15 +147,19 @@ fn batch_has_destructive_step(steps: &[ActionStep]) -> bool {
     let mut held_keys: Vec<String> = Vec::new();
     for step in steps {
         match step {
-            ActionStep::Press { combo } => {
+            ActionStep::Press { combo, .. } => {
                 if SafetyGuard::is_destructive_combo(combo)
                     || SafetyGuard::is_destructive_with_held(&held_keys, combo)
+                    || SafetyGuard::is_system_shell_combo(combo)
+                    || SafetyGuard::is_system_shell_with_held(&held_keys, combo)
                 {
                     return true;
                 }
             }
-            ActionStep::KeyDown { key } => {
-                if SafetyGuard::is_destructive_with_held(&held_keys, key) {
+            ActionStep::KeyDown { key, .. } => {
+                if SafetyGuard::is_destructive_with_held(&held_keys, key)
+                    || SafetyGuard::is_system_shell_with_held(&held_keys, key)
+                {
                     return true;
                 }
                 let ck = SafetyGuard::canonical_key(key);
@@ -163,7 +167,7 @@ fn batch_has_destructive_step(steps: &[ActionStep]) -> bool {
                     held_keys.push(ck);
                 }
             }
-            ActionStep::KeyUp { key } => {
+            ActionStep::KeyUp { key, .. } => {
                 let ck = SafetyGuard::canonical_key(key);
                 held_keys.retain(|k| k != &ck);
             }
@@ -172,6 +176,24 @@ fn batch_has_destructive_step(steps: &[ActionStep]) -> bool {
         }
     }
     false
+}
+
+fn batch_has_sensitive_keyboard_target(req: &ActBatchRequest) -> bool {
+    req.steps.iter().any(|step| {
+        let proc_opt = match step {
+            ActionStep::Type { target_process, .. }
+            | ActionStep::Paste { target_process, .. }
+            | ActionStep::Press { target_process, .. }
+            | ActionStep::KeyDown { target_process, .. }
+            | ActionStep::KeyUp { target_process, .. } => {
+                target_process.as_deref().or(req.target_process.as_deref())
+            }
+            _ => None,
+        };
+        proc_opt
+            .map(SafetyGuard::is_sensitive_keyboard_target)
+            .unwrap_or(false)
+    })
 }
 
 /// Validates every step in a batch and resolves canonical executable paths for any `Launch` step.
@@ -333,14 +355,70 @@ pub fn validate_batch_steps(
         ));
     }
 
+    // H4: Require explicit target_process on every keyboard step unless --allow-untargeted-input.
+    if !state.safety.allow_untargeted_input() {
+        for (idx, step) in req.steps.iter().enumerate() {
+            let is_kb = matches!(
+                step,
+                ActionStep::Type { .. }
+                    | ActionStep::Paste { .. }
+                    | ActionStep::Press { .. }
+                    | ActionStep::KeyDown { .. }
+                    | ActionStep::KeyUp { .. }
+            );
+            if !is_kb {
+                continue;
+            }
+            let eff_proc = match step {
+                ActionStep::Type { target_process, .. }
+                | ActionStep::Paste { target_process, .. }
+                | ActionStep::Press { target_process, .. }
+                | ActionStep::KeyDown { target_process, .. }
+                | ActionStep::KeyUp { target_process, .. } => {
+                    target_process.as_deref().or(req.target_process.as_deref())
+                }
+                _ => None,
+            };
+            if eff_proc.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                return Err(ActValidationError::BadRequest(format!(
+                    "steps[{idx}] requires explicit target_process (step-level or batch-level); titles are untrusted"
+                )));
+            }
+        }
+    }
+
+    // H4: Sensitive terminal/elevation/admin targets require single-use human approval even for Admin
+    // unless --allow-terminal-input is set, and fail closed when hardware hooks are degraded.
+    let has_sensitive_kb_target =
+        !state.safety.allow_terminal_input() && batch_has_sensitive_keyboard_target(req);
+    if has_sensitive_kb_target {
+        if state.safety.is_hardware_hooks_degraded() {
+            return Err(ActValidationError::ServiceUnavailable(
+                "Blocked keyboard input to sensitive target while hardware safety hooks are degraded"
+                    .to_string(),
+            ));
+        }
+        let has_token_approval = if let Some(ref tok) = req.approval_token {
+            let fp = steps_fingerprint(&req.steps);
+            state.approvals.verify_unconsumed(tok, &fp).is_ok()
+        } else {
+            false
+        };
+        if !has_token_approval {
+            return Err(ActValidationError::Forbidden(
+                "Blocked keyboard input to sensitive target (terminal/elevation/admin UI): requires single-use human approval_token bound to steps fingerprint".to_string(),
+            ));
+        }
+    }
+
     // When hardware safety hooks are degraded, fallback GetAsyncKeyState cannot distinguish
     // synthetic Escape from physical Escape, so block non-Admin synthetic escape injection.
     if state.safety.is_hardware_hooks_degraded() && role != Role::Admin {
         let injects_esc = req.steps.iter().any(|s| match s {
-            ActionStep::Press { combo } => combo
+            ActionStep::Press { combo, .. } => combo
                 .split('+')
                 .any(|k| SafetyGuard::canonical_key(k) == "escape"),
-            ActionStep::KeyDown { key } => SafetyGuard::canonical_key(key) == "escape",
+            ActionStep::KeyDown { key, .. } => SafetyGuard::canonical_key(key) == "escape",
             _ => false,
         });
         if injects_esc {
@@ -737,6 +815,9 @@ pub async fn act_internal_with_epoch(
             resolved_launches[idx].as_ref(),
             &mut batch_focused_hwnd,
             auth_epoch,
+            req.target_process.as_deref(),
+            req.target_app.as_deref(),
+            has_sensitive || req.approval_token.is_some(),
         )
         .await;
         let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
@@ -967,48 +1048,93 @@ async fn interruptible_sleep(state: &AppState, total_ms: u64) -> Result<(), Stri
     Ok(())
 }
 
-/// Fail-closed target-window gate executed before any `Type` or `Paste` injection,
-/// before every 16-char `Type` chunk, and immediately before `Ctrl+V` / `Enter` in `Paste`.
-fn verify_text_injection_target(
+/// Unified fail-closed target-window gate executed before ANY keyboard injection
+/// (`Type`, `Paste`, `Press`, `KeyDown`, `KeyUp`), before every 16-char `Type` chunk,
+/// and immediately before `Ctrl+V` / `Enter` in `Paste` (H4).
+fn verify_input_target(
     state: &AppState,
     target_app: Option<&str>,
     target_process: Option<&str>,
     expected_hwnd: &mut Option<u64>,
+    has_valid_approval: bool,
 ) -> Result<(), String> {
     let fg_hwnd = state.a11y.foreground_hwnd_id();
     if fg_hwnd == 0 {
-        return Err("Blocked text injection: foreground window handle is unavailable".to_string());
+        return Err("Blocked keyboard input: foreground window handle is unavailable".to_string());
     }
     let windows = state
         .a11y
         .try_list_windows()
-        .map_err(|e| format!("Blocked text injection: window enumeration failed ({e})"))?;
+        .map_err(|e| format!("Blocked keyboard input: window enumeration failed ({e})"))?;
     let fg_win = windows.iter().find(|w| w.id == fg_hwnd).ok_or_else(|| {
-        "Blocked text injection: foreground window could not be verified".to_string()
+        "Blocked keyboard input: foreground window could not be verified".to_string()
     })?;
+
+    if fg_win.process_name.trim().is_empty() {
+        return Err("Blocked keyboard input: foreground process name is unresolvable".to_string());
+    }
 
     if state.safety.is_window_blocked(fg_win) {
         return Err(format!(
-            "Blocked text injection: foreground window is privacy-protected (hwnd={fg_hwnd})"
+            "Blocked keyboard input: foreground window is privacy-protected (hwnd={fg_hwnd})"
         ));
     }
 
-    if let Some(req_proc) = target_process.map(str::trim).filter(|s| !s.is_empty()) {
-        if !fg_win.process_name.eq_ignore_ascii_case(req_proc) {
+    match state.a11y.is_process_elevated_above_self(fg_win.pid) {
+        Ok(false) => {}
+        Ok(true) => {
             return Err(format!(
-                "Blocked text injection: foreground process '{}' does not match required target_process '{}'",
-                fg_win.process_name, req_proc
+                "Blocked keyboard input: foreground process '{}' (pid={}) has higher integrity level than MachDive",
+                fg_win.process_name, fg_win.pid
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "Blocked keyboard input: could not verify foreground integrity level ({e})"
             ));
         }
     }
 
+    let req_proc = target_process.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(rp) = req_proc {
+        if !fg_win.process_name.eq_ignore_ascii_case(rp) {
+            return Err(format!(
+                "Blocked keyboard input: foreground process '{}' does not match required target_process '{}'",
+                fg_win.process_name, rp
+            ));
+        }
+    } else if !state.safety.allow_untargeted_input() {
+        return Err(
+            "Blocked keyboard input: explicit target_process is required (titles are untrusted)"
+                .to_string(),
+        );
+    }
+
+    if SafetyGuard::is_sensitive_keyboard_target(&fg_win.process_name)
+        && !state.safety.allow_terminal_input()
+    {
+        if state.safety.is_hardware_hooks_degraded() {
+            return Err(format!(
+                "Blocked keyboard input to sensitive target '{}': hardware safety hooks are degraded",
+                fg_win.process_name
+            ));
+        }
+        if !has_valid_approval {
+            return Err(format!(
+                "Blocked keyboard input to sensitive target '{}': requires single-use human approval",
+                fg_win.process_name
+            ));
+        }
+    }
+
+    // `target_app` is strictly an additional narrowing check; it NEVER replaces `target_process`.
     if let Some(req_app) = target_app.map(str::trim).filter(|s| !s.is_empty()) {
         let needle = req_app.to_lowercase();
         let title_lc = fg_win.title.to_lowercase();
         let proc_lc = fg_win.process_name.to_lowercase();
         if !title_lc.contains(&needle) && !proc_lc.contains(&needle) {
             return Err(format!(
-                "Blocked text injection: foreground window '{}' ({}) does not match required target_app '{}'",
+                "Blocked keyboard input: foreground window '{}' ({}) does not match required target_app '{}'",
                 fg_win.title, fg_win.process_name, req_app
             ));
         }
@@ -1017,7 +1143,7 @@ fn verify_text_injection_target(
     if let Some(pinned) = *expected_hwnd {
         if fg_hwnd != pinned {
             return Err(format!(
-                "Aborted text injection: foreground window changed mid-step (expected hwnd={pinned}, got hwnd={fg_hwnd})"
+                "Aborted keyboard input: foreground window changed mid-step (expected hwnd={pinned}, got hwnd={fg_hwnd})"
             ));
         }
     } else {
@@ -1026,12 +1152,16 @@ fn verify_text_injection_target(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_step(
     state: &AppState,
     step: &ActionStep,
     verified_launch_path: Option<&PathBuf>,
     batch_focused_hwnd: &mut Option<u64>,
     auth_epoch: u64,
+    batch_target_process: Option<&str>,
+    batch_target_app: Option<&str>,
+    has_valid_approval: bool,
 ) -> Result<Option<String>, String> {
     check_auth_epoch(state, auth_epoch)?;
     match step {
@@ -1165,38 +1295,26 @@ async fn execute_single_step(
             target_app,
             target_process,
         } => {
+            let eff_proc = target_process.as_deref().or(batch_target_process);
+            let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_text_injection_target(
-                state,
-                target_app.as_deref(),
-                target_process.as_deref(),
-                &mut expected_hwnd,
-            )?;
+            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
             let chars: Vec<char> = text.chars().collect();
             for chunk in chars.chunks(16) {
                 if state.safety.is_stopped() {
                     return Err("Interrupted by emergency stop".to_string());
                 }
                 check_auth_epoch(state, auth_epoch)?;
-                verify_text_injection_target(
-                    state,
-                    target_app.as_deref(),
-                    target_process.as_deref(),
-                    &mut expected_hwnd,
-                )?;
+                verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
                 let s: String = chunk.iter().collect();
                 state.input.type_text(&s)?;
             }
             if *enter && !state.safety.is_stopped() {
                 check_auth_epoch(state, auth_epoch)?;
-                verify_text_injection_target(
-                    state,
-                    target_app.as_deref(),
-                    target_process.as_deref(),
-                    &mut expected_hwnd,
-                )?;
+                verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
                 state.input.press_combo("enter")?;
             }
+            *batch_focused_hwnd = expected_hwnd;
             Ok(None)
         }
         ActionStep::Paste {
@@ -1206,13 +1324,10 @@ async fn execute_single_step(
             target_app,
             target_process,
         } => {
+            let eff_proc = target_process.as_deref().or(batch_target_process);
+            let eff_app = target_app.as_deref().or(batch_target_app);
             let mut expected_hwnd = *batch_focused_hwnd;
-            verify_text_injection_target(
-                state,
-                target_app.as_deref(),
-                target_process.as_deref(),
-                &mut expected_hwnd,
-            )?;
+            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
             let prev = if *restore_clipboard {
                 state.input.get_clipboard_text().ok()
             } else {
@@ -1220,38 +1335,58 @@ async fn execute_single_step(
             };
             state.input.set_clipboard_text(text)?;
             interruptible_sleep(state, 6).await?;
-            verify_text_injection_target(
-                state,
-                target_app.as_deref(),
-                target_process.as_deref(),
-                &mut expected_hwnd,
-            )?;
+            check_auth_epoch(state, auth_epoch)?;
+            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
             state.input.press_combo("ctrl+v")?;
             if *enter {
                 interruptible_sleep(state, 6).await?;
-                verify_text_injection_target(
-                    state,
-                    target_app.as_deref(),
-                    target_process.as_deref(),
-                    &mut expected_hwnd,
-                )?;
+                check_auth_epoch(state, auth_epoch)?;
+                verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
                 state.input.press_combo("enter")?;
             }
             if let Some(old) = prev {
                 let _ = interruptible_sleep(state, 20).await;
                 let _ = state.input.set_clipboard_text(&old);
             }
+            *batch_focused_hwnd = expected_hwnd;
             Ok(None)
         }
-        ActionStep::Press { combo } => {
+        ActionStep::Press {
+            combo,
+            target_app,
+            target_process,
+        } => {
+            let eff_proc = target_process.as_deref().or(batch_target_process);
+            let eff_app = target_app.as_deref().or(batch_target_app);
+            let mut expected_hwnd = *batch_focused_hwnd;
+            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            *batch_focused_hwnd = expected_hwnd;
             state.input.press_combo(combo)?;
             Ok(None)
         }
-        ActionStep::KeyDown { key } => {
+        ActionStep::KeyDown {
+            key,
+            target_app,
+            target_process,
+        } => {
+            let eff_proc = target_process.as_deref().or(batch_target_process);
+            let eff_app = target_app.as_deref().or(batch_target_app);
+            let mut expected_hwnd = *batch_focused_hwnd;
+            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            *batch_focused_hwnd = expected_hwnd;
             state.input.key_event(key, true)?;
             Ok(None)
         }
-        ActionStep::KeyUp { key } => {
+        ActionStep::KeyUp {
+            key,
+            target_app,
+            target_process,
+        } => {
+            let eff_proc = target_process.as_deref().or(batch_target_process);
+            let eff_app = target_app.as_deref().or(batch_target_app);
+            let mut expected_hwnd = *batch_focused_hwnd;
+            verify_input_target(state, eff_app, eff_proc, &mut expected_hwnd, has_valid_approval)?;
+            *batch_focused_hwnd = expected_hwnd;
             state.input.key_event(key, false)?;
             Ok(None)
         }
@@ -1481,17 +1616,34 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                     }),
                 )
             }
-            ActionStep::Press { combo } => {
+            ActionStep::Press {
+                combo,
+                target_app,
+                target_process,
+            } => {
                 let destructive = SafetyGuard::is_destructive_combo(combo)
-                    || SafetyGuard::is_destructive_with_held(&held_keys, combo);
+                    || SafetyGuard::is_destructive_with_held(&held_keys, combo)
+                    || SafetyGuard::is_system_shell_combo(combo)
+                    || SafetyGuard::is_system_shell_with_held(&held_keys, combo);
                 (
                     destructive,
                     format!("press combo={combo:?}"),
-                    serde_json::json!({ "combo": combo, "held_keys": held_keys, "destructive": destructive }),
+                    serde_json::json!({
+                        "combo": combo,
+                        "held_keys": held_keys,
+                        "destructive": destructive,
+                        "target_app": target_app,
+                        "target_process": target_process
+                    }),
                 )
             }
-            ActionStep::KeyDown { key } => {
-                let destructive = SafetyGuard::is_destructive_with_held(&held_keys, key);
+            ActionStep::KeyDown {
+                key,
+                target_app,
+                target_process,
+            } => {
+                let destructive = SafetyGuard::is_destructive_with_held(&held_keys, key)
+                    || SafetyGuard::is_system_shell_with_held(&held_keys, key);
                 let ck = SafetyGuard::canonical_key(key);
                 if !held_keys.contains(&ck) {
                     held_keys.push(ck);
@@ -1499,16 +1651,29 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                 (
                     destructive,
                     format!("key_down key={key:?}"),
-                    serde_json::json!({ "key": key, "destructive": destructive }),
+                    serde_json::json!({
+                        "key": key,
+                        "destructive": destructive,
+                        "target_app": target_app,
+                        "target_process": target_process
+                    }),
                 )
             }
-            ActionStep::KeyUp { key } => {
+            ActionStep::KeyUp {
+                key,
+                target_app,
+                target_process,
+            } => {
                 let ck = SafetyGuard::canonical_key(key);
                 held_keys.retain(|k| k != &ck);
                 (
                     false,
                     format!("key_up key={key:?}"),
-                    serde_json::json!({ "key": key }),
+                    serde_json::json!({
+                        "key": key,
+                        "target_app": target_app,
+                        "target_process": target_process
+                    }),
                 )
             }
             ActionStep::WaitMotion { timeout_ms } => (
@@ -1921,6 +2086,8 @@ pub(crate) mod tests {
             settle_quiet_ms: 60,
             return_observation: false,
             idempotency_key: Some("intent-fail-key".into()),
+            target_process: None,
+            target_app: None,
         };
         let err1 = act_internal(&state, req_fail_intent, Role::Operator)
             .await
@@ -1950,6 +2117,8 @@ pub(crate) mod tests {
             settle_quiet_ms: 60,
             return_observation: false,
             idempotency_key: Some("crash-key-1".into()),
+            target_process: None,
+            target_app: None,
         };
         let err2 = act_internal(&state2, req_crash.clone(), Role::Admin)
             .await
@@ -2137,6 +2306,9 @@ pub(crate) mod tests {
             None,
             &mut pinned,
             cur_epoch,
+            None,
+            None,
+            false,
         )
         .await;
         assert!(err_type.unwrap_err().contains("privacy-protected"));
@@ -2152,6 +2324,9 @@ pub(crate) mod tests {
             None,
             &mut pinned,
             cur_epoch,
+            None,
+            None,
+            false,
         )
         .await;
         assert!(err_paste.unwrap_err().contains("privacy-protected"));
@@ -2172,6 +2347,9 @@ pub(crate) mod tests {
             None,
             &mut pinned2,
             cur_epoch,
+            None,
+            None,
+            false,
         )
         .await;
         assert!(err_proc.unwrap_err().contains("target_process"));
@@ -2190,6 +2368,9 @@ pub(crate) mod tests {
             None,
             &mut pinned3,
             cur_epoch,
+            None,
+            None,
+            false,
         )
         .await;
         assert!(ok_type.is_ok());
@@ -2216,6 +2397,9 @@ pub(crate) mod tests {
             None,
             &mut pinned4,
             cur_epoch,
+            None,
+            None,
+            false,
         )
         .await;
         assert!(err_switch.is_err());
@@ -2235,10 +2419,84 @@ pub(crate) mod tests {
             None,
             &mut pinned5,
             cur_epoch + 99,
+            None,
+            None,
+            false,
         )
         .await;
         assert_eq!(err_epoch.unwrap_err(), "session_epoch_changed");
         assert!(typed.lock().is_empty());
+
+        // 6. H4: Press without target_process is rejected at validation time (400).
+        let req_untargeted = ActBatchRequest {
+            steps: vec![ActionStep::Press {
+                combo: "enter".into(),
+                target_app: None,
+                target_process: None,
+            }],
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: None,
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("h4-untargeted".into()),
+            target_process: None,
+            target_app: None,
+        };
+        assert!(matches!(
+            validate_batch_steps(&state, &req_untargeted, Role::Operator),
+            Err(ActValidationError::BadRequest(_))
+        ));
+
+        // 7. H4: System shell combos (Win+R, Alt+Tab, Alt+F4) require approval.
+        for combo in ["win+r", "alt+tab", "alt+f4", "ctrl+shift+escape", "alt+space"] {
+            let req_shell = ActBatchRequest {
+                steps: vec![ActionStep::Press {
+                    combo: combo.into(),
+                    target_app: None,
+                    target_process: Some("notepad.exe".into()),
+                }],
+                verify_change: false,
+                allow_destructive: false,
+                approval_token: None,
+                settle_after: false,
+                settle_quiet_ms: 60,
+                return_observation: false,
+                idempotency_key: Some(format!("h4-shell-{combo}")),
+                target_process: None,
+                target_app: None,
+            };
+            assert!(
+                matches!(
+                    validate_batch_steps(&state, &req_shell, Role::Operator),
+                    Err(ActValidationError::Forbidden(_))
+                ),
+                "expected shell combo {combo} to require approval"
+            );
+        }
+
+        // 8. H4: Sensitive terminal target requires approval even for Admin.
+        let req_term = ActBatchRequest {
+            steps: vec![ActionStep::Press {
+                combo: "enter".into(),
+                target_app: None,
+                target_process: Some("powershell.exe".into()),
+            }],
+            verify_change: false,
+            allow_destructive: false,
+            approval_token: None,
+            settle_after: false,
+            settle_quiet_ms: 60,
+            return_observation: false,
+            idempotency_key: Some("h4-term".into()),
+            target_process: None,
+            target_app: None,
+        };
+        assert!(matches!(
+            validate_batch_steps(&state, &req_term, Role::Admin),
+            Err(ActValidationError::Forbidden(_) | ActValidationError::ServiceUnavailable(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

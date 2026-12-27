@@ -200,6 +200,15 @@ impl A11yBackend for WindowsA11y {
         Ok(ctx.out)
     }
 
+    fn is_process_elevated_above_self(&self, pid: u32) -> Result<bool, String> {
+        if pid == 0 {
+            return Err("Invalid PID 0".to_string());
+        }
+        let target_rid = query_process_integrity_rid(pid)?;
+        let self_rid = query_process_integrity_rid(std::process::id())?;
+        Ok(target_rid > self_rid)
+    }
+
     fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement> {
         let max_items = max_items.clamp(1, 100);
         let mut out = Vec::new();
@@ -457,5 +466,61 @@ fn query_process_name(pid: u32) -> String {
         } else {
             String::new()
         }
+    }
+}
+
+/// Queries the Windows Mandatory Integrity Level RID for `pid` (e.g. Medium=0x2000, High=0x3000).
+/// On `ERROR_ACCESS_DENIED` (higher-privilege/protected process), returns `u32::MAX` so callers
+/// refuse input injection fail-closed (H4).
+fn query_process_integrity_rid(pid: u32) -> Result<u32, String> {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    unsafe {
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.into() => return Ok(u32::MAX),
+            Err(e) => return Err(format!("OpenProcess({pid}) failed: {e}")),
+        };
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if let Err(e) = OpenProcessToken(handle, TOKEN_QUERY, &mut token) {
+            let _ = CloseHandle(handle);
+            if e.code() == ERROR_ACCESS_DENIED.into() {
+                return Ok(u32::MAX);
+            }
+            return Err(format!("OpenProcessToken({pid}) failed: {e}"));
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            let _ = CloseHandle(handle);
+            return Err(format!("GetTokenInformation size query failed for pid {pid}"));
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        let _ = CloseHandle(handle);
+        if let Err(e) = ok {
+            return Err(format!("GetTokenInformation({pid}) failed: {e}"));
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid) as u32;
+        if count == 0 {
+            return Err(format!("Integrity SID has 0 sub-authorities for pid {pid}"));
+        }
+        let rid = *GetSidSubAuthority(sid, count - 1);
+        Ok(rid)
     }
 }

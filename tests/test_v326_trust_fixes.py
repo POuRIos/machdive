@@ -326,5 +326,20 @@ class TestH3IdempotencyAndRetry(unittest.TestCase):
             self.assertIn("idempotency_key", params["properties"], f"{name} missing idempotency_key")
 
 
+class TestH4KeyboardTargetGate(unittest.TestCase):
+    """H4: All keyboard ops require target_process in provider schemas."""
+
+    def test_provider_common_requires_target_process_for_all_keyboard_ops(self) -> None:
+        bridges_dir = str(REPO_ROOT / "bridges")
+        if bridges_dir not in sys.path:
+            sys.path.insert(0, bridges_dir)
+        import provider_common
+
+        for op in ("type", "paste", "press", "key_down", "key_up"):
+            spec = provider_common.ACTION_STEP_SCHEMAS[op]
+            self.assertIn("target_process", spec["required"], f"{op} must require target_process")
+            self.assertIn("target_process", spec["props"], f"{op} must declare target_process")
+
+
 if __name__ == "__main__":
     unittest.main()

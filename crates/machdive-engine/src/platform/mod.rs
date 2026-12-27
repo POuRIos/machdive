@@ -146,6 +146,11 @@ pub trait A11yBackend: Send + Sync {
     fn try_list_windows(&self) -> Result<Vec<WindowInfo>, String> {
         Ok(self.list_windows())
     }
+    /// Returns `Ok(true)` if `pid` runs at a higher OS integrity level than MachDive (H4).
+    /// Returns `Err` if integrity cannot be determined (callers must fail closed).
+    fn is_process_elevated_above_self(&self, _pid: u32) -> Result<bool, String> {
+        Ok(false)
+    }
     fn list_elements(&self, app_filter: Option<&str>, max_items: usize) -> Vec<UiElement>;
     fn focus_window(&self, app: &str) -> Result<(), String>;
     fn minimize_window(&self, app: &str) -> Result<(), String>;

@@ -896,6 +896,8 @@ pub async fn interact_internal(
                     settle_quiet_ms: 80,
                     return_observation: false,
                     idempotency_key: req.idempotency_key.clone(),
+                    target_process: None,
+                    target_app: None,
                 };
                 let _lease = if act_requires_capture(&batch) {
                     Some(

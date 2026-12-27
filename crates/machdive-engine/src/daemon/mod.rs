@@ -135,6 +135,8 @@ pub struct DaemonConfig {
     pub require_physical_approval: bool,
     pub audit_signing_key_path: Option<PathBuf>,
     pub allow_no_ipc: bool,
+    pub allow_untargeted_input: bool,
+    pub allow_terminal_input: bool,
 }
 
 impl Default for DaemonConfig {
@@ -162,6 +164,8 @@ impl Default for DaemonConfig {
             require_physical_approval: false,
             audit_signing_key_path: None,
             allow_no_ipc: false,
+            allow_untargeted_input: false,
+            allow_terminal_input: false,
         }
     }
 }
@@ -334,6 +338,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         input.hardware_hooks_error(),
     );
     safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
+    safety.set_allow_untargeted_input(cfg.allow_untargeted_input);
+    safety.set_allow_terminal_input(cfg.allow_terminal_input);
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
     let audit_signing_key = match cfg.audit_signing_key_path.as_ref() {
@@ -353,6 +359,22 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     };
     let init_sink = audit.sink_status();
     safety.set_audit_sink_health(init_sink.degraded, init_sink.write_errors);
+    if cfg.allow_untargeted_input {
+        audit.record(
+            machdive_core::audit::AuditCategory::Safety,
+            "system",
+            "allow_untargeted_input_enabled",
+            "Daemon started with --allow-untargeted-input (dev override)",
+        );
+    }
+    if cfg.allow_terminal_input {
+        audit.record(
+            machdive_core::audit::AuditCategory::Safety,
+            "system",
+            "allow_terminal_input_enabled",
+            "Daemon started with --allow-terminal-input (dev override)",
+        );
+    }
     let idempotency_path = session::machdive_home_dir().join(format!("idempotency-{}.jsonl", cfg.port));
     let idempotency = Arc::new(machdive_core::idempotency::IdempotencyStore::with_persistence(
         machdive_core::idempotency::MAX_IDEMPOTENCY_ENTRIES,

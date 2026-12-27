@@ -103,6 +103,7 @@ COMMANDS:
                     --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path> --strict-audit
                     --print-admin-token --clip-retention-secs 3600
                     --allow-arbitrary-clip-paths --allow-no-ipc
+                    --allow-untargeted-input --allow-terminal-input
                     --approval-pubkey <hex-or-file> --require-physical-approval
                     --audit-signing-key <seed-key-file>
   mcp      Run stdio MCP JSON-RPC 2.0 server (12 tools, lazy capture + auto-idle stop)
@@ -477,6 +478,8 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
             Ok("1") | Ok("true") | Ok("TRUE")
         );
     let allow_no_ipc = has_flag(args, "--allow-no-ipc");
+    let allow_untargeted_input = has_flag(args, "--allow-untargeted-input");
+    let allow_terminal_input = has_flag(args, "--allow-terminal-input");
     let audit_signing_key_path = get_arg(args, "--audit-signing-key").map(std::path::PathBuf::from);
 
     run_daemon(DaemonConfig {
@@ -502,6 +505,8 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         require_physical_approval,
         audit_signing_key_path,
         allow_no_ipc,
+        allow_untargeted_input,
+        allow_terminal_input,
     })
     .await
 }
@@ -1202,6 +1207,8 @@ async fn cmd_act_client(args: &[String]) -> Result<(), String> {
             settle_quiet_ms: 80,
             return_observation: false,
             idempotency_key: None,
+            target_process: None,
+            target_app: None,
         }
     } else {
         serde_json::from_str(&raw).map_err(|e| e.to_string())?

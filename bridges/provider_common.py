@@ -101,7 +101,7 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "scroll": {"required": ["x", "y", "delta"], "props": {"x": ("int", COORD_MIN, COORD_MAX), "y": ("int", COORD_MIN, COORD_MAX), "delta": ("int", -120, 120)}},
     "type": {
-        "required": ["text"],
+        "required": ["text", "target_process"],
         "props": {
             "text": ("str", 0, MAX_STRING_LEN),
             "enter": ("bool",),
@@ -110,7 +110,7 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
         },
     },
     "paste": {
-        "required": ["text"],
+        "required": ["text", "target_process"],
         "props": {
             "text": ("str", 0, MAX_PASTE_LEN),
             "enter": ("bool",),
@@ -119,9 +119,30 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "target_process": ("str", 1, 256),
         },
     },
-    "press": {"required": ["combo"], "props": {"combo": ("str", 1, 128)}},
-    "key_down": {"required": ["key"], "props": {"key": ("str", 1, 64)}},
-    "key_up": {"required": ["key"], "props": {"key": ("str", 1, 64)}},
+    "press": {
+        "required": ["combo", "target_process"],
+        "props": {
+            "combo": ("str", 1, 128),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
+    "key_down": {
+        "required": ["key", "target_process"],
+        "props": {
+            "key": ("str", 1, 64),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
+    "key_up": {
+        "required": ["key", "target_process"],
+        "props": {
+            "key": ("str", 1, 64),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
     "wait_motion": {"required": [], "props": {"timeout_ms": ("int", 50, 30000)}},
     "wait_settle": {"required": [], "props": {"quiet_ms": ("int", 10, 10000), "timeout_ms": ("int", 50, 30000)}},
     "wait_region_change": {"required": ["region"], "props": {"region": ("rect",), "timeout_ms": ("int", 50, 30000)}},
