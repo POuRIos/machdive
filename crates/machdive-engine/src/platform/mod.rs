@@ -166,6 +166,8 @@ pub trait HudBackend: Send + Sync {
     fn is_enabled(&self) -> bool;
     fn annotate(&self, rect: Rect, label: String, color: String, ttl_ms: u64);
     fn click_ripple(&self, x: i32, y: i32);
+    fn show_approval_prompt(&self, _summary: String, _ttl_ms: u64) {}
+    fn clear_approval_prompt(&self) {}
     fn clear(&self);
 }
 

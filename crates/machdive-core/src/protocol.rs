@@ -625,6 +625,8 @@ pub struct SafetyState {
     pub allow_untargeted_input: bool,
     #[serde(default)]
     pub allow_terminal_input: bool,
+    #[serde(default)]
+    pub physical_approval_mode: String,
 }
 
 /// Overall daemon status.

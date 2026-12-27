@@ -1159,25 +1159,30 @@ pub fn spawn_background_threads(
                         .set_audit_sink_health(sink.degraded, sink.write_errors);
                 }
 
-                // Physical hardware approval/deny hotkeys (Ctrl+Alt+Shift+Y / N).
+                // Physical hardware approval/deny hotkeys (Ctrl+Alt+Shift+Y / N) bound to displayed request (H5).
                 if let Some(ts) = st_safe.input.consume_hardware_approve() {
-                    st_safe.approvals.record_physical_approve(ts);
-                    st_safe.audit.record(
-                        AuditCategory::Approval,
-                        "hardware",
-                        "physical_approve_attested",
-                        "Physical Ctrl+Alt+Shift+Y latched (15s single-use window)",
-                    );
+                    if let Some((req_id, sum_hash)) =
+                        st_safe.approvals.record_physical_approve_for_displayed(ts)
+                    {
+                        st_safe.audit.record(
+                            AuditCategory::Approval,
+                            "hardware",
+                            "physical_approve_attested",
+                            format!(
+                                "Physical Ctrl+Alt+Shift+Y bound to request_id={req_id} displayed_summary_hash={sum_hash}"
+                            ),
+                        );
+                    }
                 }
                 if st_safe.input.consume_hardware_deny() {
-                    st_safe.approvals.clear_physical_approve();
-                    if let Some(req_id) = st_safe.approvals.deny_oldest_pending() {
+                    st_safe.hud.clear_approval_prompt();
+                    if let Some(req_id) = st_safe.approvals.deny_displayed_pending() {
                         st_safe.audit.record(
                             AuditCategory::Approval,
                             "hardware",
                             "physical_deny_triggered",
                             format!(
-                                "Denied pending approval request {req_id} via Ctrl+Alt+Shift+N"
+                                "Denied displayed approval request {req_id} via Ctrl+Alt+Shift+N"
                             ),
                         );
                     }

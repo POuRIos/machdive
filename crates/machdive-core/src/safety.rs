@@ -452,6 +452,7 @@ impl SafetyGuard {
             ipc_error: inner.ipc_error.clone(),
             allow_untargeted_input: self.allow_untargeted_input.load(Ordering::Acquire),
             allow_terminal_input: self.allow_terminal_input.load(Ordering::Acquire),
+            physical_approval_mode: String::new(),
         }
     }
 

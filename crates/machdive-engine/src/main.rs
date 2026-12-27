@@ -104,7 +104,7 @@ COMMANDS:
                     --print-admin-token --clip-retention-secs 3600
                     --allow-arbitrary-clip-paths --allow-no-ipc
                     --allow-untargeted-input --allow-terminal-input
-                    --approval-pubkey <hex-or-file> --require-physical-approval
+                    --approval-pubkey <hex-or-file> --require-physical-approval --no-physical-approval
                     --audit-signing-key <seed-key-file>
   mcp      Run stdio MCP JSON-RPC 2.0 server (12 tools, lazy capture + auto-idle stop)
            Options: --fps 60 --role operator --idle-stop-secs 20 --wgc-border hide|show
@@ -477,6 +477,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
             std::env::var("MACHDIVE_REQUIRE_PHYSICAL_APPROVAL").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         );
+    let no_physical_approval = has_flag(args, "--no-physical-approval");
     let allow_no_ipc = has_flag(args, "--allow-no-ipc");
     let allow_untargeted_input = has_flag(args, "--allow-untargeted-input");
     let allow_terminal_input = has_flag(args, "--allow-terminal-input");
@@ -503,6 +504,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         hide_wgc_border,
         approval_pubkey,
         require_physical_approval,
+        no_physical_approval,
         audit_signing_key_path,
         allow_no_ipc,
         allow_untargeted_input,

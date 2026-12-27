@@ -811,6 +811,7 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
                 .safety
                 .state_with_approvals(state.approvals.pending_count());
             s.require_physical_approval = state.approvals.requires_physical_approval();
+            s.physical_approval_mode = state.approvals.physical_approval_policy().as_str().to_string();
             s.approval_pubkey_configured = state.approvals.has_approval_verifier();
             s
         },
@@ -948,27 +949,110 @@ pub async fn handle_approval_request(
     let summary = summarize_approval_steps(&steps_preview);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let auth_epoch = state.tokens.token_epoch();
+    let ttl_secs = req.ttl_secs.unwrap_or(60).clamp(10, 300);
+    let policy = state.approvals.physical_approval_policy();
+    let batch_is_sensitive = req.steps.iter().any(|s| {
+        matches!(
+            s,
+            ActionStep::Type { .. }
+                | ActionStep::Paste { .. }
+                | ActionStep::Launch { .. }
+                | ActionStep::CloseWindow { .. }
+        ) || matches!(s, ActionStep::Press { combo, .. } if machdive_core::safety::SafetyGuard::is_destructive_combo(combo) || machdive_core::safety::SafetyGuard::is_system_shell_combo(combo))
+            || match s {
+                ActionStep::Type { target_process, .. }
+                | ActionStep::Paste { target_process, .. }
+                | ActionStep::Press { target_process, .. }
+                | ActionStep::KeyDown { target_process, .. }
+                | ActionStep::KeyUp { target_process, .. } => target_process
+                    .as_deref()
+                    .map(machdive_core::safety::SafetyGuard::is_sensitive_keyboard_target)
+                    .unwrap_or(false),
+                _ => false,
+            }
+    });
+    let requires_physical = match policy {
+        machdive_core::security::PhysicalApprovalPolicy::Always => true,
+        machdive_core::security::PhysicalApprovalPolicy::DisabledDev => false,
+        machdive_core::security::PhysicalApprovalPolicy::DefaultSensitive => batch_is_sensitive,
+    };
+    let redacted_hud_summary: String = steps_preview
+        .iter()
+        .take(4)
+        .map(|p| {
+            let proc_tag = p
+                .details
+                .get("target_process")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("@{s}"))
+                .unwrap_or_default();
+            if p.op == "type" || p.op == "paste" {
+                let len = p
+                    .details
+                    .get("text_len")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                format!("{}{}(len={len}, [REDACTED])", p.op, proc_tag)
+            } else {
+                format!("{}{}", p.op, proc_tag)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hud_label = format!(
+        "id={} {} fp={} role={} ttl={}s",
+        &req_id[..req_id.len().min(8)],
+        redacted_hud_summary,
+        &steps_hash[..12],
+        role.as_str(),
+        ttl_secs
+    );
+    let summary_hash = machdive_core::security::sha256_hex(
+        format!("{req_id}|{steps_hash}|{hud_label}|{}", role.as_str()).as_bytes(),
+    );
     match state.approvals.request_with_epoch(
         req_id.clone(),
         steps_hash.clone(),
         summary,
         req.reason,
         steps_preview,
-        req.ttl_secs.unwrap_or(60),
+        ttl_secs,
         auth_epoch,
     ) {
         Ok(view) => {
+            state
+                .approvals
+                .set_request_binding(&req_id, summary_hash.clone(), requires_physical);
+            if state.approvals.displayed_request_id().is_none() {
+                state.approvals.set_displayed_request(
+                    &req_id,
+                    &summary_hash,
+                    &steps_hash,
+                    now_epoch_ms().saturating_add(ttl_secs * 1000),
+                );
+                state
+                    .hud
+                    .show_approval_prompt(hud_label, ttl_secs * 1000);
+            }
             state.audit.record(
                 AuditCategory::Approval,
                 role.as_str(),
                 "requested",
                 format!(
-                    "id={req_id} steps={} hash={}",
+                    "id={req_id} steps={} hash={} physical_required={requires_physical} summary_hash={}",
                     view.step_count,
-                    &steps_hash[..12]
+                    &steps_hash[..12],
+                    &summary_hash[..12]
                 ),
             );
-            Json(json!({ "ok": true, "approval": view })).into_response()
+            Json(json!({
+                "ok": true,
+                "approval": view,
+                "requires_physical": requires_physical,
+                "displayed_summary_hash": summary_hash
+            }))
+            .into_response()
         }
         Err(e) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1026,6 +1110,7 @@ pub async fn handle_approval_decide(
     };
 
     let mut physical_confirmed = false;
+    let mut displayed_summary_hash = String::new();
     if req.approve {
         if let Err(e) = state.approvals.can_decide(&req.request_id, true) {
             let status = if e.contains("truncated") {
@@ -1037,16 +1122,34 @@ pub async fn handle_approval_decide(
             };
             return (status, Json(json!({ "ok": false, "error": e }))).into_response();
         }
-        if state.approvals.requires_physical_approval() {
-            if !state
-                .approvals
-                .consume_physical_approve(now_epoch_ms(), 15_000)
-            {
+        let (req_phys, sum_hash, st_hash) = state
+            .approvals
+            .approval_binding_info(&req.request_id)
+            .unwrap_or((true, String::new(), String::new()));
+        displayed_summary_hash = sum_hash.clone();
+        if req_phys {
+            if state.safety.is_hardware_hooks_degraded() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Physical approval blocked: hardware safety hooks are degraded"
+                    })),
+                )
+                    .into_response();
+            }
+            if !state.approvals.consume_physical_approve_bound(
+                &req.request_id,
+                &sum_hash,
+                &st_hash,
+                now_epoch_ms(),
+                15_000,
+            ) {
                 return (
                     StatusCode::PRECONDITION_REQUIRED,
                     Json(json!({
                         "ok": false,
-                        "error": "Physical confirmation required: press Ctrl+Alt+Shift+Y within 15 seconds before approving"
+                        "error": "Physical confirmation required: press Ctrl+Alt+Shift+Y for this displayed request within 15 seconds"
                     })),
                 )
                     .into_response();
@@ -1061,7 +1164,10 @@ pub async fn handle_approval_decide(
             AuditCategory::Approval,
             "admin",
             "approval_grant",
-            &format!("id={} physical={physical_confirmed}", req.request_id),
+            &format!(
+                "id={} physical={physical_confirmed} displayed_summary_hash={displayed_summary_hash}",
+                req.request_id
+            ),
         ) {
             Ok(rc) => rc,
             Err(resp) => return resp,
@@ -1107,7 +1213,11 @@ pub async fn handle_approval_decide(
                     ),
                 );
             }
-            Json(json!({ "ok": true, "decision": view })).into_response()
+            if state.approvals.displayed_request_id().as_deref() == Some(req.request_id.as_str()) {
+                state.approvals.clear_displayed_request();
+                state.hud.clear_approval_prompt();
+            }
+            Json(json!({ "ok": true, "decision": view, "displayed_summary_hash": displayed_summary_hash })).into_response()
         }
         Err(e) => {
             let _ = finalize_strict_tx_http(&state, receipt, false, &e);
@@ -2274,12 +2384,16 @@ pub async fn handle_safety(
     )
     .await
     {
-        Ok(safety) => Json(json!({
-            "ok": true,
-            "policy_epoch": state.safety.policy_epoch(),
-            "safety": safety
-        }))
-        .into_response(),
+        Ok(mut safety) => {
+            safety.require_physical_approval = state.approvals.requires_physical_approval();
+            safety.physical_approval_mode = state.approvals.physical_approval_policy().as_str().to_string();
+            Json(json!({
+                "ok": true,
+                "policy_epoch": state.safety.policy_epoch(),
+                "safety": safety
+            }))
+            .into_response()
+        }
         Err((status, msg)) => (
             status,
             Json(json!({

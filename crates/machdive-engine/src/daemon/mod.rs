@@ -133,6 +133,7 @@ pub struct DaemonConfig {
     pub hide_wgc_border: bool,
     pub approval_pubkey: Option<String>,
     pub require_physical_approval: bool,
+    pub no_physical_approval: bool,
     pub audit_signing_key_path: Option<PathBuf>,
     pub allow_no_ipc: bool,
     pub allow_untargeted_input: bool,
@@ -162,6 +163,7 @@ impl Default for DaemonConfig {
             hide_wgc_border: true,
             approval_pubkey: None,
             require_physical_approval: false,
+            no_physical_approval: false,
             audit_signing_key_path: None,
             allow_no_ipc: false,
             allow_untargeted_input: false,
@@ -403,7 +405,25 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         let verifier = machdive_core::crypto::Ed25519Verifier::from_hex_or_file(pubkey_spec)?;
         approvals.set_approval_verifier(Some(verifier));
     }
-    approvals.set_require_physical_approval(cfg.require_physical_approval);
+    if cfg.no_physical_approval {
+        approvals.set_physical_approval_policy(
+            machdive_core::security::PhysicalApprovalPolicy::DisabledDev,
+        );
+        audit.record(
+            machdive_core::audit::AuditCategory::Approval,
+            "system",
+            "physical_approval_disabled_dev",
+            "Daemon started with --no-physical-approval (dev opt-out)",
+        );
+    } else if cfg.require_physical_approval {
+        approvals.set_physical_approval_policy(
+            machdive_core::security::PhysicalApprovalPolicy::Always,
+        );
+    } else {
+        approvals.set_physical_approval_policy(
+            machdive_core::security::PhysicalApprovalPolicy::DefaultSensitive,
+        );
+    }
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
     let (voice_tx, _) = broadcast::channel(64);
 
