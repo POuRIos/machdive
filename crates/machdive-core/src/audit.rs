@@ -1,3 +1,4 @@
+use crate::crypto::{wal_record_hash, Ed25519Keypair, Ed25519Verifier};
 use crate::security::{
     is_forbidden_root_or_system_dir, is_reparse_or_symlink, restrict_owner_only,
     verify_owner_only_acl, verify_parent_dir_acl,
@@ -67,6 +68,12 @@ pub struct AuditEntry {
     /// True ONLY when this entry was durably flushed (`sync_data`) to the configured sink.
     #[serde(default)]
     pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_ed25519: Option<String>,
 }
 
 /// Unresolved write-ahead transaction discovered during startup crash recovery
@@ -109,11 +116,14 @@ pub struct AuditSinkStatus {
     pub write_errors: u64,
     pub last_error: Option<String>,
     pub unresolved_transactions: Vec<UnresolvedAuditTx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_pubkey_hex: Option<String>,
 }
 
 struct WalReconstruction {
     max_id: u64,
     max_tx_seq: u64,
+    last_hash: String,
     entries: VecDeque<AuditEntry>,
     unresolved: Vec<UnresolvedAuditTx>,
     recovered_idempotency: Vec<(String, String, String, AuditTxPhase)>,
@@ -124,6 +134,8 @@ struct WalReconstruction {
 struct AuditInner {
     next_id: u64,
     next_tx_seq: u64,
+    last_hash: String,
+    signing_key: Option<Ed25519Keypair>,
     capacity: usize,
     entries: VecDeque<AuditEntry>,
     file_path: Option<PathBuf>,
@@ -137,6 +149,32 @@ struct AuditInner {
     unresolved_transactions: Vec<UnresolvedAuditTx>,
     recovered_idempotency: Vec<(String, String, String, AuditTxPhase)>,
     fault_mode: AuditFaultMode,
+}
+
+fn genesis_wal_hash() -> String {
+    "0".repeat(64)
+}
+
+fn canonical_entry_payload(entry: &AuditEntry) -> String {
+    serde_json::json!({
+        "id": entry.id,
+        "timestamp_ms": entry.timestamp_ms,
+        "category": entry.category,
+        "role": entry.role,
+        "outcome": entry.outcome,
+        "detail": entry.detail,
+        "tx_id": entry.tx_id,
+        "tx_phase": entry.tx_phase,
+    })
+    .to_string()
+}
+
+fn seal_entry_chain(entry: &mut AuditEntry, last_hash: &str, signing_key: Option<&Ed25519Keypair>) {
+    let payload = canonical_entry_payload(entry);
+    let rec_hash = wal_record_hash(last_hash, &payload);
+    entry.prev_hash = Some(last_hash.to_string());
+    entry.sig_ed25519 = signing_key.map(|kp| kp.sign_hex(rec_hash.as_bytes()));
+    entry.record_hash = Some(rec_hash);
 }
 
 fn is_degraded_locked(inner: &AuditInner) -> bool {
@@ -290,6 +328,7 @@ fn reconstruct_wal_state(
     let mut entries: VecDeque<AuditEntry> = VecDeque::with_capacity(capacity.min(512));
     let mut max_id = 0u64;
     let mut max_tx_seq = 0u64;
+    let mut last_hash = genesis_wal_hash();
     let mut corrupt_records = 0u64;
     let mut last_corrupt_error: Option<String> = None;
 
@@ -301,6 +340,11 @@ fn reconstruct_wal_state(
         match serde_json::from_str::<AuditEntry>(trimmed) {
             Ok(entry) => {
                 max_id = max_id.max(entry.id);
+                if let Some(ref rh) = entry.record_hash {
+                    if rh.len() == 64 {
+                        last_hash = rh.clone();
+                    }
+                }
                 if let Some(ref tx_id) = entry.tx_id {
                     if let Some(seq) = extract_tx_seq(tx_id) {
                         max_tx_seq = max_tx_seq.max(seq);
@@ -366,6 +410,7 @@ fn reconstruct_wal_state(
     Ok(WalReconstruction {
         max_id,
         max_tx_seq,
+        last_hash,
         entries,
         unresolved: open.into_values().collect(),
         recovered_idempotency,
@@ -439,6 +484,7 @@ impl AuditLog {
         let mut corrupt_records = 0u64;
         let mut next_id = 1u64;
         let mut next_tx_seq = 1u64;
+        let mut last_hash = genesis_wal_hash();
         let mut entries = VecDeque::with_capacity(cap.min(512));
         let mut recovered = Vec::new();
         let mut recovered_idempotency = Vec::new();
@@ -452,6 +498,7 @@ impl AuditLog {
                     Ok(recon) => {
                         next_id = recon.max_id.saturating_add(1);
                         next_tx_seq = recon.max_tx_seq.saturating_add(1);
+                        last_hash = recon.last_hash;
                         entries = recon.entries;
                         recovered = recon.unresolved;
                         recovered_idempotency = recon.recovered_idempotency;
@@ -477,6 +524,8 @@ impl AuditLog {
             inner: RwLock::new(AuditInner {
                 next_id,
                 next_tx_seq,
+                last_hash,
+                signing_key: None,
                 capacity: cap,
                 entries,
                 file_path,
@@ -503,10 +552,27 @@ impl AuditLog {
         Self::new_strict_with_fault(capacity, file_path, AuditFaultMode::None)
     }
 
+    pub fn new_strict_with_key(
+        capacity: usize,
+        file_path: PathBuf,
+        signing_key: Option<Ed25519Keypair>,
+    ) -> Result<Self, String> {
+        Self::new_strict_inner(capacity, file_path, AuditFaultMode::None, signing_key)
+    }
+
     pub fn new_strict_with_fault(
         capacity: usize,
         file_path: PathBuf,
         startup_fault: AuditFaultMode,
+    ) -> Result<Self, String> {
+        Self::new_strict_inner(capacity, file_path, startup_fault, None)
+    }
+
+    fn new_strict_inner(
+        capacity: usize,
+        file_path: PathBuf,
+        startup_fault: AuditFaultMode,
+        signing_key: Option<Ed25519Keypair>,
     ) -> Result<Self, String> {
         let cap = capacity.clamp(64, 4096);
         ensure_secure_sink_path(&file_path, true)?;
@@ -529,11 +595,14 @@ impl AuditLog {
         if let Some(ref msg) = last_error {
             eprintln!("[machdive] warning: strict audit WAL degraded at startup: {msg}");
         }
+        let kp = signing_key.unwrap_or_else(Ed25519Keypair::generate);
         Ok(Self {
             tx_lock: Mutex::new(()),
             inner: RwLock::new(AuditInner {
                 next_id: recon.max_id.saturating_add(1),
                 next_tx_seq: recon.max_tx_seq.saturating_add(1),
+                last_hash: recon.last_hash,
+                signing_key: Some(kp),
                 capacity: cap,
                 entries: recon.entries,
                 file_path: Some(file_path),
@@ -594,12 +663,19 @@ impl AuditLog {
             tx_id: None,
             tx_phase: None,
             persisted: false,
+            prev_hash: None,
+            record_hash: None,
+            sig_ed25519: None,
         };
+
+        {
+            let inner = self.inner.read();
+            seal_entry_chain(&mut entry, &inner.last_hash, inner.signing_key.as_ref());
+        }
 
         if let Some(path) = sink_path {
             entry.persisted = true;
-            // Only strict-audit writes run per-write ACL re-verification; non-strict routine
-            // events check symlink safety only to avoid spawning `icacls` inside async handlers.
+            // Strict-audit writes run native Win32 ACL re-verification (zero subprocess spawn).
             let res = append_durable_line(
                 &path,
                 &entry,
@@ -622,6 +698,11 @@ impl AuditLog {
         }
 
         let mut inner = self.inner.write();
+        if entry.persisted || !inner.sink_configured {
+            if let Some(ref rh) = entry.record_hash {
+                inner.last_hash = rh.clone();
+            }
+        }
         while inner.entries.len() >= inner.capacity {
             inner.entries.pop_front();
         }
@@ -674,7 +755,7 @@ impl AuditLog {
             )
         };
 
-        let entry = AuditEntry {
+        let mut entry = AuditEntry {
             id,
             timestamp_ms,
             category,
@@ -684,7 +765,14 @@ impl AuditLog {
             tx_id: Some(tx_id.clone()),
             tx_phase: Some(AuditTxPhase::Intent),
             persisted: true,
+            prev_hash: None,
+            record_hash: None,
+            sig_ed25519: None,
         };
+        {
+            let inner = self.inner.read();
+            seal_entry_chain(&mut entry, &inner.last_hash, inner.signing_key.as_ref());
+        }
 
         if let Err(err) = append_durable_line(
             &path,
@@ -710,6 +798,9 @@ impl AuditLog {
         }
 
         let mut inner = self.inner.write();
+        if let Some(ref rh) = entry.record_hash {
+            inner.last_hash = rh.clone();
+        }
         while inner.entries.len() >= inner.capacity {
             inner.entries.pop_front();
         }
@@ -765,7 +856,14 @@ impl AuditLog {
             tx_id: Some(receipt.tx_id.clone()),
             tx_phase: Some(phase),
             persisted: true,
+            prev_hash: None,
+            record_hash: None,
+            sig_ed25519: None,
         };
+        {
+            let inner = self.inner.read();
+            seal_entry_chain(&mut entry, &inner.last_hash, inner.signing_key.as_ref());
+        }
 
         if fault == AuditFaultMode::SimulateCrashAfterIntent {
             let mut inner = self.inner.write();
@@ -828,6 +926,9 @@ impl AuditLog {
         }
 
         let mut inner = self.inner.write();
+        if let Some(ref rh) = entry.record_hash {
+            inner.last_hash = rh.clone();
+        }
         while inner.entries.len() >= inner.capacity {
             inner.entries.pop_front();
         }
@@ -883,7 +984,7 @@ impl AuditLog {
             (id, p, cat, inner.fault_mode)
         };
 
-        let entry = AuditEntry {
+        let mut entry = AuditEntry {
             id,
             timestamp_ms,
             category: tx_cat,
@@ -893,7 +994,14 @@ impl AuditLog {
             tx_id: Some(tx_id.to_string()),
             tx_phase: Some(AuditTxPhase::Reconciled),
             persisted: true,
+            prev_hash: None,
+            record_hash: None,
+            sig_ed25519: None,
         };
+        {
+            let inner = self.inner.read();
+            seal_entry_chain(&mut entry, &inner.last_hash, inner.signing_key.as_ref());
+        }
 
         append_durable_line(
             &path,
@@ -912,6 +1020,9 @@ impl AuditLog {
         })?;
 
         let mut inner = self.inner.write();
+        if let Some(ref rh) = entry.record_hash {
+            inner.last_hash = rh.clone();
+        }
         inner.unresolved_transactions.retain(|u| u.tx_id != tx_id);
         if inner.unresolved_transactions.is_empty() && !inner.integrity_degraded {
             inner.io_fault = false;
@@ -936,7 +1047,78 @@ impl AuditLog {
             write_errors: inner.write_errors,
             last_error: inner.last_error.clone(),
             unresolved_transactions: inner.unresolved_transactions.clone(),
+            signing_pubkey_hex: inner.signing_key.as_ref().map(|k| k.public_key_hex()),
         }
+    }
+
+    /// Returns the Ed25519 public key (hex) used to sign strict-audit WAL records, if enabled.
+    pub fn signing_pubkey_hex(&self) -> Option<String> {
+        self.inner
+            .read()
+            .signing_key
+            .as_ref()
+            .map(|k| k.public_key_hex())
+    }
+
+    /// Verifies SHA-256 hash chain linkage and optional Ed25519 signatures across a WAL file.
+    pub fn verify_wal_chain(
+        path: &Path,
+        expected_pubkey_hex: Option<&str>,
+    ) -> Result<usize, String> {
+        let verifier = match expected_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(Ed25519Verifier::from_hex_or_file(spec)?),
+            None => None,
+        };
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read WAL {}: {e}", path.display()))?;
+        let mut expected_prev = genesis_wal_hash();
+        let mut verified = 0usize;
+
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: AuditEntry = serde_json::from_str(trimmed)
+                .map_err(|e| format!("WAL line {} is malformed JSON: {e}", line_idx + 1))?;
+            let prev = entry
+                .prev_hash
+                .as_deref()
+                .ok_or_else(|| format!("WAL line {} missing prev_hash", line_idx + 1))?;
+            let rec_hash = entry
+                .record_hash
+                .as_deref()
+                .ok_or_else(|| format!("WAL line {} missing record_hash", line_idx + 1))?;
+            if prev != expected_prev {
+                return Err(format!(
+                    "WAL hash chain broken at line {} (expected prev_hash {}, got {})",
+                    line_idx + 1,
+                    expected_prev,
+                    prev
+                ));
+            }
+            let recomputed = wal_record_hash(prev, &canonical_entry_payload(&entry));
+            if recomputed != rec_hash {
+                return Err(format!(
+                    "WAL record hash mismatch at line {} (content tampered)",
+                    line_idx + 1
+                ));
+            }
+            if let Some(ref v) = verifier {
+                let sig = entry.sig_ed25519.as_deref().ok_or_else(|| {
+                    format!("WAL line {} missing Ed25519 signature", line_idx + 1)
+                })?;
+                v.verify_hex(rec_hash.as_bytes(), sig).map_err(|e| {
+                    format!(
+                        "WAL line {} signature verification failed: {e}",
+                        line_idx + 1
+                    )
+                })?;
+            }
+            expected_prev = rec_hash.to_string();
+            verified += 1;
+        }
+        Ok(verified)
     }
 
     /// Returns `(role, idempotency_key, wal_tx_id, last_phase)` recovered from the WAL at startup.
@@ -1010,12 +1192,7 @@ mod tests {
     fn loosen_acl(path: &Path) {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("icacls")
-                .arg(path)
-                .args(["/grant", "*S-1-5-32-545:(R)"])
-                .creation_flags(0x0800_0000)
-                .output();
+            let _ = crate::security::test_grant_broad_read_acl(path);
         }
         #[cfg(unix)]
         {
@@ -1358,6 +1535,39 @@ mod tests {
         }
         assert_eq!(mutations.load(Ordering::SeqCst), 0);
         assert!(log.is_degraded());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_audit_hash_chain_and_ed25519_verification_detects_tampering() {
+        let dir = temp_audit_dir("chain_verify");
+        let path = dir.join("audit.jsonl");
+        let kp = Ed25519Keypair::generate();
+        let pub_hex = kp.public_key_hex();
+
+        let log = AuditLog::new_strict_with_key(64, path.clone(), Some(kp)).unwrap();
+        assert_eq!(log.signing_pubkey_hex().as_deref(), Some(pub_hex.as_str()));
+
+        let tx1 = log
+            .begin_transaction(AuditCategory::Session, "admin", "rotate", "step1")
+            .unwrap();
+        log.finalize_transaction(tx1, true, "rotated").unwrap();
+        log.record(AuditCategory::Safety, "hardware", "heartbeat", "ok");
+
+        let count = AuditLog::verify_wal_chain(&path, Some(&pub_hex)).unwrap();
+        assert_eq!(count, 3);
+
+        // Wrong public key must fail.
+        let wrong_pub = Ed25519Keypair::generate().public_key_hex();
+        assert!(AuditLog::verify_wal_chain(&path, Some(&wrong_pub)).is_err());
+
+        // 1-byte tamper in middle record must fail hash chain verification.
+        let raw = fs::read_to_string(&path).unwrap();
+        let tampered = raw.replace("rotated", "rotatxd");
+        write_raw_wal(&path, &tampered);
+        assert!(AuditLog::verify_wal_chain(&path, Some(&pub_hex)).is_err());
+        assert!(AuditLog::verify_wal_chain(&path, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

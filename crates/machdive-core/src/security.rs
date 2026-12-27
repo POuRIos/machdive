@@ -698,6 +698,10 @@ pub struct ApprovalStatusView {
     pub expires_in_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_token: Option<String>,
+    #[serde(default)]
+    pub physical_approved: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
 }
 
 struct ApprovalRecord {
@@ -709,18 +713,84 @@ struct ApprovalRecord {
     state: ApprovalState,
     expires_at: Instant,
     token: Option<Zeroizing<String>>,
+    physical_approved: bool,
+    signature_verified: bool,
 }
 
-/// Out-of-band single-use human approval store binding approvals to exact SHA-256 action hashes.
+/// Out-of-band single-use human approval store binding approvals to exact SHA-256 action hashes,
+/// with optional Ed25519 asymmetric public-key verification and physical hotkey attestation.
 pub struct ApprovalStore {
     inner: RwLock<HashMap<String, ApprovalRecord>>,
+    approval_verifier: RwLock<Option<crate::crypto::Ed25519Verifier>>,
+    require_physical_approval: std::sync::atomic::AtomicBool,
+    physical_approve_at_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ApprovalStore {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            approval_verifier: RwLock::new(None),
+            require_physical_approval: std::sync::atomic::AtomicBool::new(false),
+            physical_approve_at_ms: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn set_approval_verifier(&self, verifier: Option<crate::crypto::Ed25519Verifier>) {
+        *self.approval_verifier.write() = verifier;
+    }
+
+    pub fn has_approval_verifier(&self) -> bool {
+        self.approval_verifier.read().is_some()
+    }
+
+    pub fn set_require_physical_approval(&self, required: bool) {
+        self.require_physical_approval
+            .store(required, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn requires_physical_approval(&self) -> bool {
+        self.require_physical_approval
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records a genuine non-injected physical approval hotkey (`Ctrl+Alt+Shift+Y`) timestamp.
+    pub fn record_physical_approve(&self, now_ms: u64) {
+        self.physical_approve_at_ms
+            .store(now_ms, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn clear_physical_approve(&self) {
+        self.physical_approve_at_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Atomically consumes a physical approval attestation if it occurred within `max_age_ms`.
+    pub fn consume_physical_approve(&self, now_ms: u64, max_age_ms: u64) -> bool {
+        let ts = self
+            .physical_approve_at_ms
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if ts == 0 {
+            return false;
+        }
+        now_ms.saturating_sub(ts) <= max_age_ms
+    }
+
+    /// Denies the oldest pending approval request (triggered by physical `Ctrl+Alt+Shift+N`).
+    pub fn deny_oldest_pending(&self) -> Option<String> {
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        Self::prune(&mut map, now);
+        let target_id = map
+            .values()
+            .filter(|r| r.state == ApprovalState::Pending)
+            .min_by_key(|r| r.expires_at)
+            .map(|r| r.request_id.clone())?;
+        if let Some(rec) = map.get_mut(&target_id) {
+            rec.state = ApprovalState::Denied;
+            rec.token = None;
+        }
+        Some(target_id)
     }
 
     fn prune(map: &mut HashMap<String, ApprovalRecord>, now: Instant) {
@@ -752,6 +822,8 @@ impl ApprovalStore {
             state: ApprovalState::Pending,
             expires_at: now + Duration::from_secs(ttl),
             token: None,
+            physical_approved: false,
+            signature_verified: false,
         };
         let view = PendingApprovalView {
             request_id: rec.request_id.clone(),
@@ -801,6 +873,19 @@ impl ApprovalStore {
         approve: bool,
         new_token: String,
     ) -> Result<ApprovalStatusView, String> {
+        self.decide_verified(request_id, approve, new_token, "", None, false)
+    }
+
+    pub fn decide_verified(
+        &self,
+        request_id: &str,
+        approve: bool,
+        new_token: String,
+        session_id: &str,
+        signature_hex: Option<&str>,
+        physical_confirmed: bool,
+    ) -> Result<ApprovalStatusView, String> {
+        let verifier = self.approval_verifier.read().clone();
         let mut map = self.inner.write();
         let now = Instant::now();
         Self::prune(&mut map, now);
@@ -820,12 +905,37 @@ impl ApprovalStore {
             if has_truncated {
                 return Err("Cannot approve an action batch with a truncated preview".to_string());
             }
+            let sig_verified = if let Some(v) = verifier.as_ref() {
+                let sig = signature_hex
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "Ed25519 signature required: approval public key is configured".to_string()
+                    })?;
+                let msg = crate::crypto::approval_signing_message(
+                    session_id,
+                    request_id,
+                    &rec.steps_hash,
+                );
+                v.verify_hex(&msg, sig)
+                    .map_err(|e| format!("Approval Ed25519 signature rejected: {e}"))?;
+                true
+            } else if let Some(sig) = signature_hex.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = sig;
+                false
+            } else {
+                false
+            };
             rec.state = ApprovalState::Approved;
             rec.expires_at = now + Duration::from_secs(60);
             rec.token = Some(Zeroizing::new(new_token));
+            rec.physical_approved = physical_confirmed;
+            rec.signature_verified = sig_verified;
         } else {
             rec.state = ApprovalState::Denied;
             rec.token = None;
+            rec.physical_approved = physical_confirmed;
+            rec.signature_verified = false;
         }
         Ok(ApprovalStatusView {
             request_id: rec.request_id.clone(),
@@ -833,6 +943,8 @@ impl ApprovalStore {
             state: rec.state,
             expires_in_secs: rec.expires_at.saturating_duration_since(now).as_secs(),
             approval_token: rec.token.as_ref().map(|t| (**t).clone()),
+            physical_approved: rec.physical_approved,
+            signature_verified: rec.signature_verified,
         })
     }
 
@@ -851,6 +963,8 @@ impl ApprovalStore {
             } else {
                 None
             },
+            physical_approved: rec.physical_approved,
+            signature_verified: rec.signature_verified,
         })
     }
 
@@ -1032,43 +1146,275 @@ pub fn validate_origin_header(origin: Option<&str>, port: u16) -> bool {
 }
 
 #[cfg(windows)]
-fn current_windows_identity() -> Result<(String, String), String> {
-    use std::os::windows::process::CommandExt;
+mod win_acl {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::sync::OnceLock;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+        GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    static CACHED_ID: OnceLock<Result<(String, String), String>> = OnceLock::new();
-    CACHED_ID
-        .get_or_init(|| {
-            let who = std::process::Command::new("whoami")
-                .args(["/user", "/fo", "csv", "/nh"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("whoami failed: {e}"))?;
-            if !who.status.success() {
-                return Err("whoami returned non-zero status".to_string());
+    const INHERITED_ACE_FLAG: u8 = 0x10;
+    const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0x00;
+    const ACCESS_DENIED_ACE_TYPE_U8: u8 = 0x01;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
             }
-            let line = String::from_utf8_lossy(&who.stdout);
-            let mut parts = line.trim().splitn(2, ',');
-            let account = parts
-                .next()
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Could not parse current user account name".to_string())?;
-            let sid = parts
-                .next()
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .filter(|s| s.starts_with("S-1-"))
-                .ok_or_else(|| "Could not parse current user SID".to_string())?;
-            Ok((account, sid))
-        })
-        .clone()
+        }
+    }
+
+    struct LocalFreeGuard(HLOCAL);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_wide().collect();
+        w.push(0);
+        w
+    }
+
+    fn sid_to_string(sid: PSID) -> Result<String, String> {
+        let mut str_ptr = PWSTR::null();
+        unsafe {
+            ConvertSidToStringSidW(sid, &mut str_ptr)
+                .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
+        }
+        let _guard = LocalFreeGuard(HLOCAL(str_ptr.0 as *mut _));
+        let mut len = 0usize;
+        unsafe {
+            while *str_ptr.0.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(str_ptr.0, len);
+            Ok(String::from_utf16_lossy(slice))
+        }
+    }
+
+    pub fn current_sid() -> Result<String, String> {
+        static CACHED_SID: OnceLock<Result<String, String>> = OnceLock::new();
+        CACHED_SID
+            .get_or_init(|| unsafe {
+                let mut raw_token = HANDLE::default();
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)
+                    .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+                let _tok_guard = HandleGuard(raw_token);
+
+                let mut needed: u32 = 0;
+                let _ = GetTokenInformation(raw_token, TokenUser, None, 0, &mut needed);
+                if needed == 0 {
+                    return Err("GetTokenInformation returned 0 buffer size".to_string());
+                }
+                let mut buf = vec![0u8; needed as usize];
+                GetTokenInformation(
+                    raw_token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr() as *mut _),
+                    needed,
+                    &mut needed,
+                )
+                .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
+                let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let sid = sid_to_string(token_user.User.Sid)?;
+                if !sid.starts_with("S-1-") {
+                    return Err(format!("Unexpected Windows SID format: {sid}"));
+                }
+                Ok(sid)
+            })
+            .clone()
+    }
+
+    pub fn apply_sddl(path: &Path, sddl: &str, protect_dacl: bool) -> Result<(), String> {
+        let sddl_w = to_wide_null(OsStr::new(sddl));
+        let path_w = to_wide_null(path.as_os_str());
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| {
+                format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}")
+            })?;
+        }
+        let _sd_guard = LocalFreeGuard(HLOCAL(sd.0));
+
+        let mut dacl_present = windows::Win32::Foundation::BOOL(0);
+        let mut dacl_defaulted = windows::Win32::Foundation::BOOL(0);
+        let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+        unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorDacl failed: {e}"))?;
+        }
+        if !dacl_present.as_bool() || dacl_ptr.is_null() {
+            return Err("SDDL did not yield a valid DACL".to_string());
+        }
+
+        let sec_info = if protect_dacl {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION
+        };
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(path_w.as_ptr()),
+                SE_FILE_OBJECT,
+                sec_info,
+                None,
+                None,
+                Some(dacl_ptr),
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "SetNamedSecurityInfoW failed for {}: Win32 error {}",
+                path.display(),
+                status.0
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn verify_acl(path: &Path, allow_system_principals: bool) -> Result<(), String> {
+        let owner_sid = current_sid()?;
+        let path_w = to_wide_null(path.as_os_str());
+        let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(path_w.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl_ptr),
+                None,
+                &mut sd,
+            )
+        };
+        let _sd_guard = LocalFreeGuard(HLOCAL(sd.0));
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "GetNamedSecurityInfoW failed for {}: Win32 error {}",
+                path.display(),
+                status.0
+            ));
+        }
+        if dacl_ptr.is_null() {
+            return Err(format!("Insecure NULL DACL detected on {}", path.display()));
+        }
+
+        let mut size_info = ACL_SIZE_INFORMATION::default();
+        unsafe {
+            GetAclInformation(
+                dacl_ptr,
+                &mut size_info as *mut _ as *mut _,
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+            .map_err(|e| format!("GetAclInformation failed for {}: {e}", path.display()))?;
+        }
+
+        let mut saw_owner_ace = false;
+        for idx in 0..size_info.AceCount {
+            let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            unsafe {
+                GetAce(dacl_ptr, idx, &mut ace_ptr)
+                    .map_err(|e| format!("GetAce({idx}) failed for {}: {e}", path.display()))?;
+            }
+            if ace_ptr.is_null() {
+                return Err(format!("Null ACE pointer at index {idx}"));
+            }
+            let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            if !allow_system_principals && (header.AceFlags & INHERITED_ACE_FLAG) != 0 {
+                return Err(format!(
+                    "Unexpected inherited ACE on {} (index {idx})",
+                    path.display()
+                ));
+            }
+            let sid_ptr = match header.AceType {
+                ACCESS_ALLOWED_ACE_TYPE_U8 => unsafe {
+                    let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                    PSID(&ace.SidStart as *const u32 as *mut _)
+                },
+                ACCESS_DENIED_ACE_TYPE_U8 => unsafe {
+                    let ace = &*(ace_ptr as *const ACCESS_DENIED_ACE);
+                    PSID(&ace.SidStart as *const u32 as *mut _)
+                },
+                other => {
+                    return Err(format!("Unexpected ACE type {other} on {}", path.display()));
+                }
+            };
+            let sid = sid_to_string(sid_ptr)?;
+            if matches!(
+                sid.as_str(),
+                "S-1-1-0" | "S-1-5-32-545" | "S-1-5-11" | "S-1-5-4"
+            ) {
+                return Err(format!(
+                    "Forbidden broad ACL principal '{sid}' on {}",
+                    path.display()
+                ));
+            }
+            if sid.eq_ignore_ascii_case(&owner_sid) {
+                saw_owner_ace = true;
+            } else if allow_system_principals
+                && matches!(sid.as_str(), "S-1-5-18" | "S-1-5-32-544" | "S-1-3-4")
+            {
+                continue;
+            } else {
+                return Err(format!(
+                    "Unexpected non-owner ACL principal '{sid}' on {}",
+                    path.display()
+                ));
+            }
+        }
+        if !saw_owner_ace {
+            return Err(format!("No owner ACE verified on {}", path.display()));
+        }
+        Ok(())
+    }
 }
 
-/// Returns the current Windows user SID string (cached once per process).
+/// Returns the current Windows user SID string via native Win32 token APIs (cached once per process).
 #[cfg(windows)]
 pub fn current_windows_sid() -> Result<String, String> {
-    current_windows_identity().map(|(_, sid)| sid)
+    win_acl::current_sid()
+}
+
+/// Test helper: grants read access to `BUILTIN\Users` (`S-1-5-32-545`) via native Win32 Security APIs
+/// without spawning `icacls`.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn test_grant_broad_read_acl(path: &Path) -> Result<(), String> {
+    let sid = current_windows_sid()?;
+    let sddl = format!("D:P(A;;FA;;;{sid})(A;;FR;;;S-1-5-32-545)");
+    win_acl::apply_sddl(path, &sddl, true)
 }
 
 /// Returns true if `path` is a filesystem root (e.g. `C:\` or `/`) or a protected OS system directory
@@ -1123,44 +1469,14 @@ pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let (_account, sid) = current_windows_identity()?;
-        let grant = if is_dir {
-            format!("*{sid}:(OI)(CI)(F)")
+        let sid = current_windows_sid()?;
+        let sddl = if is_dir {
+            format!("D:P(A;OICI;FA;;;{sid})")
         } else {
-            format!("*{sid}:(F)")
+            format!("D:P(A;;FA;;;{sid})")
         };
-        let mut cmd = std::process::Command::new("icacls");
-        cmd.arg(path).arg("/inheritance:r");
-        // Explicitly remove common broad/built-in principals that may exist as non-inherited ACEs
-        // (e.g. NT AUTHORITY\SYSTEM or BUILTIN\Administrators on CI runners / shared temp roots).
-        for remove_sid in [
-            "S-1-1-0",      // Everyone
-            "S-1-5-11",     // Authenticated Users
-            "S-1-5-32-545", // BUILTIN\Users
-            "S-1-5-32-544", // BUILTIN\Administrators
-            "S-1-5-18",     // NT AUTHORITY\SYSTEM
-            "S-1-3-0",      // CREATOR OWNER
-            "S-1-3-4",      // OWNER RIGHTS
-        ] {
-            if !sid.eq_ignore_ascii_case(remove_sid) {
-                cmd.args(["/remove", &format!("*{remove_sid}")]);
-            }
-        }
-        let out = cmd
-            .args(["/grant:r", &grant])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("icacls failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "icacls failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(())
+        win_acl::apply_sddl(path, &sddl, true)?;
+        verify_acl_impl(path, false)
     }
     #[cfg(unix)]
     {
@@ -1200,114 +1516,7 @@ fn verify_acl_impl(path: &Path, allow_system_principals: bool) -> Result<(), Str
     #[cfg(windows)]
     {
         let _ = meta;
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let (account, sid) = current_windows_identity()?;
-        let account_lc = account.to_ascii_lowercase();
-        let short_name_lc = account
-            .rsplit('\\')
-            .next()
-            .unwrap_or(&account)
-            .to_ascii_lowercase();
-        let sid_lc = sid.to_ascii_lowercase();
-
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("icacls verify failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "icacls verify failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let path_prefix = path.to_string_lossy().to_ascii_lowercase();
-        let mut saw_owner_ace = false;
-
-        for raw_line in stdout.lines() {
-            let mut trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lc = trimmed.to_ascii_lowercase();
-            if lc.starts_with("successfully processed") {
-                continue;
-            }
-            if lc.starts_with(&path_prefix) {
-                trimmed = trimmed[path_prefix.len()..].trim();
-            }
-            if trimmed.is_empty() || !trimmed.contains(':') {
-                continue;
-            }
-            if !allow_system_principals && trimmed.contains("(I)") {
-                return Err(format!(
-                    "Unexpected inherited ACE on {}: {trimmed}",
-                    path.display()
-                ));
-            }
-            let principal = trimmed
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches('*')
-                .to_ascii_lowercase();
-
-            if matches!(
-                principal.as_str(),
-                "everyone"
-                    | "builtin\\users"
-                    | "users"
-                    | "nt authority\\authenticated users"
-                    | "authenticated users"
-                    | "nt authority\\interactive"
-                    | "interactive"
-                    | "s-1-1-0"
-                    | "s-1-5-32-545"
-                    | "s-1-5-11"
-                    | "s-1-5-4"
-            ) {
-                return Err(format!(
-                    "Forbidden broad ACL principal '{principal}' on {}",
-                    path.display()
-                ));
-            }
-
-            if principal == account_lc
-                || principal == sid_lc
-                || principal.ends_with(&format!("\\{short_name_lc}"))
-            {
-                saw_owner_ace = true;
-            } else if allow_system_principals
-                && matches!(
-                    principal.as_str(),
-                    "nt authority\\system"
-                        | "system"
-                        | "s-1-5-18"
-                        | "builtin\\administrators"
-                        | "administrators"
-                        | "s-1-5-32-544"
-                        | "owner rights"
-                        | "s-1-3-4"
-                )
-            {
-                continue;
-            } else {
-                return Err(format!(
-                    "Unexpected non-owner ACL principal '{principal}' on {}",
-                    path.display()
-                ));
-            }
-        }
-
-        if !saw_owner_ace {
-            return Err(format!("No owner ACE verified on {}", path.display()));
-        }
-        Ok(())
+        win_acl::verify_acl(path, allow_system_principals)
     }
     #[cfg(unix)]
     {
@@ -2042,5 +2251,102 @@ mod tests {
         assert!(store
             .authenticate_bearer(Some("Bearer op_a"), Role::Operator)
             .is_err());
+    }
+
+    #[test]
+    fn approval_ed25519_verification_and_physical_attestation() {
+        let kp = crate::crypto::Ed25519Keypair::generate();
+        let store = ApprovalStore::new();
+        store.set_approval_verifier(Some(kp.verifier()));
+        store.set_require_physical_approval(true);
+        assert!(store.has_approval_verifier());
+        assert!(store.requires_physical_approval());
+
+        let fp = sha256_hex(b"sensitive_batch");
+        store
+            .request(
+                "req_sig".to_string(),
+                fp.clone(),
+                "close window".to_string(),
+                "unit test".to_string(),
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        // Missing signature must fail closed.
+        assert!(store
+            .decide_verified("req_sig", true, "tok1".into(), "sid1", None, true)
+            .is_err());
+
+        // Wrong signing key must fail closed.
+        let other = crate::crypto::Ed25519Keypair::generate();
+        let msg = crate::crypto::approval_signing_message("sid1", "req_sig", &fp);
+        let bad_sig = other.sign_hex(&msg);
+        assert!(store
+            .decide_verified("req_sig", true, "tok1".into(), "sid1", Some(&bad_sig), true)
+            .is_err());
+
+        // Valid signature succeeds and records flags.
+        let good_sig = kp.sign_hex(&msg);
+        let approved = store
+            .decide_verified(
+                "req_sig",
+                true,
+                "tok_ok".into(),
+                "sid1",
+                Some(&good_sig),
+                true,
+            )
+            .unwrap();
+        assert_eq!(approved.state, ApprovalState::Approved);
+        assert!(approved.signature_verified);
+        assert!(approved.physical_approved);
+
+        // Physical approval attestation is single-use and expires after max_age_ms.
+        store.record_physical_approve(10_000);
+        assert!(!store.consume_physical_approve(30_000, 15_000));
+        store.record_physical_approve(10_000);
+        assert!(store.consume_physical_approve(12_000, 15_000));
+        assert!(!store.consume_physical_approve(12_100, 15_000));
+
+        // Physical deny cancels the oldest pending approval.
+        store
+            .request(
+                "req_deny".to_string(),
+                fp,
+                "deny me".to_string(),
+                "unit test".to_string(),
+                vec![],
+                60,
+            )
+            .unwrap();
+        assert_eq!(store.deny_oldest_pending().as_deref(), Some("req_deny"));
+        assert_eq!(
+            store.status("req_deny").unwrap().state,
+            ApprovalState::Denied
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_win32_acl_restrict_verify_and_detect_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_native_acl_{}_{}",
+            std::process::id(),
+            current_windows_sid().unwrap().len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret.bin");
+        std::fs::write(&file, b"secret").unwrap();
+
+        restrict_owner_only(&file, false).unwrap();
+        assert!(verify_owner_only_acl(&file).is_ok());
+
+        test_grant_broad_read_acl(&file).unwrap();
+        assert!(verify_owner_only_acl(&file).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

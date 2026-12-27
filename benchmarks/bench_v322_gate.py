@@ -77,14 +77,22 @@ def collect_manifest(
             "strict_schema_validation": True,
         },
         "workloads": {
-            "A_ttfa_bridge_ms": "Live daemon: transcription completion event -> first PCM16 output chunk delivered",
+            "A_ttfa_bridge_ms": "Local bridge-only: transcription completion event -> first PCM16 output queue chunk (excludes external LLM inference & network TTFA)",
             "B_tool_dispatch_start_ms": "Live daemon: tool-call event -> recv_loop yields to process next event",
             "C_tool_round_trip_ms": "Live daemon: voice_tool_call('machdive_observe', mode='delta_patch') round-trip",
             "D_observe_to_decision_ms": "Live daemon: cold uncached foveal observe (q=81) -> voice_tool_call('machdive_observe', delta_patch)",
             "E_e2e_request_to_action_ms": "Live daemon: cold uncached observe(foveal q=81) -> act([hud_clear]) end-to-end",
             "F_barge_in_stop_ms": "Live daemon: speech_started queued right behind live tool call -> output flush_output() called",
             "G_ws_stream_delivery": "Live daemon WS binary video stream under active cursor visual stimulus",
-            "H_sustained_load": "Concurrent WS video stream + voice bridge (audio + transcripts + ~11Hz live tools) + 4 foveal agent workers + 4ms call_soon_threadsafe loop lag probe + RSS + CPU",
+            "H_observe_throughput_per_sec": "4 concurrent foveal observe(q=78) workers (observe-only throughput, NOT full agent cycle)",
+            "H_real_agent_cycle_ms": "Dedicated closed-loop observe(delta_patch) -> decision inspect -> act([hud_clear]) paced <=6.7Hz under sustained load",
+            "H_sustained_load": "Concurrent WS video stream + voice bridge + 4 observe workers + 1 real observe->decide->act worker + 4ms loop lag probe + RSS + CPU",
+        },
+        "metric_definitions": {
+            "A_ttfa_bridge_ms": "local_bridge_dispatch_to_audio_queue_only_excludes_external_llm_and_network",
+            "H_observe_throughput_per_sec": "observe_only_4_worker_throughput_not_agent_cycle",
+            "H_real_agent_cycle_ms": "closed_loop_observe_decide_act_latency_ms",
+            "H_real_agent_cycles_per_sec": "closed_loop_observe_decide_act_throughput_paced_below_act_rate_limit",
         },
     }
 
@@ -204,7 +212,7 @@ def _run_suite_for_target(
     sustained_seconds: int,
 ) -> Dict[str, Any]:
     driver = r'''
-import asyncio, base64, concurrent.futures, ctypes, json, os, sys, threading, time
+import asyncio, base64, concurrent.futures, ctypes, json, os, subprocess, sys, threading, time
 from pathlib import Path
 
 cfg = json.loads(sys.argv[1])
@@ -224,14 +232,19 @@ st = obs.status()
 has_fake_sink = hasattr(provider_common, "FakeAudioOutSink")
 has_winmm_sink = hasattr(provider_common, "WinMMWaveOutSink")
 
-# Optional hardware WinMM barge-in smoke timing on Windows (supplementary evidence)
+# Optional hardware WinMM barge-in smoke timing on Windows (cold wake vs warm steady-state)
+winmm_cold_flush_ms = None
 winmm_flush_ms = []
 if os.name == "nt" and has_winmm_sink:
     try:
         sink_hw = provider_common.WinMMWaveOutSink()
         sink_hw.open(24000, 1)
+        if hasattr(sink_hw, "warmup"):
+            warm_init = sink_hw.warmup(3)
+            if warm_init:
+                winmm_cold_flush_ms = warm_init[0]
         pcm_hw = b"\x00\x00" * 1200
-        for _ in range(5):
+        for _ in range(10):
             sink_hw.write(pcm_hw)
             t0 = time.perf_counter()
             sink_hw.reset()
@@ -380,11 +393,21 @@ async def bench_sustained():
     age_ms_list = []
     loop_lags_ms = []
     errors = 0
+    error_breakdown = {"stream": 0, "voice": 0, "foveal": 0, "real_cycle": 0}
+    sample_errors = []
     cycles = 0
     dropped = 0
     peak_audio_q = 0
     stop_flag = asyncio.Event()
     cycles_lock = threading.Lock()
+
+    def _rec_err(kind, msg):
+        nonlocal errors
+        with cycles_lock:
+            errors += 1
+            error_breakdown[kind] = error_breakdown.get(kind, 0) + 1
+            if len(sample_errors) < 10:
+                sample_errors.append(f"{kind}: {str(msg)[:160]}")
 
     if has_fake_sink:
         sink = provider_common.FakeAudioOutSink()
@@ -408,7 +431,7 @@ async def bench_sustained():
                 await asyncio.to_thread(op.act, [{"op": "move", "x": x, "y": 400}], False, False, None, False, 90, False)
             except Exception:
                 pass
-            await asyncio.sleep(0.036)
+            await asyncio.sleep(0.048)
 
     async def stream_task():
         nonlocal frames, total_bytes, dropped, errors
@@ -430,8 +453,8 @@ async def bench_sustained():
                             age_ms_list.append(float(d["frame_age_ms"]))
                         if "dropped_frames" in d:
                             dropped = int(d["dropped_frames"])
-        except Exception:
-            errors += 1
+        except Exception as exc:
+            _rec_err("stream", exc)
 
     loop = asyncio.get_running_loop()
 
@@ -471,15 +494,14 @@ async def bench_sustained():
                 elif hasattr(audio_io, "output_chunks"):
                     peak_audio_q = max(peak_audio_q, len(audio_io.output_chunks))
                 i += 1
-            except Exception:
-                errors += 1
+            except Exception as exc:
+                _rec_err("voice", exc)
             await asyncio.sleep(0.015)
 
     def foveal_worker(worker_id: int):
-        nonlocal cycles, errors
+        nonlocal cycles
         c = MachDiveClient(port=port, fps=60, role="observer", token=cfg["obs_tok"], auto_start=False)
         local_ok = 0
-        local_err = 0
         try:
             while not stop_flag.is_set():
                 try:
@@ -487,19 +509,83 @@ async def bench_sustained():
                     if r.get("ok"):
                         local_ok += 1
                     else:
-                        local_err += 1
-                except Exception:
-                    local_err += 1
+                        _rec_err("foveal", r)
+                except Exception as exc:
+                    _rec_err("foveal", exc)
                 time.sleep(0.004)
         finally:
             c._close_conn()
             with cycles_lock:
                 cycles += local_ok
-                errors += local_err
+
+    real_cycle_script = r"""
+import json, sys, time
+cfg = json.loads(sys.argv[1])
+sys.path.insert(0, cfg["repo_dir"] + "/python")
+from machdive.client import MachDiveClient
+port = int(cfg["port"])
+c_obs = MachDiveClient(port=port, fps=60, role="observer", token=cfg["obs_tok"], auto_start=False)
+c_op = MachDiveClient(port=port, fps=60, role="operator", token=cfg["op_tok"], auto_start=False)
+end_t = time.perf_counter() + float(cfg["duration_s"])
+ok_count = 0
+ms_list = []
+errs = 0
+samples = []
+try:
+    while time.perf_counter() < end_t:
+        t0 = time.perf_counter()
+        try:
+            r = c_obs.observe(mode="delta_patch")
+            if r.get("ok") and r.get("frame_seq", 0) >= 0:
+                ar = c_op.act([{"op": "hud_clear"}], settle_after=False, return_observation=False)
+                if ar.get("ok"):
+                    ok_count += 1
+                    ms_list.append((time.perf_counter() - t0) * 1000.0)
+                else:
+                    errs += 1
+                    if len(samples) < 10:
+                        samples.append(f"real_cycle: {str(ar)[:160]}")
+            else:
+                errs += 1
+                if len(samples) < 10:
+                    samples.append(f"real_cycle: {str(r)[:160]}")
+        except Exception as exc:
+            errs += 1
+            if len(samples) < 10:
+                samples.append(f"real_cycle: {str(exc)[:160]}")
+        dt = time.perf_counter() - t0
+        if dt < 0.150:
+            time.sleep(0.150 - dt)
+finally:
+    c_obs._close_conn()
+    c_op._close_conn()
+print(json.dumps({
+    "real_agent_cycles": ok_count,
+    "real_agent_cycle_ms": ms_list,
+    "errors": errs,
+    "sample_errors": samples,
+}))
+"""
+
+    real_cycle_ms_list = []
+    real_cycle_count = 0
 
     t_s = time.perf_counter()
     lag_thread = threading.Thread(target=_lag_probe_thread, daemon=True)
     lag_thread.start()
+    rc_payload = json.dumps({
+        "repo_dir": cfg["repo_dir"],
+        "port": port,
+        "obs_tok": cfg["obs_tok"],
+        "op_tok": cfg["op_tok"],
+        "duration_s": sustained_s,
+    })
+    rc_proc = subprocess.Popen(
+        [sys.executable, "-c", real_cycle_script, rc_payload],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     futs = [ex.submit(foveal_worker, wid) for wid in range(4)]
     tasks = [
@@ -515,6 +601,29 @@ async def bench_sustained():
         for f in futs:
             f.result(timeout=5.0)
         ex.shutdown(wait=True)
+        try:
+            rc_out, rc_err = rc_proc.communicate(timeout=20.0)
+            if rc_proc.returncode == 0 and rc_out.strip():
+                rc_data = json.loads(rc_out.strip().splitlines()[-1])
+                real_cycle_count = int(rc_data.get("real_agent_cycles", 0))
+                real_cycle_ms_list = list(rc_data.get("real_agent_cycle_ms", []))
+                rc_errs = int(rc_data.get("errors", 0))
+                if rc_errs > 0:
+                    for se in rc_data.get("sample_errors", []):
+                        _rec_err("real_cycle", se)
+                    if rc_errs > len(rc_data.get("sample_errors", [])):
+                        with cycles_lock:
+                            extra = rc_errs - len(rc_data.get("sample_errors", []))
+                            errors += extra
+                            error_breakdown["real_cycle"] = error_breakdown.get("real_cycle", 0) + extra
+            else:
+                _rec_err("real_cycle", f"subprocess rc={rc_proc.returncode} err={rc_err[:120]}")
+        except Exception as exc:
+            try:
+                rc_proc.kill()
+            except Exception:
+                pass
+            _rec_err("real_cycle", f"subprocess wait failed: {exc}")
         if has_fake_sink:
             await bridge.dispatcher.close()
             await bridge.transcripts.flush_and_close()
@@ -534,7 +643,14 @@ async def bench_sustained():
         "dropped_frames": dropped,
         "agent_cycles": cycles,
         "agent_cycles_per_sec": round(cycles / elapsed, 3),
+        "observe_ops": cycles,
+        "observe_throughput_per_sec": round(cycles / elapsed, 3),
+        "real_agent_cycles": real_cycle_count,
+        "real_agent_cycles_per_sec": round(real_cycle_count / elapsed, 3),
+        "real_agent_cycle_ms": real_cycle_ms_list,
         "errors": errors,
+        "error_breakdown": error_breakdown,
+        "sample_errors": sample_errors,
         "peak_audio_queue_depth": peak_audio_q,
         "encode_ms": encode_ms_list,
         "frame_age_ms": age_ms_list,
@@ -552,6 +668,7 @@ print(json.dumps({
     "D_observe_to_decision_ms": d_obs_dec_ms,
     "E_e2e_request_to_action_ms": e_e2e_ms,
     "F_barge_in_stop_ms": f_barge_ms,
+    "winmm_cold_flush_ms": winmm_cold_flush_ms,
     "winmm_hardware_flush_ms": winmm_flush_ms,
     "G_H_sustained": sus,
 }))
@@ -594,6 +711,7 @@ print(json.dumps({
                 "G_stream_encode_ms": stats_summary(sus["encode_ms"]),
                 "G_frame_age_ms": stats_summary(sus["frame_age_ms"]),
                 "H_loop_lag_ms": stats_summary(sus["loop_lag_ms"]),
+                "H_real_agent_cycle_ms": stats_summary(sus.get("real_agent_cycle_ms", [])),
             },
             "sustained": {
                 "duration_s": sus["duration_s"],
@@ -603,8 +721,15 @@ print(json.dumps({
                 "dropped_frames": sus["dropped_frames"],
                 "agent_cycles": sus["agent_cycles"],
                 "agent_cycles_per_sec": sus["agent_cycles_per_sec"],
+                "observe_ops": sus.get("observe_ops", sus["agent_cycles"]),
+                "observe_throughput_per_sec": sus.get("observe_throughput_per_sec", sus["agent_cycles_per_sec"]),
+                "real_agent_cycles": sus.get("real_agent_cycles", 0),
+                "real_agent_cycles_per_sec": sus.get("real_agent_cycles_per_sec", 0.0),
                 "errors": sus["errors"],
+                "error_breakdown": sus.get("error_breakdown", {}),
+                "sample_errors": sus.get("sample_errors", []),
                 "peak_audio_queue_depth": sus.get("peak_audio_queue_depth", 0),
+                "winmm_cold_flush_ms": raw.get("winmm_cold_flush_ms"),
                 "winmm_hardware_flush_ms": raw.get("winmm_hardware_flush_ms", []),
                 "rss_before_mb": round(rss_before, 2),
                 "rss_after_mb": round(rss_after, 2),
@@ -710,20 +835,32 @@ def main() -> int:
 
     b_fps = float(base["sustained"]["streamed_fps"])
     c_fps = float(cand["sustained"]["streamed_fps"])
-    b_cyc = float(base["sustained"]["agent_cycles_per_sec"])
-    c_cyc = float(cand["sustained"]["agent_cycles_per_sec"])
+    b_cyc = float(base["sustained"].get("observe_throughput_per_sec", base["sustained"]["agent_cycles_per_sec"]))
+    c_cyc = float(cand["sustained"].get("observe_throughput_per_sec", cand["sustained"]["agent_cycles_per_sec"]))
     cyc_ratio = round(c_cyc / b_cyc, 2) if b_cyc > 0 else 0.0
+    b_real_ms = float(base["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0))
+    c_real_ms = float(cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0))
+    real_speedup = round(b_real_ms / c_real_ms, 2) if c_real_ms > 0 else 0.0
     comparison["G_streamed_fps"] = {
         "baseline": b_fps,
         "candidate": c_fps,
         "ratio_x": round(c_fps / b_fps, 2) if b_fps > 0 else 0.0,
     }
-    comparison["H_agent_cycles_per_sec"] = {
+    comparison["H_observe_throughput_per_sec"] = {
         "baseline": b_cyc,
         "candidate": c_cyc,
         "ratio_x": cyc_ratio,
         "meets_4x_gate": cyc_ratio >= 4.0,
     }
+    comparison["H_real_agent_cycle_ms"] = {
+        "baseline_p50_ms": b_real_ms,
+        "candidate_p50_ms": c_real_ms,
+        "candidate_p95_ms": cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p95", 0.0),
+        "candidate_p99_ms": cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p99", 0.0),
+        "speedup_x": real_speedup,
+        "meets_4x_gate": real_speedup >= 4.0,
+    }
+    comparison["H_agent_cycles_per_sec"] = comparison["H_observe_throughput_per_sec"]
 
     report = {
         "manifest": manifest,
@@ -766,15 +903,20 @@ def main() -> int:
         f"{'PASS' if lag_p99_speedup >= 4.0 else 'FAIL'} |"
     )
     md_lines.extend([
-        f"| `H_agent_cycles_per_sec` | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | - | {cyc_ratio:.2f}x | - | {'PASS' if cyc_ratio >= 4.0 else 'FAIL'} |",
+        f"| `H_observe_throughput_per_sec` (observe-only) | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | - | {cyc_ratio:.2f}x | - | {'PASS' if cyc_ratio >= 4.0 else 'FAIL'} |",
+        f"| `H_real_agent_cycle_ms` (observe->decide->act) | {b_real_ms:.3f} ms | {c_real_ms:.3f} ms | {comparison['H_real_agent_cycle_ms']['candidate_p95_ms']:.3f} ms | {comparison['H_real_agent_cycle_ms']['candidate_p99_ms']:.3f} ms | {real_speedup:.2f}x | - | {'PASS' if real_speedup >= 4.0 else 'FAIL'} |",
+        "",
+        "> Note: `A_ttfa_bridge_ms` measures **local bridge event-to-audio queue latency only** (excludes external LLM inference and network TTFA). `H_observe_throughput_per_sec` (4-worker observe-only) is strictly separated from `H_real_agent_cycle_ms` (closed-loop observe->decide->act).",
         "",
         "## Diagnostic & Sustained Load Summary",
         f"- **Streamed FPS (60 Hz VSync ceiling):** v{base_ver} `{b_fps:.2f}` -> v{cand_ver} `{c_fps:.2f}` (`{comparison['G_streamed_fps']['ratio_x']:.2f}x`)",
+        f"- **Real Agent Cycles (observe->decide->act):** v{base_ver} `{base['sustained'].get('real_agent_cycles', 0)}` -> v{cand_ver} `{cand['sustained'].get('real_agent_cycles', 0)}`",
         f"- **Loop Lag p50 (idle sub-200us probe):** v{base_ver} `{b_lag['p50']:.3f} ms` -> v{cand_ver} `{c_lag['p50']:.3f} ms` (`{lag_p50_speedup:.2f}x`)",
         f"- **Dropped Frames:** v{base_ver} `{base['sustained']['dropped_frames']}` -> v{cand_ver} `{cand['sustained']['dropped_frames']}`",
         f"- **Errors:** v{base_ver} `{base['sustained']['errors']}` -> v{cand_ver} `{cand['sustained']['errors']}`",
         f"- **Peak Audio Queue Depth:** v{base_ver} `{base['sustained'].get('peak_audio_queue_depth', 0)}` -> v{cand_ver} `{cand['sustained'].get('peak_audio_queue_depth', 0)}`",
-        f"- **WinMM Hardware Reset (ms):** v{cand_ver} `{cand['sustained'].get('winmm_hardware_flush_ms', [])}`",
+        f"- **WinMM Cold Wake Reset (ms):** v{cand_ver} `{cand['sustained'].get('winmm_cold_flush_ms')}`",
+        f"- **WinMM Warm Hardware Reset (ms):** v{cand_ver} `{cand['sustained'].get('winmm_hardware_flush_ms', [])}`",
         f"- **RSS Memory (before -> after):** v{base_ver} `{base['sustained']['rss_before_mb']:.1f} -> {base['sustained']['rss_after_mb']:.1f} MB` | v{cand_ver} `{cand['sustained']['rss_before_mb']:.1f} -> {cand['sustained']['rss_after_mb']:.1f} MB`",
         f"- **CPU (single-core equiv):** v{base_ver} `{base['sustained']['cpu_pct_single_core_equiv']:.1f}%` -> v{cand_ver} `{cand['sustained']['cpu_pct_single_core_equiv']:.1f}%`",
         "",

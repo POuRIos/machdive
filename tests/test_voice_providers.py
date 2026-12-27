@@ -125,6 +125,7 @@ class TestVoiceProviders(unittest.TestCase):
                     ws_url=f"ws://127.0.0.1:{port}/v1/realtime",
                     client=client,  # type: ignore[arg-type]
                     audio_io=audio_io,
+                    allow_insecure_localhost=True,
                 )
                 await bridge.run(goal=None, enable_video=False)
 
@@ -173,6 +174,7 @@ class TestVoiceProviders(unittest.TestCase):
                     seen_headers[k.lower()] = v
                 setup_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
                 seen_client_msgs.append(setup_msg)
+                await ws.send(json.dumps({"setupComplete": {}}))
 
                 await ws.send(json.dumps({
                     "serverContent": {
@@ -228,6 +230,7 @@ class TestVoiceProviders(unittest.TestCase):
                     ws_url=f"ws://127.0.0.1:{port}/ws",
                     client=client,  # type: ignore[arg-type]
                     audio_io=audio_io,
+                    allow_insecure_localhost=True,
                 )
                 await bridge.run(goal=None, enable_video=False)
 
@@ -235,7 +238,7 @@ class TestVoiceProviders(unittest.TestCase):
                 self.assertTrue(all(fake_key not in p and "key=" not in p for p in seen_paths))
                 self.assertEqual(seen_headers.get("x-goog-api-key"), fake_key)
                 setup = seen_client_msgs[0]["setup"]
-                self.assertIn("native-audio", setup["model"])
+                self.assertEqual(setup["model"], "models/gemini-live-1")
                 self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
                 # Uses modern realtimeInput.audio (never deprecated mediaChunks!)
                 audio_msgs = [m for m in seen_client_msgs if "realtimeInput" in m]

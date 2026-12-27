@@ -177,6 +177,26 @@ impl InputBackend for WindowsInput {
         hooks::consume_physical_resume_latch()
     }
 
+    fn consume_hardware_approve(&self) -> Option<u64> {
+        hooks::consume_physical_approve()
+    }
+
+    fn consume_hardware_deny(&self) -> bool {
+        hooks::consume_physical_deny()
+    }
+
+    fn ping_hardware_hooks(&self) -> bool {
+        hooks::ping_hook_thread()
+    }
+
+    fn hardware_hook_heartbeat_age_ms(&self) -> Option<u64> {
+        hooks::hook_heartbeat_age_ms()
+    }
+
+    fn report_hooks_heartbeat_lost(&self, age_ms: u64) {
+        hooks::mark_hooks_heartbeat_lost(age_ms);
+    }
+
     fn is_desktop_locked(&self) -> bool {
         hooks::is_desktop_locked()
     }

@@ -379,6 +379,10 @@ pub enum ActionStep {
         text: String,
         #[serde(default)]
         enter: bool,
+        #[serde(default)]
+        target_app: Option<String>,
+        #[serde(default)]
+        target_process: Option<String>,
     },
     Paste {
         text: String,
@@ -386,6 +390,10 @@ pub enum ActionStep {
         enter: bool,
         #[serde(default = "default_true")]
         restore_clipboard: bool,
+        #[serde(default)]
+        target_app: Option<String>,
+        #[serde(default)]
+        target_process: Option<String>,
     },
     Press {
         combo: String,
@@ -583,6 +591,12 @@ pub struct SafetyState {
     pub security_posture: String,
     #[serde(default)]
     pub pending_approvals: usize,
+    #[serde(default)]
+    pub hook_heartbeat_age_ms: Option<u64>,
+    #[serde(default)]
+    pub require_physical_approval: bool,
+    #[serde(default)]
+    pub approval_pubkey_configured: bool,
 }
 
 /// Overall daemon status.
@@ -648,6 +662,10 @@ pub struct DaemonStatus {
     pub privacy_last_error: Option<String>,
     #[serde(default)]
     pub capture_origin: (i32, i32),
+    #[serde(default)]
+    pub audit_signing_pubkey: Option<String>,
+    #[serde(default)]
+    pub session_persistence_degraded: bool,
     pub hud_enabled: bool,
     pub safety: SafetyState,
 }

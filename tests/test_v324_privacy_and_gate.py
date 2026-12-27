@@ -48,6 +48,11 @@ def _make_synthetic_valid_report(expected_version: str, repo_root: Path) -> tupl
                 "host_origin_guard": True,
                 "strict_schema_validation": True,
             },
+            "metric_definitions": {
+                "A_ttfa_bridge_ms": "local_bridge_dispatch_to_audio_queue_only",
+                "H_observe_throughput_per_sec": "observe_only_4_worker_throughput",
+                "H_real_agent_cycle_ms": "closed_loop_observe_decide_act_latency_ms",
+            },
         },
         "baseline": {
             "label": "v3.2.1_baseline",
@@ -64,6 +69,7 @@ def _make_synthetic_valid_report(expected_version: str, repo_root: Path) -> tupl
                 "G_stream_encode_ms": {"n": 30000, "p50": 10.3, "p95": 13.0, "p99": 15.8},
                 "G_frame_age_ms": {"n": 30000, "p50": 14.0, "p95": 30.0, "p99": 32.0},
                 "H_loop_lag_ms": {"n": 100000, "p50": 0.14, "p95": 2.05, "p99": 4.02},
+                "H_real_agent_cycle_ms": {"n": 1000, "p50": 20.0, "p95": 25.0, "p99": 30.0},
             },
             "sustained": {
                 "duration_s": 600.02,
@@ -72,6 +78,8 @@ def _make_synthetic_valid_report(expected_version: str, repo_root: Path) -> tupl
                 "dropped_frames": 177,
                 "agent_cycles": 72119,
                 "agent_cycles_per_sec": 120.19,
+                "observe_throughput_per_sec": 120.19,
+                "real_agent_cycles": 1000,
                 "errors": 269773,
                 "peak_audio_queue_depth": 32407,
             },
@@ -91,6 +99,7 @@ def _make_synthetic_valid_report(expected_version: str, repo_root: Path) -> tupl
                 "G_stream_encode_ms": {"n": 30000, "p50": 1.91, "p95": 2.90, "p99": 3.35},
                 "G_frame_age_ms": {"n": 30000, "p50": 3.0, "p95": 20.0, "p99": 21.0},
                 "H_loop_lag_ms": {"n": 100000, "p50": 0.15, "p95": 0.57, "p99": 0.94},
+                "H_real_agent_cycle_ms": {"n": 5000, "p50": 3.5, "p95": 4.8, "p99": 6.0},
             },
             "sustained": {
                 "duration_s": 600.02,
@@ -99,6 +108,8 @@ def _make_synthetic_valid_report(expected_version: str, repo_root: Path) -> tupl
                 "dropped_frames": 5,
                 "agent_cycles": 437269,
                 "agent_cycles_per_sec": 728.76,
+                "observe_throughput_per_sec": 728.76,
+                "real_agent_cycles": 5000,
                 "errors": 0,
                 "peak_audio_queue_depth": 512,
             },

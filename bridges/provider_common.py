@@ -1,5 +1,5 @@
 """Shared strict tool schemas, async dispatch, health telemetry, and bidirectional PCM16 audio I/O
-for MachDive v3.2.2 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
+for MachDive v3.2.5 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
 
 Security & reliability invariants:
 - Zero `allow_destructive` anywhere in schemas or forwarded payloads.
@@ -18,18 +18,21 @@ import asyncio
 import copy
 import ctypes
 import ctypes.wintypes as wintypes
+import inspect
 import json
 import math
 import os
 import queue
 import random
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 from machdive import MachDiveClient, MachDiveError
 from machdive.client import AsyncMachDiveClient
@@ -97,8 +100,25 @@ ACTION_STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
         },
     },
     "scroll": {"required": ["x", "y", "delta"], "props": {"x": ("int", COORD_MIN, COORD_MAX), "y": ("int", COORD_MIN, COORD_MAX), "delta": ("int", -120, 120)}},
-    "type": {"required": ["text"], "props": {"text": ("str", 0, MAX_STRING_LEN), "enter": ("bool",)}},
-    "paste": {"required": ["text"], "props": {"text": ("str", 0, MAX_PASTE_LEN), "enter": ("bool",), "restore_clipboard": ("bool",)}},
+    "type": {
+        "required": ["text"],
+        "props": {
+            "text": ("str", 0, MAX_STRING_LEN),
+            "enter": ("bool",),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
+    "paste": {
+        "required": ["text"],
+        "props": {
+            "text": ("str", 0, MAX_PASTE_LEN),
+            "enter": ("bool",),
+            "restore_clipboard": ("bool",),
+            "target_app": ("str", 1, 256),
+            "target_process": ("str", 1, 256),
+        },
+    },
     "press": {"required": ["combo"], "props": {"combo": ("str", 1, 128)}},
     "key_down": {"required": ["key"], "props": {"key": ("str", 1, 64)}},
     "key_up": {"required": ["key"], "props": {"key": ("str", 1, 64)}},
@@ -512,22 +532,106 @@ def redact_secrets(text: str, secrets: Iterable[Optional[str]]) -> str:
     return out
 
 
+_FORBIDDEN_WS_QUERY_PARAMS: Set[str] = {
+    "key",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "auth",
+    "authorization",
+    "secret",
+}
+
+
+def validate_bridge_ws_url(
+    url: str,
+    allowed_hosts: Tuple[str, ...],
+    allow_insecure_localhost: bool = False,
+) -> str:
+    """Validates a voice bridge WebSocket URL before connecting.
+
+    Enforces:
+    - Non-empty, no whitespace/control chars, no fragment, no embedded userinfo.
+    - No credential-bearing query parameters (`?key=`, `?token=`, etc.).
+    - Strict `wss://` scheme (except loopback `ws://` ONLY when `allow_insecure_localhost=True`).
+    - Hostname strictly in `allowed_hosts` (plus optional `MACHDIVE_ALLOWED_BRIDGE_HOSTS` opt-in).
+    """
+    if not isinstance(url, str):
+        raise ValueError("Bridge WebSocket URL must be a string")
+    raw = url.strip()
+    if not raw:
+        raise ValueError("Bridge WebSocket URL must be non-empty")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError("Bridge WebSocket URL contains forbidden whitespace or control characters")
+
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if parsed.fragment:
+        raise ValueError("Bridge WebSocket URL must not contain a fragment")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Bridge WebSocket URL must not contain embedded userinfo credentials")
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("Bridge WebSocket URL must include a valid hostname")
+
+    for k, _v in parse_qsl(parsed.query, keep_blank_values=True):
+        if k.strip().lower() in _FORBIDDEN_WS_QUERY_PARAMS:
+            raise ValueError(
+                f"Bridge WebSocket URL must not pass credential query parameter '{k}'"
+            )
+
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if scheme == "wss":
+        pass
+    elif scheme == "ws" and allow_insecure_localhost and is_loopback:
+        return raw
+    else:
+        raise ValueError(f"Bridge WebSocket URL must use wss:// (got scheme '{scheme}')")
+
+    extra_env = os.environ.get("MACHDIVE_ALLOWED_BRIDGE_HOSTS", "")
+    extra_hosts = {h.strip().lower() for h in extra_env.split(",") if h.strip()}
+    allowlist = {h.lower() for h in allowed_hosts} | extra_hosts
+    if host not in allowlist:
+        raise ValueError(
+            f"Bridge WebSocket host '{host}' is not in allowed hosts {sorted(allowlist)}"
+        )
+
+    return raw
+
+
+def _supports_idempotency_kwargs(fn: Callable[..., Any]) -> bool:
+    """Inspects `voice_tool_call` signature upfront so we NEVER retry on TypeError."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "call_id" in params and "idempotency_key" in params
+
+
 def dispatch_validated_tool_call(
     client: MachDiveClient,
     name: str,
     arguments: Dict[str, Any],
     call_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Synchronous backward-compatible wrapper validating arguments before `/voice/tool-call`."""
+    """Synchronous wrapper validating arguments before `/voice/tool-call`.
+
+    Never catches `TypeError` to silently retry tool execution.
+    """
     try:
         safe_args = validate_tool_arguments(name, arguments)
     except ToolValidationError as exc:
         return {"ok": False, "error": str(exc), "error_class": "ToolValidationError"}
+    fn = client.voice_tool_call
     try:
-        return client.voice_tool_call(name, safe_args, call_id=call_id, idempotency_key=call_id)
-    except TypeError:
-        # Backward compatibility for mock test clients accepting only (name, arguments)
-        return client.voice_tool_call(name, safe_args)
+        if _supports_idempotency_kwargs(fn):
+            return fn(name, safe_args, call_id=call_id, idempotency_key=call_id)
+        return fn(name, safe_args)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "error_class": type(exc).__name__}
 
@@ -676,15 +780,10 @@ class AsyncToolDispatcher:
             )
 
         def _call_sync() -> Dict[str, Any]:
-            try:
-                return self._client.voice_tool_call(
-                    name,
-                    safe_args,
-                    call_id=call_id,
-                    idempotency_key=call_id,
-                )
-            except TypeError:
-                return self._client.voice_tool_call(name, safe_args)
+            fn = self._client.voice_tool_call
+            if _supports_idempotency_kwargs(fn):
+                return fn(name, safe_args, call_id=call_id, idempotency_key=call_id)
+            return fn(name, safe_args)
 
         return await asyncio.wait_for(asyncio.to_thread(_call_sync), timeout=timeout_secs)
 
@@ -1184,6 +1283,19 @@ class WinMMWaveOutSink(AudioOutputSink):
         self.last_error: Optional[str] = None
         self.total_bytes = 0
         self.reset_count = 0
+        self.cold_reset_ms: Optional[float] = None
+        self._reset_latencies_ms: deque[float] = deque(maxlen=64)
+
+    def warmup(self, cycles: int = 3) -> List[float]:
+        """Wakes Windows Audio Engine (WASAPI/AudioSrv) with silent buffers before measurement."""
+        silence = b"\x00\x00" * max(240, self.sample_rate // 20)
+        timings: List[float] = []
+        for _ in range(max(1, cycles)):
+            self.write(silence)
+            t0 = time.perf_counter()
+            self.reset()
+            timings.append(round((time.perf_counter() - t0) * 1000.0, 4))
+        return timings
 
     def _resolve_device_id(self, winmm: Any) -> int:
         count = int(winmm.waveOutGetNumDevs())
@@ -1328,8 +1440,13 @@ class WinMMWaveOutSink(AudioOutputSink):
         with self._lock:
             self.reset_count += 1
             if self._hwo.value and self._winmm is not None:
+                t0 = time.perf_counter()
                 self._winmm.waveOutReset(self._hwo)
                 self._reap_locked(force_all=True)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                if self.cold_reset_ms is None:
+                    self.cold_reset_ms = round(dt_ms, 4)
+                self._reset_latencies_ms.append(round(dt_ms, 4))
 
     def close(self) -> None:
         with self._lock:
@@ -1344,6 +1461,9 @@ class WinMMWaveOutSink(AudioOutputSink):
 
     def health(self) -> Dict[str, Any]:
         with self._lock:
+            samples = list(self._reset_latencies_ms)
+            warm_p50 = round(statistics.median(samples), 4) if samples else None
+            warm_max = round(max(samples), 4) if samples else None
             return {
                 "sink": "winmm_waveout",
                 "device": self.device,
@@ -1352,6 +1472,9 @@ class WinMMWaveOutSink(AudioOutputSink):
                 "inflight_buffers": len(self._inflight),
                 "total_bytes": self.total_bytes,
                 "reset_count": self.reset_count,
+                "cold_reset_ms": self.cold_reset_ms,
+                "warm_reset_p50_ms": warm_p50,
+                "warm_reset_max_ms": warm_max,
                 "last_error": self.last_error,
             }
 

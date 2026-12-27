@@ -1,4 +1,4 @@
-# MachDive v3.2.4 ("Sentinel Velocity") — Protocol, Configuration, Migration & Troubleshooting Guide
+# MachDive v3.2.5 ("Sentinel Velocity") — Protocol, Configuration, Migration & Troubleshooting Guide
 
 This guide documents the `/ws/live` v2 protocol, action transaction lifecycle & idempotency, owner-only local IPC transport, voice/audio configuration, migration from `v3.2.1` to `v3.2.2`, and troubleshooting procedures.
 
@@ -102,8 +102,8 @@ The daemon records `ipc_path` in `~/.machdive/session.json` (and preserves it ac
 | `MACHDIVE_BIN` | Python SDK / Tests | Explicit path to the native `machdive` binary. |
 | `OPENAI_API_KEY` | OpenAI bridge / Daemon | Permanent OpenAI API key (never sent to browser JS, URLs, or CLI argv). |
 | `GEMINI_API_KEY` | Gemini bridge / Daemon | Permanent Gemini API key (sent via `x-goog-api-key` header only). |
-| `GEMINI_LIVE_MODEL` | Gemini bridge | Override default model (`models/gemini-2.5-flash-native-audio-preview-12-2025`). |
-| `GEMINI_LIVE_URL` | Gemini bridge | Override default `BidiGenerateContent` WebSocket endpoint. |
+| `GEMINI_LIVE_MODEL` | Gemini bridge | Override default GA model (`models/gemini-live-1`). |
+| `GEMINI_LIVE_URL` | Gemini bridge | Override default `BidiGenerateContent` WebSocket endpoint (strict `wss://`, host allowlist, no `?key=`/`token=`). |
 | `MACHDIVE_OPENAI_API_BASE` | Daemon ephemeral minting | Override OpenAI API base URL (e.g., local test/proxy). |
 | `MACHDIVE_GEMINI_API_BASE` | Daemon ephemeral minting | Override Gemini API base URL (e.g., local test/proxy). |
 

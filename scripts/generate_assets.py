@@ -1,4 +1,4 @@
-"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.4 (Sentinel Velocity)."""
+"""Generates device-agnostic dark aerospace PNG assets for MachDive v3.2.5 (Sentinel Velocity)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
 V3_JSON = ROOT / "benchmarks" / "results" / "windows-live-benchmark.json"
-GATE_JSON = ROOT / "benchmarks" / "results" / "v3.2.4-release-gate-benchmark.json"
+GATE_JSON = ROOT / "benchmarks" / "results" / "v3.2.5-release-gate-benchmark.json"
 
 
 def load_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -60,31 +60,30 @@ def make_hero(gate: dict) -> None:
     f_val = load_font(38, bold=True, mono=True)
     f_lbl = load_font(16)
 
-    draw.text((88, 70), "MACHDIVE v3.2.4 SENTINEL VELOCITY  •  PRIVACY STREAM CLOSED & MECHANICAL RELEASE GATE", fill=(0, 229, 255), font=f_mono)
-    draw.text((84, 114), "MachDive 3.2.4", fill=(248, 250, 252), font=f_title)
-    draw.text((88, 212), "Fail-closed /ws/live & /stream/mjpeg, zeroized caches, owner-only IPC,", fill=(148, 163, 184), font=f_sub)
-    draw.text((88, 252), "8-core DRI/RST JPEG & code-tree-bound 600s verified release gate.", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 70), "MACHDIVE v3.2.5 SENTINEL VELOCITY  •  P0 TARGET GATE, ED25519 HYBRID & GEMINI GA", fill=(0, 229, 255), font=f_mono)
+    draw.text((84, 114), "MachDive 3.2.5", fill=(248, 250, 252), font=f_title)
+    draw.text((88, 212), "P0 target-window gate, Hybrid SHA-256 + Ed25519, physical approvals,", fill=(148, 163, 184), font=f_sub)
+    draw.text((88, 252), "native Win32 ACLs, Gemini GA handshake & 32/32 verified release gate.", fill=(148, 163, 184), font=f_sub)
 
     px = 88
     for label, col in [
-        ("Privacy Stream Closed", (16, 185, 129)),
-        ("29/29 Gate Enforced", (0, 229, 255)),
-        ("8-Core Parallel JPEG", (56, 189, 248)),
-        ("Idempotent WAL", (244, 63, 94)),
-        ("Experimental Voice", (168, 85, 247)),
+        ("P0 Target Gate", (16, 185, 129)),
+        ("32/32 Gate Enforced", (0, 229, 255)),
+        ("SHA-256 + Ed25519", (56, 189, 248)),
+        ("Physical Approval", (244, 63, 94)),
+        ("Gemini GA Live", (168, 85, 247)),
         ("12 MCP Tools", (245, 158, 11)),
     ]:
         px = draw_pill(draw, px, 326, label, col, f_pill)
 
     cmp_data = gate["comparison"]
     sust = gate["candidate"]["sustained"]
-    base_sust = gate["baseline"]["sustained"]
-    throughput_x = sust["agent_cycles_per_sec"] / max(base_sust["agent_cycles_per_sec"], 1e-9)
+    obs_x = cmp_data["H_observe_throughput_per_sec"]["ratio_x"]
 
     cards = [
-        (f"{cmp_data['A_ttfa_bridge_ms']['speedup_x']:.2f}x", f"TTFA Bridge ({cmp_data['A_ttfa_bridge_ms']['candidate_p50_ms']:.2f} ms)", (0, 229, 255)),
-        (f"{cmp_data['C_tool_round_trip_ms']['speedup_x']:.2f}x", f"Tool Round-Trip ({cmp_data['C_tool_round_trip_ms']['candidate_p50_ms']:.2f} ms)", (16, 185, 129)),
-        (f"{throughput_x:.2f}x", "Agent Throughput (600s)", (56, 189, 248)),
+        (f"{cmp_data['A_ttfa_bridge_ms']['speedup_x']:.2f}x", f"Bridge TTFA ({cmp_data['A_ttfa_bridge_ms']['candidate_p50_ms']:.3f} ms)", (0, 229, 255)),
+        (f"{cmp_data['H_real_agent_cycle_ms']['speedup_x']:.2f}x", f"Real Agent Cycle ({cmp_data['H_real_agent_cycle_ms']['candidate_p50_ms']:.3f} ms)", (16, 185, 129)),
+        (f"{obs_x:.2f}x", "Observe Throughput (600s)", (56, 189, 248)),
         (f"{sust['errors']}", "Sustained Errors (600s)", (245, 158, 11)),
     ]
     cw, gap, start_x, cy = 336, 24, 88, 434
@@ -108,8 +107,8 @@ def make_architecture() -> None:
     f_b = load_font(17)
     f_mono = load_font(16, bold=True, mono=True)
 
-    draw.text((72, 42), "MachDive v3.2.4 Sentinel Velocity Architecture", fill=(248, 250, 252), font=f_hdr)
-    draw.text((72, 90), "Lazy WGC -> Atomic privacy epoch -> 8-core DRI/RST JPEG -> Owner-only IPC -> Idempotent WAL & Real Voice I/O", fill=(148, 163, 184), font=f_sub)
+    draw.text((72, 42), "MachDive v3.2.5 Sentinel Velocity Architecture", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 90), "Lazy WGC -> Atomic privacy epoch -> P0 target gate -> Hybrid SHA-256 + Ed25519 WAL -> Native Win32 ACLs & Gemini GA", fill=(148, 163, 184), font=f_sub)
 
     top = [
         (72, 160, 330, 210, "1. Lazy WGC Capture", "Starts idle (0% GPU)\nLive GetMonitorInfoW origin\nGetDpiForMonitor scaling\nDXGI/GDI fallback chain", (0, 229, 255)),
@@ -149,7 +148,7 @@ def make_benchmarks(gate: dict) -> None:
     f_lbl = load_font(18)
     f_val = load_font(17, bold=True, mono=True)
 
-    draw.text((72, 38), "MachDive v3.2.4 vs v3.2.1 Paired A/B Release Gate (N = 35 + 600s)", fill=(248, 250, 252), font=f_hdr)
+    draw.text((72, 38), "MachDive v3.2.5 vs v3.2.1 Paired A/B Release Gate (N = 35 + 600s)", fill=(248, 250, 252), font=f_hdr)
     draw.text((72, 84), "Identical host & workload with ALL RBAC, privacy redaction, hardware hooks & strict schemas enabled", fill=(148, 163, 184), font=f_sub)
 
     draw.rounded_rectangle([72, 140, 860, 670], radius=14, fill=(13, 20, 33), outline=(30, 44, 68), width=2)
@@ -213,7 +212,7 @@ def main() -> None:
     make_hero(gate)
     make_architecture()
     make_benchmarks(gate)
-    print("Regenerated v3.2.4 Sentinel Velocity PNG assets.")
+    print("Regenerated v3.2.5 Sentinel Velocity PNG assets.")
 
 
 if __name__ == "__main__":

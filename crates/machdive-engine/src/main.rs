@@ -66,6 +66,10 @@ async fn main() {
         "events" => cmd_events_client(rest),
         "audit" => cmd_audit_client(rest),
         "approve" => cmd_approve_client(rest),
+        "keygen" => cmd_keygen(rest),
+        "sign-file" => cmd_sign_file(rest),
+        "verify-sig" => cmd_verify_sig(rest),
+        "verify-audit" => cmd_verify_audit(rest),
         "clip" => cmd_clip_client(rest),
         "act" => cmd_act_client(rest).await,
         "windows" => cmd_windows_client(),
@@ -99,6 +103,8 @@ COMMANDS:
                     --launch-allowlist \"C:\\full\\path.exe\" --audit-log <path> --strict-audit
                     --print-admin-token --clip-retention-secs 3600
                     --allow-arbitrary-clip-paths
+                    --approval-pubkey <hex-or-file> --require-physical-approval
+                    --audit-signing-key <seed-key-file>
   mcp      Run stdio MCP JSON-RPC 2.0 server (12 tools, lazy capture + auto-idle stop)
            Options: --fps 60 --role operator --idle-stop-secs 20 --wgc-border hide|show
                     --privacy-mode blocklist|allowlist --privacy-allowlist \"app1,app2\"
@@ -112,7 +118,11 @@ COMMANDS:
   reflex   Arm a single-shot closed-loop visual trigger -> safe action inside daemon
   events   Read live optical event timeline
   audit    Read structured security & control audit log
-  approve  Decide a pending human approval request (requires MACHDIVE_ADMIN_TOKEN)
+  approve  Decide a pending human approval request (requires MACHDIVE_ADMIN_TOKEN; optional --signing-key)
+  keygen   Generate an Ed25519 signing keypair (optional --out <prefix>)
+  sign-file    Sign a file's SHA-256 digest with an Ed25519 key (--key <path> [--out <sig>])
+  verify-sig   Verify a file's Ed25519 signature (--sig <path-or-hex> --pubkey <hex-or-file>)
+  verify-audit Verify SHA-256 hash chain and Ed25519 signatures on a strict WAL file
   clip     Encode fast H.264 MP4 micro-clip from RAM video ring buffer
   act      Execute ReflexBus JSON action batch from file or stdin
   windows  List displays and visible windows (blocked windows redacted)
@@ -424,6 +434,19 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let hide_wgc_border = parse_hide_wgc_border(args);
+    let approval_pubkey = get_arg(args, "--approval-pubkey")
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("MACHDIVE_APPROVAL_PUBKEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let require_physical_approval = has_flag(args, "--require-physical-approval")
+        || matches!(
+            std::env::var("MACHDIVE_REQUIRE_PHYSICAL_APPROVAL").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        );
+    let audit_signing_key_path = get_arg(args, "--audit-signing-key").map(std::path::PathBuf::from);
 
     run_daemon(DaemonConfig {
         port,
@@ -444,6 +467,9 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         allow_arbitrary_clip_paths,
         idle_stop_secs,
         hide_wgc_border,
+        approval_pubkey,
+        require_physical_approval,
+        audit_signing_key_path,
     })
     .await
 }
@@ -520,6 +546,7 @@ fn make_embedded_state(
         safety,
         events: Arc::new(EventTimeline::new(256)),
         window_cache: Arc::new(RwLock::new(CachedWindows::default())),
+        window_refresh_lock: Arc::new(parking_lot::Mutex::new(())),
         frame_cache: Arc::new(RwLock::new(PreEncodedCache::default())),
         frame_notify: Arc::new(Notify::new()),
         observe_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
@@ -558,6 +585,8 @@ fn make_embedded_state(
         shutdown_notify: Arc::new(Notify::new()),
         backend_name,
         session_path: session_file_path(),
+        session_fault_mode: Arc::new(RwLock::new(crate::daemon::session::SessionFaultMode::None)),
+        session_persistence_degraded: Arc::new(AtomicBool::new(false)),
         ipc_path: RwLock::new(None),
     })
 }
@@ -892,8 +921,10 @@ fn cmd_approve_client(args: &[String]) -> Result<(), String> {
     }
     let req_id = args
         .first()
-        .ok_or("Usage: machdive approve <request_id> [--deny] | --list")?;
+        .ok_or("Usage: machdive approve <request_id> [--deny] [--signing-key <path>] | --list")?;
     let approve = !has_flag(args, "--deny");
+    let signing_key_path = get_arg(args, "--signing-key").map(std::path::PathBuf::from);
+    let mut pending_steps_hash: Option<String> = None;
 
     // Display full structured preview and SHA-256 hash before applying the decision.
     if let Some(pending) = send_daemon_http("GET", "/approval/pending", None, true) {
@@ -901,6 +932,7 @@ fn cmd_approve_client(args: &[String]) -> Result<(), String> {
             arr.iter()
                 .find(|x| x["request_id"].as_str() == Some(req_id))
         }) {
+            pending_steps_hash = item["steps_hash"].as_str().map(ToOwned::to_owned);
             eprintln!("=== APPROVAL PREVIEW ({req_id}) ===");
             if let Some(reason) = item["reason"].as_str() {
                 if !reason.is_empty() {
@@ -944,11 +976,140 @@ fn cmd_approve_client(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let body = json!({ "request_id": req_id, "approve": approve }).to_string();
+    let signature_hex = if approve {
+        if let Some(ref kp_path) = signing_key_path {
+            let sess = read_session_file().ok_or("No active session.json found for signing")?;
+            let steps_hash = pending_steps_hash
+                .ok_or("Could not fetch steps_hash for pending approval request")?;
+            let kp = machdive_core::crypto::Ed25519Keypair::from_seed_file(kp_path)?;
+            let msg = machdive_core::crypto::approval_signing_message(
+                &sess.session_id,
+                req_id,
+                &steps_hash,
+            );
+            Some(kp.sign_hex(&msg))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut payload = json!({ "request_id": req_id, "approve": approve });
+    if let Some(sig) = signature_hex {
+        payload["signature_hex"] = json!(sig);
+    }
+    let body = payload.to_string();
     let v = send_daemon_http("POST", "/approval/decide", Some(&body), true).ok_or(
         "Failed to decide approval (ensure daemon is running and MACHDIVE_ADMIN_TOKEN is set)",
     )?;
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    Ok(())
+}
+
+fn cmd_keygen(args: &[String]) -> Result<(), String> {
+    let kp = machdive_core::crypto::Ed25519Keypair::generate();
+    let pub_hex = kp.public_key_hex();
+    if let Some(prefix) = get_arg(args, "--out") {
+        let key_path = std::path::PathBuf::from(format!("{prefix}.key"));
+        let pub_path = std::path::PathBuf::from(format!("{prefix}.pub"));
+        kp.write_seed_file_secure(&key_path)?;
+        std::fs::write(&pub_path, format!("{pub_hex}\n"))
+            .map_err(|e| format!("Failed to write public key {}: {e}", pub_path.display()))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "algorithm": "ed25519",
+                "public_key_hex": pub_hex,
+                "key_file": key_path.to_string_lossy(),
+                "pubkey_file": pub_path.to_string_lossy(),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "algorithm": "ed25519",
+                "public_key_hex": pub_hex,
+                "note": "Pass --out <prefix> to persist <prefix>.key (owner-only ACL) and <prefix>.pub",
+            }))
+            .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_sign_file(args: &[String]) -> Result<(), String> {
+    let target = args
+        .first()
+        .ok_or("Usage: machdive sign-file <path> --key <key_file> [--out <sig_path>]")?;
+    let key_path = get_arg(args, "--key").ok_or("Missing required --key <key_file>")?;
+    let kp = machdive_core::crypto::Ed25519Keypair::from_seed_file(std::path::Path::new(key_path))?;
+    let sig_hex = machdive_core::crypto::sign_file_hex(&kp, std::path::Path::new(target))?;
+    if let Some(out) = get_arg(args, "--out") {
+        std::fs::write(out, format!("{sig_hex}\n"))
+            .map_err(|e| format!("Failed to write signature file {out}: {e}"))?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "algorithm": "sha256+ed25519",
+            "file": target,
+            "public_key_hex": kp.public_key_hex(),
+            "signature_hex": sig_hex,
+        }))
+        .unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn cmd_verify_sig(args: &[String]) -> Result<(), String> {
+    let target = args.first().ok_or(
+        "Usage: machdive verify-sig <path> --sig <sig_file-or-hex> --pubkey <hex-or-file>",
+    )?;
+    let sig_spec = get_arg(args, "--sig").ok_or("Missing required --sig <sig_file-or-hex>")?;
+    let pub_spec = get_arg(args, "--pubkey").ok_or("Missing required --pubkey <hex-or-file>")?;
+    let sig_hex = if std::path::Path::new(sig_spec).is_file() {
+        std::fs::read_to_string(sig_spec)
+            .map_err(|e| format!("Failed to read signature file {sig_spec}: {e}"))?
+    } else {
+        sig_spec.to_string()
+    };
+    let verifier = machdive_core::crypto::Ed25519Verifier::from_hex_or_file(pub_spec)?;
+    machdive_core::crypto::verify_file_hex(&verifier, std::path::Path::new(target), &sig_hex)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "verified": true,
+            "algorithm": "sha256+ed25519",
+            "file": target,
+            "public_key_hex": verifier.public_key_hex(),
+        }))
+        .unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn cmd_verify_audit(args: &[String]) -> Result<(), String> {
+    let wal_path = args
+        .first()
+        .ok_or("Usage: machdive verify-audit <wal_path> [--pubkey <hex-or-file>]")?;
+    let pub_spec = get_arg(args, "--pubkey");
+    let count = AuditLog::verify_wal_chain(std::path::Path::new(wal_path), pub_spec)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "verified": true,
+            "records_verified": count,
+            "signature_checked": pub_spec.is_some(),
+        }))
+        .unwrap_or_default()
+    );
     Ok(())
 }
 

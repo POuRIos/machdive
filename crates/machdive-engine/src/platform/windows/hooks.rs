@@ -5,22 +5,24 @@
 //! and never trigger Windows `LowLevelHooksTimeout` unhooking.
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, UOI_NAME,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU,
     VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
-    LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-    WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 /// Unique non-zero tag stamped into `dwExtraInfo` on every MachDive `SendInput` event.
@@ -29,19 +31,34 @@ pub const MACHDIVE_INPUT_MAGIC: usize = 0x4D44_5633;
 const MOD_CTRL: u8 = 0x01;
 const MOD_ALT: u8 = 0x02;
 const MOD_SHIFT: u8 = 0x04;
+const VK_N_CODE: u32 = 0x4E;
 const VK_R_CODE: u32 = 0x52;
+const VK_Y_CODE: u32 = 0x59;
+const WM_APP_HEARTBEAT: u32 = WM_APP + 1;
 
 const MAX_HOOK_INSTALL_ATTEMPTS: u32 = 3;
 const HOOK_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+pub const HOOK_HEARTBEAT_STALE_MS: u64 = 3_000;
 
 static HOOKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOKS_DEGRADED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_ESC_LATCHED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_RESUME_LATCHED: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_APPROVE_AT_MS: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_DENY_LATCHED: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static LAST_HOOK_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static PHYSICAL_MODS: AtomicU8 = AtomicU8::new(0);
 static PHYSICAL_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
 static LAST_PHYSICAL_MOUSE_X: AtomicI32 = AtomicI32::new(0);
 static LAST_PHYSICAL_MOUSE_Y: AtomicI32 = AtomicI32::new(0);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 struct HookInstallState {
     in_progress: bool,
@@ -199,6 +216,53 @@ pub fn consume_physical_resume_latch() -> bool {
     PHYSICAL_RESUME_LATCHED.swap(false, Ordering::AcqRel)
 }
 
+/// Consumes a genuine non-injected physical approval hotkey (`Ctrl+Alt+Shift+Y`) timestamp.
+pub fn consume_physical_approve() -> Option<u64> {
+    let ts = PHYSICAL_APPROVE_AT_MS.swap(0, Ordering::AcqRel);
+    if ts == 0 {
+        None
+    } else {
+        Some(ts)
+    }
+}
+
+/// Consumes a genuine non-injected physical deny hotkey (`Ctrl+Alt+Shift+N`).
+pub fn consume_physical_deny() -> bool {
+    PHYSICAL_DENY_LATCHED.swap(false, Ordering::AcqRel)
+}
+
+/// Sends a lightweight heartbeat ping message to the hook thread's Win32 message pump.
+pub fn ping_hook_thread() -> bool {
+    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid == 0 {
+        return false;
+    }
+    unsafe { PostThreadMessageW(tid, WM_APP_HEARTBEAT, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+/// Returns the age in milliseconds of the last message-pump heartbeat from `machdive-ll-hooks`.
+pub fn hook_heartbeat_age_ms() -> Option<u64> {
+    let last = LAST_HOOK_HEARTBEAT_MS.load(Ordering::Acquire);
+    if last == 0 {
+        return None;
+    }
+    Some(now_epoch_ms().saturating_sub(last))
+}
+
+/// Pure classifier for hook thread heartbeat staleness.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_heartbeat_stale(age_ms: u64, threshold_ms: u64) -> bool {
+    age_ms > threshold_ms
+}
+
+/// Marks hooks degraded when the liveness heartbeat stalls and permits bounded reinstall.
+pub fn mark_hooks_heartbeat_lost(age_ms: u64) {
+    let err =
+        format!("hook thread heartbeat stalled (age={age_ms}ms > {HOOK_HEARTBEAT_STALE_MS}ms)");
+    record_hook_failure(err);
+    let _ = retry_hooks_if_degraded();
+}
+
 /// Queries the current input desktop lock state using fail-closed semantics.
 pub fn desktop_lock_state() -> DesktopLockState {
     const DESKTOP_READOBJECTS: u32 = 0x0001;
@@ -262,6 +326,10 @@ fn hook_thread_main() {
                 return;
             }
         };
+        let tid = GetCurrentThreadId();
+        HOOK_THREAD_ID.store(tid, Ordering::Release);
+        LAST_HOOK_HEARTBEAT_MS.store(now_epoch_ms(), Ordering::Release);
+        let timer_id = SetTimer(None, 0, 500, None);
         {
             let mut st = HOOK_STATE.lock();
             st.in_progress = false;
@@ -272,10 +340,15 @@ fn hook_thread_main() {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            LAST_HOOK_HEARTBEAT_MS.store(now_epoch_ms(), Ordering::Release);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        if timer_id != 0 {
+            let _ = KillTimer(None, timer_id);
+        }
+        HOOK_THREAD_ID.store(0, Ordering::Release);
         HOOKS_ACTIVE.store(false, Ordering::Release);
         HOOKS_DEGRADED.store(true, Ordering::Release);
         {
@@ -330,13 +403,17 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
             }
 
             if is_down {
+                let all_mods = (PHYSICAL_MODS.load(Ordering::Relaxed)
+                    & (MOD_CTRL | MOD_ALT | MOD_SHIFT))
+                    == (MOD_CTRL | MOD_ALT | MOD_SHIFT);
                 if vk == VK_ESCAPE.0 as u32 {
                     PHYSICAL_ESC_LATCHED.store(true, Ordering::Release);
-                } else if vk == VK_R_CODE
-                    && (PHYSICAL_MODS.load(Ordering::Relaxed) & (MOD_CTRL | MOD_ALT | MOD_SHIFT))
-                        == (MOD_CTRL | MOD_ALT | MOD_SHIFT)
-                {
+                } else if all_mods && vk == VK_R_CODE {
                     PHYSICAL_RESUME_LATCHED.store(true, Ordering::Release);
+                } else if all_mods && vk == VK_Y_CODE {
+                    PHYSICAL_APPROVE_AT_MS.store(now_epoch_ms(), Ordering::Release);
+                } else if all_mods && vk == VK_N_CODE {
+                    PHYSICAL_DENY_LATCHED.store(true, Ordering::Release);
                 }
             }
         }
@@ -440,5 +517,27 @@ mod tests {
             &cooling,
             now + HOOK_RETRY_COOLDOWN
         ));
+    }
+
+    #[test]
+    fn heartbeat_staleness_and_physical_approval_latches() {
+        assert!(!is_heartbeat_stale(0, HOOK_HEARTBEAT_STALE_MS));
+        assert!(!is_heartbeat_stale(
+            HOOK_HEARTBEAT_STALE_MS,
+            HOOK_HEARTBEAT_STALE_MS
+        ));
+        assert!(is_heartbeat_stale(
+            HOOK_HEARTBEAT_STALE_MS + 1,
+            HOOK_HEARTBEAT_STALE_MS
+        ));
+
+        let ts = now_epoch_ms();
+        PHYSICAL_APPROVE_AT_MS.store(ts, Ordering::Release);
+        assert_eq!(consume_physical_approve(), Some(ts));
+        assert_eq!(consume_physical_approve(), None);
+
+        PHYSICAL_DENY_LATCHED.store(true, Ordering::Release);
+        assert!(consume_physical_deny());
+        assert!(!consume_physical_deny());
     }
 }

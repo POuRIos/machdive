@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.2.4 Sentinel Velocity — Ruthless Audit Hardening (A-01–A-14), Local IPC & Parallel JPEG" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.2.5 Sentinel Velocity — P0 Target-Window Gate, Hybrid SHA-256 + Ed25519, Physical Approvals & Gemini GA" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-Sentinel%20Velocity%20v3.2.4-f59e0b?style=for-the-badge" alt="Sentinel Velocity v3.2.4" />
+  <img src="https://img.shields.io/badge/security-Sentinel%20Velocity%20v3.2.5-f59e0b?style=for-the-badge" alt="Sentinel Velocity v3.2.5" />
   <img src="https://img.shields.io/badge/interaction-Voice%20%2B%20Typed-a855f7?style=for-the-badge" alt="Voice + Typed" />
   <img src="https://img.shields.io/badge/releases-SLSA%20Immutable-10b981?style=for-the-badge" alt="SLSA Immutable Releases" />
 </p>
 
-**MachDive v3.2.4 ("Sentinel Velocity")** is an open-source, **security-hardened live-video desktop vision, durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** (with **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live `BidiGenerateContent`** bidirectional audio) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, an owner-only local IPC + HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK (sync & async), a clearly restricted experimental Python fallback, live binary WebSocket video (`/ws/live` v2) & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.2.5 ("Sentinel Velocity")** is an open-source, **security-hardened live-video desktop vision, hybrid `SHA-256 + Ed25519` durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** (with **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live GA `models/gemini-live-1`** bidirectional audio with real `setupComplete` handshake gating) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, an owner-only local IPC + HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK (sync & async), a clearly restricted experimental Python fallback, live binary WebSocket video (`/ws/live` v2) & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
 
-> **Note:** `v3.2.4` closes 14 additional ruthless security, privacy, deadlock, concurrency, and IPC audit findings (`A-01`–`A-14`) on top of `v3.2.2`'s `F-01`–`F-15` closure and 600s paired A/B performance release gate (`4.67x–141.10x` latency speedups, `6.06x` agent throughput, `0` errors vs `269,773`). See [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md) for `/ws/live` v2, `/ws/voice`, local IPC, audio sinks, and idempotency details.
+> **Note:** `v3.2.5` delivers 12 hardening, cryptographic, and architecture upgrades on top of `v3.2.4` — including the **P0 target-window gate** for `Type`/`Paste`, **Hybrid `SHA-256 + Ed25519`** approval & WAL signing, **physical approval hotkeys** (`Ctrl+Alt+Shift+Y/N`), **hook liveness heartbeats**, **native Win32 ACLs** (zero `icacls`/`whoami` spawns), strict `wss://` bridge URL validation, **Gemini GA handshake gating**, handler-level session atomicity fault injection, and **32/32** mechanical release-gate verification (`4.22x–147.82x` speedups, `0` errors across `443,879` sustained operations). See [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md) for `/ws/live` v2, `/ws/voice`, local IPC, audio sinks, and idempotency details.
 
 ---
 
@@ -27,28 +27,31 @@
 
 ---
 
-## v3.2.2 vs v3.2.1 Paired A/B Release-Gate Benchmarks (`N = 35` + `600s` Sustained Load)
+## v3.2.5 vs v3.2.1 Paired A/B Release-Gate Benchmarks (`N = 35` + `600s` Sustained Load)
 
-Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sustained-seconds 600` (self-measured, not an independent audit; identical host `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps`, with ALL RBAC, ingress privacy redaction, hardware hooks, host/origin guard, and strict schema validation enabled on both runs). Full report: [`benchmarks/results/V3_2_4_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_4_BENCHMARK_REPORT.md) | Raw JSON: [`benchmarks/results/v3.2.4-release-gate-benchmark.json`](benchmarks/results/v3.2.4-release-gate-benchmark.json).
+Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sustained-seconds 600` (self-measured, not an independent audit; identical host `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps`, with ALL RBAC, ingress privacy redaction, hardware hooks, host/origin guard, and strict schema validation enabled on both runs). Code Tree SHA-256: `c5dfb00a38011086d70f4d8ebf0d8dccd8285e27a621da986925637e6f0db75a` (`48` runtime files). Full report: [`benchmarks/results/V3_2_5_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_5_BENCHMARK_REPORT.md) | Raw JSON: [`benchmarks/results/v3.2.5-release-gate-benchmark.json`](benchmarks/results/v3.2.5-release-gate-benchmark.json).
 
 <p align="center">
-  <img src="assets/benchmark-comparison.png" alt="MachDive v3.2.2 vs v3.2.1 Paired A/B Benchmark Summary" width="96%" />
+  <img src="assets/benchmark-comparison.png" alt="MachDive v3.2.5 vs v3.2.1 Paired A/B Benchmark Summary" width="96%" />
 </p>
 
-| Metric | v3.2.1 p50 | v3.2.2 p50 | v3.2.2 p95 | v3.2.2 p99 | Speedup | % of v3.2.1 | >=4x Gate |
+| Metric | v3.2.1 p50 | v3.2.5 p50 | v3.2.5 p95 | v3.2.5 p99 | Speedup | % of v3.2.1 | >=4x Gate |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `A_ttfa_bridge_ms` | 2.388 ms | **0.093 ms** | 0.150 ms | 0.160 ms | **25.54x** | 3.9% | PASS |
-| `B_tool_dispatch_start_ms` | 3.162 ms | **0.048 ms** | 0.097 ms | 0.138 ms | **66.15x** | 1.5% | PASS |
-| `C_tool_round_trip_ms` | 3.518 ms | **0.493 ms** | 0.622 ms | 0.666 ms | **7.13x** | 14.0% | PASS |
-| `D_observe_to_decision_ms` (cold q=81) | 19.484 ms | **3.763 ms** | 4.548 ms | 5.591 ms | **5.18x** | 19.3% | PASS |
-| `E_e2e_request_to_action_ms` (cold q=81) | 17.872 ms | **3.724 ms** | 4.626 ms | 4.807 ms | **4.80x** | 20.8% | PASS |
-| `F_barge_in_stop_ms` | 3.781 ms | **0.027 ms** | 0.055 ms | 0.075 ms | **141.10x** | 0.7% | PASS |
-| `G_stream_encode_ms` | 10.336 ms | **1.910 ms** | 2.908 ms | 3.351 ms | **5.41x** | 18.5% | PASS |
-| `G_frame_age_ms` | 14.000 ms | **3.000 ms** | 20.000 ms | 21.000 ms | **4.67x** | 21.4% | PASS |
-| `H_agent_cycles_per_sec` (`600s`) | 120.194/s | **728.759/s** | — | — | **6.06x** | — | PASS |
-| `H_loop_lag_ms` (`600s`, 4ms probe) | 0.140 ms (p99: 4.016) | 0.159 ms | 0.578 ms | **0.946 ms** | 0.88x (idle p50) | 23.6% (p99) | **4.25x (p99)** |
+| `A_ttfa_bridge_ms` *(local bridge only)* | 2.242 ms | **0.081 ms** | 0.127 ms | 0.170 ms | **27.71x** | 3.6% | PASS |
+| `B_tool_dispatch_start_ms` | 3.499 ms | **0.044 ms** | 0.072 ms | 0.078 ms | **79.89x** | 1.2% | PASS |
+| `C_tool_round_trip_ms` | 3.350 ms | **0.524 ms** | 0.677 ms | 0.718 ms | **6.40x** | 15.6% | PASS |
+| `D_observe_to_decision_ms` (cold q=81) | 22.672 ms | **4.011 ms** | 4.815 ms | 5.106 ms | **5.65x** | 17.7% | PASS |
+| `E_e2e_request_to_action_ms` (cold q=81) | 18.663 ms | **4.210 ms** | 5.296 ms | 5.476 ms | **4.43x** | 22.6% | PASS |
+| `F_barge_in_stop_ms` | 3.740 ms | **0.025 ms** | 0.042 ms | 0.060 ms | **147.82x** | 0.7% | PASS |
+| `G_stream_encode_ms` | 11.304 ms | **2.251 ms** | 3.701 ms | 4.745 ms | **5.02x** | 19.9% | PASS |
+| `G_frame_age_ms` | 17.000 ms | **3.000 ms** | 20.000 ms | 21.000 ms | **5.67x** | 17.6% | PASS |
+| `H_loop_lag_p99_ms` (tail, `600s`) | 4.239 ms (p99) | 0.136 ms (p50) | 0.561 ms | **1.004 ms** | **4.22x** | 23.7% | PASS |
+| `H_observe_throughput_per_sec` *(observe-only)* | 118.153/s | **730.502/s** | — | — | **6.18x** | — | PASS |
+| `H_real_agent_cycle_ms` *(observe->decide->act)* | 4.151 ms | **0.897 ms** | 1.662 ms | 2.875 ms | **4.63x** | — | PASS |
 
-- **Sustained `600s` reliability & resources:** `streamed_fps` `39.55 -> 45.23 FPS` (`1.14x`, 60 Hz display/WGC VSync ceiling); `dropped_frames` `177 -> 5` (`35.4x` fewer); `errors` `269,773 -> 0`; `peak_audio_queue_depth` `32,407 -> 512`; `WinMM waveOutReset` `[3.61, 8.52, 10.33, 9.47, 10.03] ms`; RSS `138.2 -> 532.2 MB` (v3.2.1) vs `235.9 -> 542.8 MB` (v3.2.2, bounded ~512 MB ring budget, zero leak); CPU (single-core equiv) `138.9% -> 125.4%`.
+> **Honest Metric Scope:** `A_ttfa_bridge_ms` measures **local bridge event-to-audio queue latency only** (excludes external LLM inference and network TTFA). `H_observe_throughput_per_sec` (4-worker observe-only) is strictly separated from `H_real_agent_cycle_ms` (dedicated closed-loop `observe(delta_patch) -> decide -> act([hud_clear])` process).
+
+- **Sustained `600s` reliability & resources:** `streamed_fps` `42.92 -> 58.29 FPS` (`35,099` frames, `1.36x`, 60 Hz display/WGC VSync ceiling); `real_agent_cycles` `959 -> 3,988`; `dropped_frames` `1,011 -> 1`; `errors` `274,103 -> 0`; `peak_audio_queue_depth` `32,372 -> 512`; `WinMM waveOutReset` cold wake `12.52 ms`, 10-cycle warm hardware reset `[9.74, 10.07, 10.15, 9.20, 10.19, 9.92, 10.20, 9.57, 9.51, 9.93] ms` (`warmup(3)`, zero outliers); RSS `312.4 -> 532.0 MB` (v3.2.1) vs `172.7 -> 543.3 MB` (v3.2.5, bounded ~512 MB ring budget); CPU (single-core equiv) `139.7% -> 117.2%`.
 
 *(Single-version `N = 5` diagnostic breakdown from `benchmarks/bench_suite.py` remains archived in [`benchmarks/results/V3_BENCHMARK_REPORT.md`](benchmarks/results/V3_BENCHMARK_REPORT.md) and [`benchmarks/results/windows-live-benchmark.json`](benchmarks/results/windows-live-benchmark.json).)*
 
@@ -57,8 +60,20 @@ Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sust
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.4 Sentinel Velocity Architecture" width="96%" />
+  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.5 Sentinel Velocity Architecture" width="96%" />
 </p>
+
+## What Changed in v3.2.5 ("Sentinel Velocity")
+- **Target-Window Gate for `Type`/`Paste` (P0):** `verify_text_injection_target()` validates the live foreground HWND against privacy rules, optional `target_app`/`target_process`, and pinned batch focus before injection, every 16-char `Type` chunk, and `Paste` `Ctrl+V`/`Enter`.
+- **Hybrid `SHA-256 + Ed25519` Security Layer (P1):** Added `machdive_core::crypto` (`ed25519-dalek` v2), optional asymmetric `--approval-pubkey` enforcement, SHA-256 hash-chained & Ed25519-signed `--strict-audit` WAL records (`prev_hash`, `record_hash`, `sig_ed25519`), and `keygen`, `sign-file`, `verify-sig`, `verify-audit`, and `approve --signing-key` CLI commands.
+- **Physical Human Approval Hotkeys (P1):** Non-injected `Ctrl+Alt+Shift+Y` (single-use 15s attestation) / `Ctrl+Alt+Shift+N` (deny) latches in `hooks.rs`, with opt-in `--require-physical-approval` returning HTTP `428 Precondition Required` without physical confirmation.
+- **Bridge URL Validation & Removed Silent `TypeError` Retries (P1):** `validate_bridge_ws_url()` enforces strict `wss://`, host allowlists, and rejects `?key=`/`token=` query params (even on loopback). Removed silent `except TypeError:` retries in both sync and async bridge paths using explicit `_supports_idempotency_kwargs()` inspection.
+- **Hook Liveness Heartbeat (P1):** Added `SetTimer(500 ms)` + `WM_APP_HEARTBEAT` pump pings; Thread 4 marks hooks degraded and triggers bounded reinstall if heartbeat age exceeds `3,000 ms`.
+- **Handler-Level Session Atomicity (P1):** Transactional persist/rollback verifies `Disk == Memory` consistency across all 7 `SessionFaultMode` variants plus `FailFinalizeSync` in `handle_session_refresh` and `handle_session_rotate`, surfacing `session_persistence_degraded`.
+- **Gemini GA Default & Real Handshake Gating (P1):** Switched default model to `models/gemini-live-1`, gated bridge readiness on real `setup -> setupComplete` handshake (instant failure on premature close/error), and handled `goAway` cleanly.
+- **Separated Benchmark Metrics & WinMM Outlier Fix (P1/P2):** Separated `H_observe_throughput_per_sec` from closed-loop `H_real_agent_cycle_ms`, labeled `A_ttfa_bridge_ms` as local bridge-only, isolated the real-cycle probe in its own child process to remove client GIL bias, and added `WinMMWaveOutSink.warmup(3)` (10-cycle warm reset `9.20–10.20 ms`, zero outliers).
+- **Native Win32 ACLs & Privacy Starvation Hardening (P2):** Replaced ALL 5 `icacls`/`whoami` subprocess spawns with native Win32 Security APIs (`win_acl` in `security.rs`). Added `window_refresh_lock` + `THREAD_PRIORITY_ABOVE_NORMAL` on `machdive-wincache` (`45 ms` active) and `machdive-safety-watch`, eliminating `privacy_mask_stale` errors under sustained 8-core saturation (`0` errors across `443,879` ops).
+- **IPC 256 KB Read Buffer & Redundant Lock Elimination:** Pre-allocated reusable `256 KB` overlapped Named Pipe read buffers in `_LocalIpcHttpConn` and skipped the redundant `idx == 0` desktop lock check immediately after post-mutex verification (A-10).
 
 ## What Changed in v3.2.4 ("Sentinel Velocity")
 - **Untitled Window Redaction & UIA Root-Leak Fix (`A-01`):** Process-name-first window discovery keeps untitled sensitive popups redactable; `list_elements()` fails closed instead of falling back to `GetRootElement()`.
@@ -114,15 +129,18 @@ Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sust
 
 ## Security Posture & Release Integrity Summary
 
-| Layer | Status in `v3.2.4` |
+| Layer | Status in `v3.2.5` |
 | :--- | :--- |
-| **Out-of-Band Admin Isolation** | `admin_token` is never stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` or `--print-admin-token`); owner-only ACLs verified before write and after atomic replace. |
-| **Durable WAL Strict Audit** | Two-phase `INTENT -> COMMITTED|FAILED` with `sync_data()`, owner-only ACL re-verification, crash recovery (`unresolved_audit_transactions`), and defensive bypass for `pause`/`deny`/`revoke`/`stop`. |
+| **Target-Window Gate (P0)** | `Type` and `Paste` verify foreground HWND against privacy rules, `target_app`/`target_process`, and pinned batch focus before every 16-char chunk, `Ctrl+V`, and `Enter`. |
+| **Hybrid `SHA-256 + Ed25519`** | Optional asymmetric `--approval-pubkey` approval verification, SHA-256 hash-chained & Ed25519-signed strict-audit WAL (`verify-audit`), and `keygen`/`sign-file`/`verify-sig` CLI tools. |
+| **Physical Approval & Hook Heartbeat** | Non-injected `Ctrl+Alt+Shift+Y/N` latches (`--require-physical-approval` -> `428`), `SetTimer`/`WM_APP_HEARTBEAT` hook liveness watchdog (`>3,000 ms` degraded/reinstall). |
+| **Native Win32 ACLs & Admin Isolation** | Zero `icacls`/`whoami` subprocess spawns (pure Win32 Security APIs). `admin_token` is never stored in `~/.machdive/session.json`; handler-level persist/rollback guarantees Disk == Memory consistency. |
+| **Durable WAL Strict Audit** | Two-phase `INTENT -> COMMITTED|FAILED` with `sync_data()`, owner-only ACL re-verification, hash chain + Ed25519 signatures, crash recovery (`unresolved_audit_transactions`), and defensive bypass for `pause`/`deny`/`revoke`/`stop`. |
 | **Untruncated Human Approvals** | `type`/`paste` previews preserve 100% of `text` with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`. Truncated previews are rejected (`422`); Cockpit disables approve until long payloads are expanded. |
-| **Fail-Closed Privacy & Mixed-DPI** | `EnumWindows` errors or stale masks (`> 250 ms`) zeroize/suppress frames (`HTTP 503`). Live `GetMonitorInfoW` origins + `GetDpiForMonitor` scaling align masks before ring-buffer insertion. |
-| **Experimental Voice Layer** | First experimental real-time voice layer, provider-agnostic by design. Both voice (`/ws/voice`, `machdive-py voice`) and typed (`/interact`, `machdive_interact`) share one session, RBAC, approval flow, and instant barge-in emergency pause. |
+| **Fail-Closed Privacy & Mixed-DPI** | `EnumWindows` errors or stale masks (`> 250 ms`) zeroize/suppress frames (`HTTP 503`). Single-flight `window_refresh_lock` + above-normal `machdive-wincache` prevents starvation under 8-core load. |
+| **Experimental Voice Layer** | First experimental real-time voice layer, provider-agnostic by design. Strict `wss://` bridge URL allowlist, Gemini GA `models/gemini-live-1` (`setupComplete` handshake), zero silent `TypeError` retries, and instant barge-in emergency pause. |
 | **Fallback Honesty** | `fallback_daemon.py` is `experimental_restricted_fallback` (no native hooks, rejects `--strict-audit`, `HTTP 501` for unsupported ops). `MachDiveClient` refuses silent downgrade by default. |
-| **Release Integrity & Signing** | `SHA256SUMS.txt`, `PROVENANCE.json`, SLSA `actions/attest-build-provenance@v2`, no-`--clobber` release workflow, and **GitHub Immutable Releases** enabled. *(GPG commit/tag signing and Windows Authenticode EV signing not yet implemented.)* |
+| **Release Integrity & Signing** | `SHA256SUMS.txt`, `PROVENANCE.json`, SLSA `actions/attest-build-provenance@v2`, no-`--clobber` release workflow, and **GitHub Immutable Releases** enabled. *(Developer GPG commit/tag signing and Windows Authenticode EV signing not yet implemented.)* |
 
 ---
 
@@ -147,7 +165,7 @@ machdive audit --since-id 0
 machdive observe --mode delta_patch --out patch.jpg
 
 # 6. Arm a single-shot safe visual reflex (exact process_name match)
-machdive reflex --json '{"trigger":{"kind":"window_appear","process_name":"notepad.exe"},"then_steps":[{"op":"focus","app":"Notepad"},{"op":"paste","text":"Hello from MachDive v3.2.4!","enter":true}]}'
+machdive reflex --json '{"trigger":{"kind":"window_appear","process_name":"notepad.exe"},"then_steps":[{"op":"focus","app":"Notepad"},{"op":"paste","text":"Hello from MachDive v3.2.5!","enter":true}]}'
 
 # 7. Export a fast H.264 MP4 micro-clip from RAM
 machdive clip --seconds 1.5 --out recent.mp4

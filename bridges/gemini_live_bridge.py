@@ -1,4 +1,4 @@
-"""Google Gemini Live (`BidiGenerateContent`) bidirectional audio & vision bridge for MachDive v3.2.4.
+"""Google Gemini Live (`BidiGenerateContent`) bidirectional audio & vision bridge for MachDive v3.2.5.
 
 Protocol summary:
 - Endpoint: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
@@ -36,9 +36,10 @@ from provider_common import (  # noqa: E402
     FFmpegAudioIO,
     get_gemini_live_function_declarations,
     redact_secrets,
+    validate_bridge_ws_url,
 )
 
-DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-live-1"
 GEMINI_LIVE_WS = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -72,6 +73,8 @@ class GeminiLiveBridge:
         fps: int = 4,
         mode: str = "delta",
         transcript_policy: str = "best_effort",
+        allow_insecure_localhost: bool = False,
+        setup_timeout_secs: float = 10.0,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ValueError("GEMINI_API_KEY must be provided")
@@ -83,7 +86,13 @@ class GeminiLiveBridge:
         if not self.voice_name:
             raise ValueError("Gemini Live voice name must be non-empty")
         # NEVER append ?key=... to ws_url! Credentials travel strictly in request headers.
-        self.ws_url = (ws_url or os.environ.get("GEMINI_LIVE_URL") or GEMINI_LIVE_WS).strip()
+        raw_url = (ws_url or os.environ.get("GEMINI_LIVE_URL") or GEMINI_LIVE_WS).strip()
+        self.ws_url = validate_bridge_ws_url(
+            raw_url,
+            allowed_hosts=("generativelanguage.googleapis.com",),
+            allow_insecure_localhost=allow_insecure_localhost,
+        )
+        self.setup_timeout_secs = max(0.5, float(setup_timeout_secs))
         self.client = client or MachDiveClient(role="operator")
         self.audio_io = audio_io or FFmpegAudioIO(input_rate=16000, output_rate=24000, chunk_bytes=3200)
         self.fps = max(1, min(10, fps))
@@ -94,6 +103,9 @@ class GeminiLiveBridge:
         self._ws: Any = None
         self._ws_send_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._setup_complete_event: Optional[asyncio.Event] = None
+        self._setup_error: Optional[str] = None
+        self._go_away_received = False
         self._stopped = False
 
     def health_snapshot(self) -> Dict[str, Any]:
@@ -165,6 +177,14 @@ class GeminiLiveBridge:
         if "setupComplete" in data:
             self.health.provider_ready = True
             self.health.provider_state = "ready"
+            if self._setup_complete_event is not None:
+                self._setup_complete_event.set()
+
+        if "goAway" in data:
+            self._go_away_received = True
+            self.health.provider_state = "go_away"
+            self._stopped = True
+            return
 
         sc = data.get("serverContent")
         if isinstance(sc, dict):
@@ -213,6 +233,9 @@ class GeminiLiveBridge:
         if "error" in data:
             safe_err = redact_secrets(json.dumps(data["error"]), [self._api_key])
             self.health.set_error(safe_err, cls_name="ProviderError")
+            if self._setup_complete_event is not None and not self._setup_complete_event.is_set():
+                self._setup_error = safe_err
+                self._setup_complete_event.set()
             print(json.dumps({"bridge": "gemini_live", "event": "error", "detail": safe_err}))
 
     async def run(self, goal: Optional[str] = None, enable_video: bool = True) -> None:
@@ -296,8 +319,48 @@ class GeminiLiveBridge:
                 max_size=8 * 1024 * 1024,
             ) as gem_ws:
                 self._ws = gem_ws
-                self.health.provider_state = "connected"
+                self._setup_complete_event = asyncio.Event()
+                self._setup_error = None
+                self._go_away_received = False
+                self.health.provider_state = "awaiting_setup_complete"
+
+                async def recv_loop() -> None:
+                    try:
+                        async for raw in gem_ws:
+                            if self._stopped:
+                                break
+                            if isinstance(raw, (bytes, bytearray)):
+                                continue
+                            data: Dict[str, Any] = json.loads(raw)
+                            await self._handle_server_message(gem_ws, data)
+                    finally:
+                        if (
+                            self._setup_complete_event is not None
+                            and not self._setup_complete_event.is_set()
+                        ):
+                            self._setup_complete_event.set()
+
+                recv_task = asyncio.create_task(recv_loop())
+                tasks.append(recv_task)
                 await self._ws_send_json(gem_ws, self.build_setup_payload())
+
+                # Real handshake gate: NEVER send goal, audio, or video before setupComplete.
+                try:
+                    await asyncio.wait_for(
+                        self._setup_complete_event.wait(),
+                        timeout=self.setup_timeout_secs,
+                    )
+                except asyncio.TimeoutError as exc:
+                    self.health.provider_state = "error"
+                    raise RuntimeError(
+                        f"Gemini Live handshake timed out after {self.setup_timeout_secs:.1f}s waiting for setupComplete"
+                    ) from exc
+                if self._setup_error:
+                    self.health.provider_state = "error"
+                    raise RuntimeError(f"Gemini Live setup rejected: {self._setup_error}")
+                if not self.health.provider_ready:
+                    self.health.provider_state = "error"
+                    raise RuntimeError("Gemini Live connection closed before setupComplete")
 
                 if goal and goal.strip():
                     self.transcripts.enqueue("user", goal.strip(), intent="goal")
@@ -347,17 +410,7 @@ class GeminiLiveBridge:
                             },
                         )
 
-                async def recv_loop() -> None:
-                    async for raw in gem_ws:
-                        if self._stopped:
-                            break
-                        if isinstance(raw, (bytes, bytearray)):
-                            continue
-                        data: Dict[str, Any] = json.loads(raw)
-                        await self._handle_server_message(gem_ws, data)
-
                 tasks.append(asyncio.create_task(pump_audio()))
-                tasks.append(asyncio.create_task(recv_loop()))
                 tasks.append(asyncio.create_task(report_health_loop()))
                 if enable_video:
                     tasks.append(asyncio.create_task(local_video_reader()))

@@ -295,26 +295,50 @@ pub async fn handle_session_refresh(
         ipc_path: state.ipc_path.read().clone(),
     };
 
-    // Persist atomically BEFORE invalidating old in-memory tokens (F-02, A-11).
-    if let Err(e) = write_session_file_secure_to(&state.session_path, &session) {
+    // Persist atomically BEFORE invalidating old in-memory tokens (F-02, A-11, v3.2.5 handler fault hook).
+    let fault_mode = *state.session_fault_mode.read();
+    if let Err(e) = crate::daemon::session::write_session_file_secure_to_with_fault(
+        &state.session_path,
+        &session,
+        fault_mode,
+    ) {
         let disk_restored = if let Some(ref prev) = prev_session {
             write_session_file_secure_to(&state.session_path, prev).is_ok()
         } else {
-            false
+            true
         };
+        let disk_consistent = match (&prev_session, read_session_file_from(&state.session_path)) {
+            (Some(prev), Some(on_disk)) => {
+                on_disk.tokens.operator == prev.tokens.operator
+                    && on_disk.tokens.observer == prev.tokens.observer
+                    && on_disk.refresh_token == prev.refresh_token
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !disk_consistent {
+            state
+                .session_persistence_degraded
+                .store(true, Ordering::Release);
+        }
         let _ = finalize_strict_tx_http(
             &state,
             receipt,
             false,
             &format!(
-                "session.json write failed (prior credentials retained, disk_restored={disk_restored}): {e}"
+                "session.json write failed (prior credentials retained, disk_restored={disk_restored}, disk_consistent={disk_consistent}): {e}"
             ),
         );
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            if disk_consistent {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
             Json(json!({
                 "ok": false,
                 "disk_restored": disk_restored,
+                "disk_consistent": disk_consistent,
                 "error": "Failed to durably persist session.json; previous credentials remain valid"
             })),
         )
@@ -351,12 +375,28 @@ pub async fn handle_session_refresh(
                 .as_ref()
                 .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
                 .unwrap_or(false);
+            let disk_consistent = match (&prev_session, read_session_file_from(&state.session_path))
+            {
+                (Some(prev), Some(on_disk)) => {
+                    on_disk.tokens.operator == prev.tokens.operator
+                        && on_disk.tokens.observer == prev.tokens.observer
+                        && on_disk.refresh_token == prev.refresh_token
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !disk_consistent {
+                state
+                    .session_persistence_degraded
+                    .store(true, Ordering::Release);
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "ok": false,
                     "rollback_applied": true,
                     "disk_restored": disk_restored,
+                    "disk_consistent": disk_consistent,
                     "error": format!("Strict-audit finalization failed; refresh rolled back: {err}"),
                     "audit_sink": state.audit.sink_status()
                 })),
@@ -441,26 +481,50 @@ pub async fn handle_session_rotate(
         ipc_path: state.ipc_path.read().clone(),
     };
 
-    // Persist atomically BEFORE swapping live credentials (F-02, A-11).
-    if let Err(e) = write_session_file_secure_to(&state.session_path, &session) {
+    // Persist atomically BEFORE swapping live credentials (F-02, A-11, v3.2.5 handler fault hook).
+    let fault_mode = *state.session_fault_mode.read();
+    if let Err(e) = crate::daemon::session::write_session_file_secure_to_with_fault(
+        &state.session_path,
+        &session,
+        fault_mode,
+    ) {
         let disk_restored = if let Some(ref prev) = prev_session {
             write_session_file_secure_to(&state.session_path, prev).is_ok()
         } else {
-            false
+            true
         };
+        let disk_consistent = match (&prev_session, read_session_file_from(&state.session_path)) {
+            (Some(prev), Some(on_disk)) => {
+                on_disk.tokens.operator == prev.tokens.operator
+                    && on_disk.tokens.observer == prev.tokens.observer
+                    && on_disk.refresh_token == prev.refresh_token
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !disk_consistent {
+            state
+                .session_persistence_degraded
+                .store(true, Ordering::Release);
+        }
         let _ = finalize_strict_tx_http(
             &state,
             receipt,
             false,
             &format!(
-                "session.json write failed (prior credentials retained, disk_restored={disk_restored}): {e}"
+                "session.json write failed (prior credentials retained, disk_restored={disk_restored}, disk_consistent={disk_consistent}): {e}"
             ),
         );
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            if disk_consistent {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
             Json(json!({
                 "ok": false,
                 "disk_restored": disk_restored,
+                "disk_consistent": disk_consistent,
                 "error": "Failed to durably persist session.json; previous credentials remain valid"
             })),
         )
@@ -495,12 +559,28 @@ pub async fn handle_session_rotate(
                 .as_ref()
                 .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
                 .unwrap_or(false);
+            let disk_consistent = match (&prev_session, read_session_file_from(&state.session_path))
+            {
+                (Some(prev), Some(on_disk)) => {
+                    on_disk.tokens.operator == prev.tokens.operator
+                        && on_disk.tokens.observer == prev.tokens.observer
+                        && on_disk.refresh_token == prev.refresh_token
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !disk_consistent {
+                state
+                    .session_persistence_degraded
+                    .store(true, Ordering::Release);
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "ok": false,
                     "rollback_applied": true,
                     "disk_restored": disk_restored,
+                    "disk_consistent": disk_consistent,
                     "error": format!("Strict-audit finalization failed; rotation rolled back: {err}"),
                     "audit_sink": state.audit.sink_status()
                 })),
@@ -632,10 +712,17 @@ pub fn build_status(state: &AppState, role: Role) -> DaemonStatus {
             .saturating_sub(state.privacy_mask_updated_ms.load(Ordering::Acquire)),
         privacy_last_error: state.privacy_last_error.read().clone(),
         capture_origin: origin,
+        audit_signing_pubkey: sink.signing_pubkey_hex,
+        session_persistence_degraded: state.session_persistence_degraded.load(Ordering::Acquire),
         hud_enabled: state.hud.is_enabled(),
-        safety: state
-            .safety
-            .state_with_approvals(state.approvals.pending_count()),
+        safety: {
+            let mut s = state
+                .safety
+                .state_with_approvals(state.approvals.pending_count());
+            s.require_physical_approval = state.approvals.requires_physical_approval();
+            s.approval_pubkey_configured = state.approvals.has_approval_verifier();
+            s
+        },
     }
 }
 
@@ -802,6 +889,8 @@ pub async fn handle_approval_pending(
 pub struct ApprovalDecideBody {
     request_id: String,
     approve: bool,
+    #[serde(default)]
+    signature_hex: Option<String>,
 }
 
 pub async fn handle_approval_decide(
@@ -822,6 +911,7 @@ pub async fn handle_approval_decide(
         None
     };
 
+    let mut physical_confirmed = false;
     if req.approve {
         if let Err(e) = state.approvals.can_decide(&req.request_id, true) {
             let status = if e.contains("truncated") {
@@ -833,6 +923,22 @@ pub async fn handle_approval_decide(
             };
             return (status, Json(json!({ "ok": false, "error": e }))).into_response();
         }
+        if state.approvals.requires_physical_approval() {
+            if !state
+                .approvals
+                .consume_physical_approve(now_epoch_ms(), 15_000)
+            {
+                return (
+                    StatusCode::PRECONDITION_REQUIRED,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Physical confirmation required: press Ctrl+Alt+Shift+Y within 15 seconds before approving"
+                    })),
+                )
+                    .into_response();
+            }
+            physical_confirmed = true;
+        }
     }
 
     let receipt = if req.approve {
@@ -841,7 +947,7 @@ pub async fn handle_approval_decide(
             AuditCategory::Approval,
             "admin",
             "approval_grant",
-            &format!("id={}", req.request_id),
+            &format!("id={} physical={physical_confirmed}", req.request_id),
         ) {
             Ok(rc) => rc,
             Err(resp) => return resp,
@@ -855,13 +961,24 @@ pub async fn handle_approval_decide(
     } else {
         String::new()
     };
-    match state.approvals.decide(&req.request_id, req.approve, tok) {
+    let session_id = state.tokens.session_id();
+    match state.approvals.decide_verified(
+        &req.request_id,
+        req.approve,
+        tok,
+        &session_id,
+        req.signature_hex.as_deref(),
+        physical_confirmed,
+    ) {
         Ok(view) => {
             if let Err(resp) = finalize_strict_tx_http(
                 &state,
                 receipt,
                 true,
-                &format!("approved id={}", req.request_id),
+                &format!(
+                    "approved id={} physical={} sig_verified={}",
+                    req.request_id, view.physical_approved, view.signature_verified
+                ),
             ) {
                 return resp;
             }
@@ -870,14 +987,19 @@ pub async fn handle_approval_decide(
                     AuditCategory::Approval,
                     "admin",
                     if req.approve { "approved" } else { "denied" },
-                    format!("id={}", req.request_id),
+                    format!(
+                        "id={} physical={} sig_verified={}",
+                        req.request_id, view.physical_approved, view.signature_verified
+                    ),
                 );
             }
             Json(json!({ "ok": true, "decision": view })).into_response()
         }
         Err(e) => {
             let _ = finalize_strict_tx_http(&state, receipt, false, &e);
-            let status = if e.contains("truncated") {
+            let status = if e.contains("signature") || e.contains("Ed25519") {
+                StatusCode::FORBIDDEN
+            } else if e.contains("truncated") {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else if e.contains("already in state") {
                 StatusCode::CONFLICT
@@ -1040,10 +1162,18 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
             Some(base64::engine::general_purpose::STANDARD.encode(&rendered.bytes))
         };
         let has_image = b64.is_some();
-        if privacy_stream_epoch(state) != Ok(cur_epoch) {
-            return Err(
-                "Frame suppressed: privacy mask policy changed during observation".to_string(),
-            );
+        match privacy_stream_epoch(state) {
+            Ok(ep) if ep == cur_epoch => {}
+            Ok(_) => {
+                return Err(
+                    "Frame suppressed: privacy mask policy changed during observation".to_string(),
+                );
+            }
+            Err(reason) => {
+                return Err(format!(
+                    "Frame suppressed: privacy mask check failed ({reason})"
+                ));
+            }
         }
         return Ok(ObserveResponse {
             ok: true,
@@ -1108,11 +1238,19 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
                 && (same_or_clean
                     || (age_ms <= STALE_FRAME_MS && latest.seq.saturating_sub(c.seq) <= 6))
             {
-                if privacy_stream_epoch(state) != Ok(cur_epoch) {
-                    return Err(
-                        "Frame suppressed: privacy mask policy changed during observation"
-                            .to_string(),
-                    );
+                match privacy_stream_epoch(state) {
+                    Ok(ep) if ep == cur_epoch => {}
+                    Ok(_) => {
+                        return Err(
+                            "Frame suppressed: privacy mask policy changed during observation"
+                                .to_string(),
+                        );
+                    }
+                    Err(reason) => {
+                        return Err(format!(
+                            "Frame suppressed: privacy mask check failed ({reason})"
+                        ));
+                    }
                 }
                 let effective_age_ms = if same_or_clean { latest_age_ms } else { age_ms };
                 return Ok(ObserveResponse {
@@ -3187,7 +3325,7 @@ pub async fn handle_voice_provider_ephemeral(
             let model_raw = req
                 .model
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string());
+                .unwrap_or_else(|| "models/gemini-live-1".to_string());
             let model = match validate_provider_ident(&model_raw, "model") {
                 Ok(m) => m,
                 Err(e) => {
@@ -3403,5 +3541,164 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_atomicity_tests {
+    use super::*;
+    use crate::daemon::session::SessionFaultMode;
+    use axum::http::{header::AUTHORIZATION, HeaderValue};
+    use machdive_core::audit::AuditFaultMode;
+
+    #[tokio::test]
+    async fn handler_session_refresh_and_rotate_maintain_disk_memory_consistency_under_faults() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_sess_handler_atom_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let audit_path = dir.join("strict_wal.jsonl");
+        let sess_path = dir.join("session.json");
+
+        let mut st = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st.audit = Arc::new(machdive_core::audit::AuditLog::new_strict(64, audit_path).unwrap());
+        st.strict_audit = true;
+        st.session_path = sess_path.clone();
+        st.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_atom".into(),
+            "obs_init".into(),
+            "op_init".into(),
+            "adm_init".into(),
+            "ref_init".into(),
+            3600,
+            7200,
+        ));
+        let init_sess = SessionInfo {
+            pid: std::process::id(),
+            port: 17499,
+            session_id: "sid_atom".into(),
+            token: "op_init".into(),
+            tokens: SessionTokens {
+                observer: "obs_init".into(),
+                operator: "op_init".into(),
+            },
+            refresh_token: "ref_init".into(),
+            started_at: format_utc_rfc3339(now_epoch_secs()),
+            expires_at: format_utc_rfc3339(now_epoch_secs() + 3600),
+            max_session_expires_at: format_utc_rfc3339(now_epoch_secs() + 7200),
+            ttl_seconds: 3600,
+            privacy_mode: "blocklist".into(),
+            backend: "mock".into(),
+            ipc_path: None,
+        };
+        write_session_file_secure_to(&sess_path, &init_sess).unwrap();
+        let state = Arc::new(st);
+
+        let all_faults = [
+            SessionFaultMode::FailCreateTmp,
+            SessionFaultMode::FailAcl,
+            SessionFaultMode::FailWrite,
+            SessionFaultMode::FailSync,
+            SessionFaultMode::FailRename,
+            SessionFaultMode::FailDiskFull,
+            SessionFaultMode::FailPostRenameAcl,
+        ];
+
+        for fault in all_faults {
+            state.audit.set_fault_mode(AuditFaultMode::None);
+            *state.session_fault_mode.write() = fault;
+            let resp = handle_session_refresh(
+                State(state.clone()),
+                HeaderMap::new(),
+                Json(RefreshReq {
+                    refresh_token: "ref_init".into(),
+                }),
+            )
+            .await;
+            assert!(
+                !resp.status().is_success(),
+                "expected failure for refresh fault {fault:?}"
+            );
+            let on_disk = read_session_file_from(&sess_path).expect("session.json must exist");
+            assert_eq!(on_disk.tokens.operator, "op_init", "fault={fault:?}");
+            assert_eq!(on_disk.tokens.observer, "obs_init", "fault={fault:?}");
+            assert_eq!(on_disk.refresh_token, "ref_init", "fault={fault:?}");
+            assert!(state
+                .tokens
+                .authenticate_bearer(Some("Bearer op_init"), Role::Operator)
+                .is_ok());
+        }
+
+        // Rotate under all disk faults keeps admin + disk tokens unchanged.
+        let mut adm_hdr = HeaderMap::new();
+        adm_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_init"));
+        for fault in all_faults {
+            state.audit.set_fault_mode(AuditFaultMode::None);
+            *state.session_fault_mode.write() = fault;
+            let resp = handle_session_rotate(
+                State(state.clone()),
+                adm_hdr.clone(),
+                axum::body::Bytes::new(),
+            )
+            .await;
+            assert!(
+                !resp.status().is_success(),
+                "expected failure for rotate fault {fault:?}"
+            );
+            let on_disk = read_session_file_from(&sess_path).expect("session.json must exist");
+            assert_eq!(on_disk.tokens.operator, "op_init", "rotate fault={fault:?}");
+            assert!(state
+                .tokens
+                .authenticate_bearer(Some("Bearer adm_init"), Role::Admin)
+                .is_ok());
+        }
+
+        // Post-rename WAL finalize failure rolls back BOTH memory and disk.
+        let mut st_fin = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        let fin_dir = dir.join("fin_sub");
+        let fin_audit_path = fin_dir.join("strict_wal.jsonl");
+        let fin_sess_path = dir.join("session_fin.json");
+        st_fin.audit =
+            Arc::new(machdive_core::audit::AuditLog::new_strict(64, fin_audit_path).unwrap());
+        st_fin.strict_audit = true;
+        st_fin.session_path = fin_sess_path.clone();
+        st_fin.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_fin".into(),
+            "obs_init".into(),
+            "op_init".into(),
+            "adm_init".into(),
+            "ref_init".into(),
+            3600,
+            7200,
+        ));
+        write_session_file_secure_to(&fin_sess_path, &init_sess).unwrap();
+        let state_fin = Arc::new(st_fin);
+        *state_fin.session_fault_mode.write() = SessionFaultMode::None;
+        state_fin
+            .audit
+            .set_fault_mode(AuditFaultMode::FailFinalizeSync);
+        let resp = handle_session_refresh(
+            State(state_fin.clone()),
+            HeaderMap::new(),
+            Json(RefreshReq {
+                refresh_token: "ref_init".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let on_disk = read_session_file_from(&fin_sess_path).expect("session_fin.json must exist");
+        assert_eq!(on_disk.tokens.operator, "op_init");
+        assert_eq!(on_disk.refresh_token, "ref_init");
+        assert!(state_fin
+            .tokens
+            .authenticate_bearer(Some("Bearer op_init"), Role::Operator)
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

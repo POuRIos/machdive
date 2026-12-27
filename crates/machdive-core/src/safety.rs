@@ -93,6 +93,7 @@ struct SafetyInner {
     recent_masks: Vec<(Rect, Instant)>,
     last_takeover_reason: Option<String>,
     hardware_hooks_error: Option<String>,
+    hook_heartbeat_age_ms: Option<u64>,
     workstation_lock_state: String,
     audit_write_errors: u64,
     launch_allowlist: Vec<String>,
@@ -149,6 +150,7 @@ impl SafetyGuard {
                 recent_masks: Vec::new(),
                 last_takeover_reason: None,
                 hardware_hooks_error: None,
+                hook_heartbeat_age_ms: None,
                 workstation_lock_state: "unknown".to_string(),
                 audit_write_errors: 0,
                 launch_allowlist,
@@ -179,6 +181,14 @@ impl SafetyGuard {
         self.hardware_hooks_degraded
             .store(degraded, Ordering::Release);
         self.inner.write().hardware_hooks_error = error;
+    }
+
+    pub fn set_hook_heartbeat_age_ms(&self, age_ms: Option<u64>) {
+        self.inner.write().hook_heartbeat_age_ms = age_ms;
+    }
+
+    pub fn hook_heartbeat_age_ms(&self) -> Option<u64> {
+        self.inner.read().hook_heartbeat_age_ms
     }
 
     pub fn is_hardware_hooks_degraded(&self) -> bool {
@@ -379,6 +389,9 @@ impl SafetyGuard {
             audit_write_errors: inner.audit_write_errors,
             security_posture: security_posture.to_string(),
             pending_approvals,
+            hook_heartbeat_age_ms: inner.hook_heartbeat_age_ms,
+            require_physical_approval: false,
+            approval_pubkey_configured: false,
         }
     }
 

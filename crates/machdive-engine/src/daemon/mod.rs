@@ -131,6 +131,9 @@ pub struct DaemonConfig {
     pub allow_arbitrary_clip_paths: bool,
     pub idle_stop_secs: u64,
     pub hide_wgc_border: bool,
+    pub approval_pubkey: Option<String>,
+    pub require_physical_approval: bool,
+    pub audit_signing_key_path: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -154,6 +157,9 @@ impl Default for DaemonConfig {
             allow_arbitrary_clip_paths: false,
             idle_stop_secs: 0,
             hide_wgc_border: true,
+            approval_pubkey: None,
+            require_physical_approval: false,
+            audit_signing_key_path: None,
         }
     }
 }
@@ -184,6 +190,7 @@ pub struct AppState {
     pub safety: Arc<SafetyGuard>,
     pub events: Arc<EventTimeline>,
     pub window_cache: Arc<RwLock<CachedWindows>>,
+    pub window_refresh_lock: Arc<parking_lot::Mutex<()>>,
     pub frame_cache: Arc<RwLock<PreEncodedCache>>,
     pub frame_notify: Arc<Notify>,
     pub observe_wake: Arc<(parking_lot::Mutex<()>, parking_lot::Condvar)>,
@@ -220,6 +227,8 @@ pub struct AppState {
     pub shutdown_notify: Arc<Notify>,
     pub backend_name: String,
     pub session_path: PathBuf,
+    pub session_fault_mode: Arc<RwLock<session::SessionFaultMode>>,
+    pub session_persistence_degraded: Arc<AtomicBool>,
     pub ipc_path: RwLock<Option<String>>,
 }
 
@@ -322,12 +331,18 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     safety.set_workstation_lock_state(input.desktop_lock_state_str(), input.is_desktop_locked());
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
+    let audit_signing_key = match cfg.audit_signing_key_path.as_ref() {
+        Some(kp_path) => Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
+            kp_path,
+        )?),
+        None => None,
+    };
     let audit = if cfg.strict_audit {
         let path = cfg
             .audit_log_path
             .clone()
             .ok_or_else(|| "--strict-audit requires --audit-log <path>".to_string())?;
-        Arc::new(AuditLog::new_strict(512, path)?)
+        Arc::new(AuditLog::new_strict_with_key(512, path, audit_signing_key)?)
     } else {
         Arc::new(AuditLog::new(512, cfg.audit_log_path.clone()))
     };
@@ -352,6 +367,11 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         idempotency.seed_recovered_key(&rec_role, &rec_key, &rec_wal_id, lc_state);
     }
     let approvals = Arc::new(ApprovalStore::new());
+    if let Some(ref pubkey_spec) = cfg.approval_pubkey {
+        let verifier = machdive_core::crypto::Ed25519Verifier::from_hex_or_file(pubkey_spec)?;
+        approvals.set_approval_verifier(Some(verifier));
+    }
+    approvals.set_require_physical_approval(cfg.require_physical_approval);
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
     let (voice_tx, _) = broadcast::channel(64);
 
@@ -438,6 +458,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         safety,
         events: Arc::new(EventTimeline::new(256)),
         window_cache,
+        window_refresh_lock: Arc::new(parking_lot::Mutex::new(())),
         frame_cache: Arc::new(RwLock::new(PreEncodedCache::default())),
         frame_notify: Arc::new(Notify::new()),
         observe_wake: Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new())),
@@ -476,6 +497,8 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         shutdown_notify: shutdown_notify.clone(),
         backend_name,
         session_path: s_path.clone(),
+        session_fault_mode: Arc::new(RwLock::new(session::SessionFaultMode::None)),
+        session_persistence_degraded: Arc::new(AtomicBool::new(false)),
         ipc_path: RwLock::new(None),
     });
 

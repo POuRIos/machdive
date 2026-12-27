@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.4."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + owner-only local IPC client for MachDive v3.2.5."""
 
 from __future__ import annotations
 
@@ -130,6 +130,10 @@ class _LocalIpcHttpConn:
                     raise OSError(f"CreateEventW failed: WinError {ctypes.get_last_error()}")
                 self._handle = handle
                 self._event = ev
+                self._read_buf_size = 262144
+                self._read_buf = ctypes.create_string_buffer(self._read_buf_size)
+                self._nread = ctypes.c_uint32(0)
+                self._nwrit = ctypes.c_uint32(0)
                 return
             err = ctypes.get_last_error()
             if err == error_file_not_found:
@@ -158,11 +162,12 @@ class _LocalIpcHttpConn:
         if self._k32 is not None:
             view = memoryview(data)
             sent = 0
-            nwrit = ctypes.c_uint32(0)
+            nwrit = self._nwrit
             total = len(data)
             timeout_ms = max(50, int(eff_timeout * 1000))
             while sent < total:
-                chunk = bytes(view[sent:])
+                chunk = data if sent == 0 else bytes(view[sent:])
+                nwrit.value = 0
                 self._k32.ResetEvent(ctypes.c_void_p(self._event))
                 ov = self._overlapped_cls(hEvent=self._event)
                 ok = self._k32.WriteFile(
@@ -205,13 +210,14 @@ class _LocalIpcHttpConn:
             self._sock.settimeout(eff_timeout)
             self._sock.sendall(data)
 
-    def _read_some(self, n: int = 65536, timeout: Optional[float] = None) -> bytes:
+    def _read_some(self, n: int = 262144, timeout: Optional[float] = None) -> bytes:
         if self._closed:
             return b""
         eff_timeout = self.timeout if timeout is None else max(0.05, timeout)
         if self._k32 is not None:
-            buf = ctypes.create_string_buffer(n)
-            nread = ctypes.c_uint32(0)
+            buf = self._read_buf if n <= self._read_buf_size else ctypes.create_string_buffer(n)
+            nread = self._nread
+            nread.value = 0
             timeout_ms = max(50, int(eff_timeout * 1000))
             self._k32.ResetEvent(ctypes.c_void_p(self._event))
             ov = self._overlapped_cls(hEvent=self._event)
@@ -266,14 +272,14 @@ class _LocalIpcHttpConn:
                 return out
             if max_bytes and len(self._buf) > max_bytes:
                 raise ConnectionError("IPC HTTP header exceeds limit")
-            chunk = self._read_some(65536, timeout=timeout)
+            chunk = self._read_some(262144, timeout=timeout)
             if not chunk:
                 raise ConnectionError("EOF reading IPC HTTP header")
             self._buf.extend(chunk)
 
     def _read_exact(self, n: int, timeout: Optional[float] = None) -> bytes:
         while len(self._buf) < n:
-            chunk = self._read_some(max(65536, n - len(self._buf)), timeout=timeout)
+            chunk = self._read_some(max(262144, n - len(self._buf)), timeout=timeout)
             if not chunk:
                 raise ConnectionError("EOF reading IPC HTTP body")
             self._buf.extend(chunk)
@@ -430,7 +436,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.4 (Sentinel Velocity).
+    """Persistent HTTP/1.1 keep-alive + owner-only local IPC client for MachDive v3.2.5 (Sentinel Velocity).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.

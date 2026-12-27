@@ -325,12 +325,7 @@ mod tests {
         // Overly broad ACL MUST be rejected by verify_owner_only_acl.
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("icacls")
-                .arg(&path)
-                .args(["/grant", "*S-1-5-32-545:(R)"])
-                .creation_flags(0x0800_0000)
-                .output();
+            machdive_core::security::test_grant_broad_read_acl(&path).unwrap();
             assert!(verify_owner_only_acl(&path).is_err());
         }
         #[cfg(unix)]

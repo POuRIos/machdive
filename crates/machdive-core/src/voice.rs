@@ -408,7 +408,12 @@ pub fn redact_steps_for_response(steps: &[ActionStep]) -> Vec<ActionStep> {
     steps
         .iter()
         .map(|s| match s {
-            ActionStep::Type { text, enter } => {
+            ActionStep::Type {
+                text,
+                enter,
+                target_app,
+                target_process,
+            } => {
                 let digest = crate::security::sha256_hex(text.as_bytes());
                 ActionStep::Type {
                     text: format!(
@@ -417,12 +422,16 @@ pub fn redact_steps_for_response(steps: &[ActionStep]) -> Vec<ActionStep> {
                         &digest[..12]
                     ),
                     enter: *enter,
+                    target_app: target_app.clone(),
+                    target_process: target_process.clone(),
                 }
             }
             ActionStep::Paste {
                 text,
                 enter,
                 restore_clipboard,
+                target_app,
+                target_process,
             } => {
                 let digest = crate::security::sha256_hex(text.as_bytes());
                 ActionStep::Paste {
@@ -433,6 +442,8 @@ pub fn redact_steps_for_response(steps: &[ActionStep]) -> Vec<ActionStep> {
                     ),
                     enter: *enter,
                     restore_clipboard: *restore_clipboard,
+                    target_app: target_app.clone(),
+                    target_process: target_process.clone(),
                 }
             }
             other => other.clone(),
@@ -604,6 +615,8 @@ pub fn parse_utterance_for_mode(raw: &str, mode: InteractionMode) -> ParsedInten
                 steps: vec![ActionStep::Type {
                     text: rest.to_string(),
                     enter: false,
+                    target_app: None,
+                    target_process: None,
                 }],
                 destructive: input_requires_approval,
             };
@@ -618,6 +631,8 @@ pub fn parse_utterance_for_mode(raw: &str, mode: InteractionMode) -> ParsedInten
                     text: rest.to_string(),
                     enter: false,
                     restore_clipboard: true,
+                    target_app: None,
+                    target_process: None,
                 }],
                 destructive: input_requires_approval,
             };

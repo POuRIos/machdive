@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod compositor;
+pub mod crypto;
 pub mod diff;
 pub mod events;
 pub mod idempotency;

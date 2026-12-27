@@ -89,6 +89,24 @@ pub trait InputBackend: Send + Sync {
     fn consume_hardware_resume(&self) -> bool {
         false
     }
+    /// Returns timestamp (epoch ms) once when physical `Ctrl+Alt+Shift+Y` approval hotkey was pressed.
+    fn consume_hardware_approve(&self) -> Option<u64> {
+        None
+    }
+    /// Returns true once when physical `Ctrl+Alt+Shift+N` deny hotkey was pressed.
+    fn consume_hardware_deny(&self) -> bool {
+        false
+    }
+    /// Sends a heartbeat ping to the low-level hook thread message pump.
+    fn ping_hardware_hooks(&self) -> bool {
+        true
+    }
+    /// Returns age in ms of the last low-level hook thread heartbeat, if available.
+    fn hardware_hook_heartbeat_age_ms(&self) -> Option<u64> {
+        None
+    }
+    /// Marks hardware hooks degraded after a missed liveness heartbeat.
+    fn report_hooks_heartbeat_lost(&self, _age_ms: u64) {}
     /// Returns true if the OS workstation/desktop is locked, on a secure desktop, or unknown (fail-closed).
     fn is_desktop_locked(&self) -> bool {
         false

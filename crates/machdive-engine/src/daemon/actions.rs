@@ -575,9 +575,11 @@ pub async fn act_internal(
 
     let t_batch = Instant::now();
     let mut results = Vec::with_capacity(req.steps.len());
+    let mut batch_focused_hwnd: Option<u64> = None;
 
     for (idx, step) in req.steps.iter().enumerate() {
-        if state.input.is_desktop_locked() {
+        // `idx == 0` was just verified immediately after acquiring `act_mutex` (A-10).
+        if idx > 0 && state.input.is_desktop_locked() {
             state.safety.set_workstation_locked(true);
             state.input.release_all_held();
             let reason =
@@ -655,7 +657,13 @@ pub async fn act_internal(
         let seq_before = state.ring.latest().map(|(s, _)| s.seq).unwrap_or(0);
         let op_name = step_name(step);
 
-        let exec_res = execute_single_step(state, step, resolved_launches[idx].as_ref()).await;
+        let exec_res = execute_single_step(
+            state,
+            step,
+            resolved_launches[idx].as_ref(),
+            &mut batch_focused_hwnd,
+        )
+        .await;
         let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
 
         if state.safety.is_stopped() {
@@ -884,17 +892,80 @@ async fn interruptible_sleep(state: &AppState, total_ms: u64) -> Result<(), Stri
     Ok(())
 }
 
+/// Fail-closed target-window gate executed before any `Type` or `Paste` injection,
+/// before every 16-char `Type` chunk, and immediately before `Ctrl+V` / `Enter` in `Paste`.
+fn verify_text_injection_target(
+    state: &AppState,
+    target_app: Option<&str>,
+    target_process: Option<&str>,
+    expected_hwnd: &mut Option<u64>,
+) -> Result<(), String> {
+    let fg_hwnd = state.a11y.foreground_hwnd_id();
+    if fg_hwnd == 0 {
+        return Err("Blocked text injection: foreground window handle is unavailable".to_string());
+    }
+    let windows = state
+        .a11y
+        .try_list_windows()
+        .map_err(|e| format!("Blocked text injection: window enumeration failed ({e})"))?;
+    let fg_win = windows.iter().find(|w| w.id == fg_hwnd).ok_or_else(|| {
+        "Blocked text injection: foreground window could not be verified".to_string()
+    })?;
+
+    if state.safety.is_window_blocked(fg_win) {
+        return Err(format!(
+            "Blocked text injection: foreground window is privacy-protected (hwnd={fg_hwnd})"
+        ));
+    }
+
+    if let Some(req_proc) = target_process.map(str::trim).filter(|s| !s.is_empty()) {
+        if !fg_win.process_name.eq_ignore_ascii_case(req_proc) {
+            return Err(format!(
+                "Blocked text injection: foreground process '{}' does not match required target_process '{}'",
+                fg_win.process_name, req_proc
+            ));
+        }
+    }
+
+    if let Some(req_app) = target_app.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = req_app.to_lowercase();
+        let title_lc = fg_win.title.to_lowercase();
+        let proc_lc = fg_win.process_name.to_lowercase();
+        if !title_lc.contains(&needle) && !proc_lc.contains(&needle) {
+            return Err(format!(
+                "Blocked text injection: foreground window '{}' ({}) does not match required target_app '{}'",
+                fg_win.title, fg_win.process_name, req_app
+            ));
+        }
+    }
+
+    if let Some(pinned) = *expected_hwnd {
+        if fg_hwnd != pinned {
+            return Err(format!(
+                "Aborted text injection: foreground window changed mid-step (expected hwnd={pinned}, got hwnd={fg_hwnd})"
+            ));
+        }
+    } else {
+        *expected_hwnd = Some(fg_hwnd);
+    }
+    Ok(())
+}
+
 async fn execute_single_step(
     state: &AppState,
     step: &ActionStep,
     verified_launch_path: Option<&PathBuf>,
+    batch_focused_hwnd: &mut Option<u64>,
 ) -> Result<Option<String>, String> {
     match step {
         ActionStep::Focus { app } => {
             state.a11y.focus_window(app)?;
+            let fg = state.a11y.foreground_hwnd_id();
+            *batch_focused_hwnd = if fg != 0 { Some(fg) } else { None };
             Ok(Some(format!("focused '{app}'")))
         }
         ActionStep::Launch { command, args } => {
+            *batch_focused_hwnd = None;
             let target = verified_launch_path
                 .map(|p| p.to_string_lossy().to_string())
                 .ok_or_else(|| format!("Missing verified canonical path for '{command}'"))?;
@@ -946,6 +1017,7 @@ async fn execute_single_step(
             Ok(None)
         }
         ActionStep::Click { x, y } => {
+            *batch_focused_hwnd = None;
             state.hud.click_ripple(*x, *y);
             state.input.click(*x, *y, "left", 1)?;
             state.safety.record_synthetic_cursor(*x, *y);
@@ -1010,16 +1082,40 @@ async fn execute_single_step(
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
         }
-        ActionStep::Type { text, enter } => {
+        ActionStep::Type {
+            text,
+            enter,
+            target_app,
+            target_process,
+        } => {
+            let mut expected_hwnd = *batch_focused_hwnd;
+            verify_text_injection_target(
+                state,
+                target_app.as_deref(),
+                target_process.as_deref(),
+                &mut expected_hwnd,
+            )?;
             let chars: Vec<char> = text.chars().collect();
             for chunk in chars.chunks(16) {
                 if state.safety.is_stopped() {
                     return Err("Interrupted by emergency stop".to_string());
                 }
+                verify_text_injection_target(
+                    state,
+                    target_app.as_deref(),
+                    target_process.as_deref(),
+                    &mut expected_hwnd,
+                )?;
                 let s: String = chunk.iter().collect();
                 state.input.type_text(&s)?;
             }
             if *enter && !state.safety.is_stopped() {
+                verify_text_injection_target(
+                    state,
+                    target_app.as_deref(),
+                    target_process.as_deref(),
+                    &mut expected_hwnd,
+                )?;
                 state.input.press_combo("enter")?;
             }
             Ok(None)
@@ -1028,7 +1124,16 @@ async fn execute_single_step(
             text,
             enter,
             restore_clipboard,
+            target_app,
+            target_process,
         } => {
+            let mut expected_hwnd = *batch_focused_hwnd;
+            verify_text_injection_target(
+                state,
+                target_app.as_deref(),
+                target_process.as_deref(),
+                &mut expected_hwnd,
+            )?;
             let prev = if *restore_clipboard {
                 state.input.get_clipboard_text().ok()
             } else {
@@ -1036,9 +1141,21 @@ async fn execute_single_step(
             };
             state.input.set_clipboard_text(text)?;
             interruptible_sleep(state, 6).await?;
+            verify_text_injection_target(
+                state,
+                target_app.as_deref(),
+                target_process.as_deref(),
+                &mut expected_hwnd,
+            )?;
             state.input.press_combo("ctrl+v")?;
             if *enter {
                 interruptible_sleep(state, 6).await?;
+                verify_text_injection_target(
+                    state,
+                    target_app.as_deref(),
+                    target_process.as_deref(),
+                    &mut expected_hwnd,
+                )?;
                 state.input.press_combo("enter")?;
             }
             if let Some(old) = prev {
@@ -1233,7 +1350,12 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                 format!("scroll ({x}, {y}) delta={delta}"),
                 serde_json::json!({ "x": x, "y": y, "delta": delta }),
             ),
-            ActionStep::Type { text, enter } => {
+            ActionStep::Type {
+                text,
+                enter,
+                target_app,
+                target_process,
+            } => {
                 let text_len = text.chars().count();
                 let text_bytes = text.len();
                 let text_sha256 = sha256_hex(text.as_bytes());
@@ -1247,7 +1369,9 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                         "text_bytes": text_bytes,
                         "text_sha256": text_sha256,
                         "truncated": false,
-                        "enter": enter
+                        "enter": enter,
+                        "target_app": target_app,
+                        "target_process": target_process
                     }),
                 )
             }
@@ -1255,6 +1379,8 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                 text,
                 enter,
                 restore_clipboard,
+                target_app,
+                target_process,
             } => {
                 let text_len = text.chars().count();
                 let text_bytes = text.len();
@@ -1270,7 +1396,9 @@ pub fn preview_action_steps(steps: &[ActionStep]) -> Vec<ApprovalStepPreview> {
                         "text_sha256": text_sha256,
                         "truncated": false,
                         "enter": enter,
-                        "restore_clipboard": restore_clipboard
+                        "restore_clipboard": restore_clipboard,
+                        "target_app": target_app,
+                        "target_process": target_process
                     }),
                 )
             }
@@ -1430,10 +1558,14 @@ pub(crate) mod tests {
                 text: long_paste.clone(),
                 enter: false,
                 restore_clipboard: true,
+                target_app: None,
+                target_process: None,
             },
             ActionStep::Type {
                 text: long_type.clone(),
                 enter: true,
+                target_app: None,
+                target_process: None,
             },
         ];
 
@@ -1594,6 +1726,7 @@ pub(crate) mod tests {
             window_cache: Arc::new(parking_lot::RwLock::new(
                 crate::daemon::CachedWindows::default(),
             )),
+            window_refresh_lock: Arc::new(parking_lot::Mutex::new(())),
             frame_cache: Arc::new(parking_lot::RwLock::new(
                 crate::daemon::PreEncodedCache::default(),
             )),
@@ -1634,6 +1767,10 @@ pub(crate) mod tests {
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             backend_name: "mock".into(),
             session_path: std::env::temp_dir().join("machdive_unused_test_session.json"),
+            session_fault_mode: Arc::new(parking_lot::RwLock::new(
+                crate::daemon::session::SessionFaultMode::None,
+            )),
+            session_persistence_degraded: Arc::new(AtomicBool::new(false)),
             ipc_path: parking_lot::RwLock::new(None),
         }
     }
@@ -1755,5 +1892,247 @@ pub(crate) mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    struct RecordingInput {
+        typed: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+        pasted: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+        combos: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+    impl crate::platform::InputBackend for RecordingInput {
+        fn get_cursor_pos(&self) -> (i32, i32) {
+            (100, 100)
+        }
+        fn is_escape_pressed(&self) -> bool {
+            false
+        }
+        fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn mouse_button(&self, _x: i32, _y: i32, _button: &str, _down: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn click(&self, _x: i32, _y: i32, _button: &str, _count: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(&self, _x: i32, _y: i32, _delta: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            self.typed.lock().push(text.to_string());
+            Ok(())
+        }
+        fn press_combo(&self, combo: &str) -> Result<(), String> {
+            self.combos.lock().push(combo.to_string());
+            Ok(())
+        }
+        fn key_event(&self, _key: &str, _down: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_clipboard_text(&self) -> Result<String, String> {
+            Ok("prev_clip".into())
+        }
+        fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
+            self.pasted.lock().push(text.to_string());
+            Ok(())
+        }
+        fn release_all_held(&self) {}
+    }
+
+    struct DynamicWindowA11y {
+        fg_hwnd: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        windows: std::sync::Arc<parking_lot::RwLock<Vec<machdive_core::protocol::WindowInfo>>>,
+        switch_on_list_after: Option<(usize, u64)>,
+        list_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::platform::A11yBackend for DynamicWindowA11y {
+        fn foreground_hwnd_id(&self) -> u64 {
+            self.fg_hwnd.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn list_displays(&self) -> Vec<machdive_core::protocol::DisplayInfo> {
+            Vec::new()
+        }
+        fn list_windows(&self) -> Vec<machdive_core::protocol::WindowInfo> {
+            let n = self
+                .list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if let Some((threshold, new_hwnd)) = self.switch_on_list_after {
+                if n >= threshold {
+                    self.fg_hwnd
+                        .store(new_hwnd, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            self.windows.read().clone()
+        }
+        fn list_elements(
+            &self,
+            _app_filter: Option<&str>,
+            _max_items: usize,
+        ) -> Vec<machdive_core::protocol::UiElement> {
+            Vec::new()
+        }
+        fn focus_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn minimize_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn maximize_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn close_window(&self, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn launch_app(&self, _command: &str, _args: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn mk_win(
+        hwnd: u64,
+        title: &str,
+        proc_name: &str,
+        fg: bool,
+    ) -> machdive_core::protocol::WindowInfo {
+        machdive_core::protocol::WindowInfo {
+            id: hwnd,
+            title: title.into(),
+            process_name: proc_name.into(),
+            pid: 1000,
+            bounds: Rect::new(0, 0, 800, 600),
+            is_foreground: fg,
+            is_minimized: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_text_injection_gate_blocks_privacy_mismatch_and_mid_step_focus_change() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_p0_gate_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut state = make_test_state(dir.join("audit.jsonl"), Arc::new(AtomicUsize::new(0)));
+        let typed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pasted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let combos = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        state.input = Arc::new(Box::new(RecordingInput {
+            typed: typed.clone(),
+            pasted: pasted.clone(),
+            combos: combos.clone(),
+        }));
+
+        let fg_hwnd = Arc::new(AtomicU64::new(10));
+        let windows = Arc::new(parking_lot::RwLock::new(vec![
+            mk_win(10, "Bitwarden Vault", "Bitwarden.exe", true),
+            mk_win(20, "Notes - Notepad", "notepad.exe", false),
+        ]));
+        state.a11y = Arc::new(Box::new(DynamicWindowA11y {
+            fg_hwnd: fg_hwnd.clone(),
+            windows: windows.clone(),
+            switch_on_list_after: None,
+            list_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+
+        // 1. Privacy-blocked foreground rejects Type and Paste with zero injection.
+        let mut pinned = None;
+        let err_type = execute_single_step(
+            &state,
+            &ActionStep::Type {
+                text: "secret".into(),
+                enter: false,
+                target_app: None,
+                target_process: None,
+            },
+            None,
+            &mut pinned,
+        )
+        .await;
+        assert!(err_type.unwrap_err().contains("privacy-protected"));
+        let err_paste = execute_single_step(
+            &state,
+            &ActionStep::Paste {
+                text: "secret".into(),
+                enter: false,
+                restore_clipboard: true,
+                target_app: None,
+                target_process: None,
+            },
+            None,
+            &mut pinned,
+        )
+        .await;
+        assert!(err_paste.unwrap_err().contains("privacy-protected"));
+        assert!(typed.lock().is_empty());
+        assert!(pasted.lock().is_empty());
+
+        // 2. Non-blocked foreground with mismatched target_process / target_app is rejected.
+        fg_hwnd.store(20, std::sync::atomic::Ordering::SeqCst);
+        let mut pinned2 = None;
+        let err_proc = execute_single_step(
+            &state,
+            &ActionStep::Type {
+                text: "hello".into(),
+                enter: false,
+                target_app: None,
+                target_process: Some("code.exe".into()),
+            },
+            None,
+            &mut pinned2,
+        )
+        .await;
+        assert!(err_proc.unwrap_err().contains("target_process"));
+        assert!(typed.lock().is_empty());
+
+        // 3. Matching non-blocked foreground succeeds cleanly.
+        let mut pinned3 = None;
+        let ok_type = execute_single_step(
+            &state,
+            &ActionStep::Type {
+                text: "hello world".into(),
+                enter: false,
+                target_app: Some("Notepad".into()),
+                target_process: Some("notepad.exe".into()),
+            },
+            None,
+            &mut pinned3,
+        )
+        .await;
+        assert!(ok_type.is_ok());
+        assert_eq!(typed.lock().join(""), "hello world");
+
+        // 4. Mid-typing focus change aborts chunk 2+ immediately.
+        typed.lock().clear();
+        fg_hwnd.store(20, std::sync::atomic::Ordering::SeqCst);
+        state.a11y = Arc::new(Box::new(DynamicWindowA11y {
+            fg_hwnd: fg_hwnd.clone(),
+            windows: windows.clone(),
+            switch_on_list_after: Some((2, 10)),
+            list_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let mut pinned4 = None;
+        let err_switch = execute_single_step(
+            &state,
+            &ActionStep::Type {
+                text: "abcdefghijklmnopqrstuvwxyz0123456789".into(),
+                enter: true,
+                target_app: Some("Notepad".into()),
+                target_process: Some("notepad.exe".into()),
+            },
+            None,
+            &mut pinned4,
+        )
+        .await;
+        assert!(err_switch.is_err());
+        assert!(typed.lock().join("").len() <= 16);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

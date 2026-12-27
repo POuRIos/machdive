@@ -64,15 +64,18 @@ pub fn get_cached_windows(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo
 }
 
 /// Fast metadata-only foreground window lookup (avoids cloning all displays/windows on `/observe`).
-/// Does NOT relax ingress pixel redaction's strict 60 ms / 250 ms fail-closed window cache boundary.
+/// Does NOT relax ingress pixel redaction's strict 80 ms / 250 ms fail-closed window cache boundary.
 pub fn get_cached_foreground_window(state: &AppState) -> Option<WindowInfo> {
     let fg_now = state.a11y.foreground_hwnd_id();
+    let capture_fresh =
+        state.capture_active.load(Ordering::Acquire) && privacy_mask_is_fresh(state);
     {
         let cache = state.window_cache.read();
-        let fresh = cache
-            .updated_at
-            .map(|t| t.elapsed() < Duration::from_millis(120))
-            .unwrap_or(false);
+        let fresh = capture_fresh
+            || cache
+                .updated_at
+                .map(|t| t.elapsed() < Duration::from_millis(120))
+                .unwrap_or(false);
         if fresh && cache.fg_hwnd == fg_now && !cache.windows.is_empty() {
             return cache.windows.iter().find(|w| w.is_foreground).cloned();
         }
@@ -165,6 +168,9 @@ fn refresh_window_cache_locked_state(
 pub fn refresh_window_cache_checked(
     state: &AppState,
 ) -> Result<(Vec<DisplayInfo>, Vec<WindowInfo>), String> {
+    // Serialize background/caller refreshes to prevent concurrent EnumWindows/DWM LPC stampedes.
+    // Lock order is strictly `window_refresh_lock -> privacy_transition_lock`.
+    let _refresh_guard = state.window_refresh_lock.lock();
     let epoch_before = state.safety.policy_epoch();
     // Perform OS enumeration outside `privacy_transition_lock` so transitions never stall on Win32.
     let displays = state.a11y.list_displays();
@@ -355,6 +361,21 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+#[cfg(windows)]
+fn elevate_safety_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: Elevates only the current lightweight safety/privacy thread above normal
+    // encoder workers so privacy mask refreshes and hardware hook checks are not starved.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn elevate_safety_thread_priority() {}
 
 /// Spawns the shared hardened background pipeline used by both `daemon` and stdio `mcp`:
 /// - Thread 1 (`machdive-foveastream`): Lazy/on-demand capture + ingress redaction + auto-idle stop
@@ -552,14 +573,14 @@ pub fn spawn_background_threads(
                             .wgc_border_hidden
                             .store(cap.wgc_border_hidden(), Ordering::Release);
 
-                        // Refresh window cache synchronously if focus changed, topology shifted, or > 60 ms stale.
+                        // Refresh window cache synchronously if focus changed, topology shifted, or > 100 ms stale.
                         let fg_now = st_cap.a11y.foreground_hwnd_id();
                         let cache_stale = topo_changed || {
                             let wc = st_cap.window_cache.read();
                             wc.fg_hwnd != fg_now
                                 || wc
                                     .updated_at
-                                    .map(|u| u.elapsed() > Duration::from_millis(60))
+                                    .map(|u| u.elapsed() > Duration::from_millis(100))
                                     .unwrap_or(true)
                         };
                         let windows = if cache_stale {
@@ -719,11 +740,12 @@ pub fn spawn_background_threads(
         })
         .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
 
-    // Thread 2: WindowCache refresher (50 ms active, 250 ms idle) + periodic clip retention cleanup
+    // Thread 2: WindowCache refresher (45 ms active, 250 ms idle) + periodic clip retention cleanup
     let st_win = state.clone();
     std::thread::Builder::new()
         .name("machdive-wincache".to_string())
         .spawn(move || {
+            elevate_safety_thread_priority();
             let mut last_cleanup = Instant::now();
             while !st_win.shutdown.load(Ordering::Relaxed) {
                 let _ = refresh_window_cache(&st_win);
@@ -732,7 +754,7 @@ pub fn spawn_background_threads(
                     last_cleanup = Instant::now();
                 }
                 let sleep_ms = if st_win.capture_active.load(Ordering::Acquire) {
-                    25
+                    45
                 } else {
                     250
                 };
@@ -1076,6 +1098,7 @@ pub fn spawn_background_threads(
     std::thread::Builder::new()
         .name("machdive-safety-watch".to_string())
         .spawn(move || {
+            elevate_safety_thread_priority();
             let mut lock_check_tick = 0u32;
             let mut prev_hooks_degraded = st_safe.input.hardware_hooks_degraded();
             while !st_safe.shutdown.load(Ordering::Relaxed) {
@@ -1093,6 +1116,20 @@ pub fn spawn_background_threads(
 
                     if st_safe.input.hardware_hooks_degraded() {
                         let _ = st_safe.input.retry_hardware_hooks();
+                    } else if st_safe.input.hardware_hooks_active() {
+                        let ping_ok = st_safe.input.ping_hardware_hooks();
+                        let age_ms = st_safe.input.hardware_hook_heartbeat_age_ms();
+                        st_safe.safety.set_hook_heartbeat_age_ms(age_ms);
+                        let stale_age = age_ms.unwrap_or(0);
+                        if !ping_ok || stale_age > 3_000 {
+                            st_safe.input.report_hooks_heartbeat_lost(stale_age);
+                            st_safe.audit.record(
+                                AuditCategory::Safety,
+                                "hardware",
+                                "hooks_heartbeat_lost",
+                                format!("ping_ok={ping_ok} heartbeat_age_ms={stale_age}"),
+                            );
+                        }
                     }
                     let hooks_active = st_safe.input.hardware_hooks_active();
                     let hooks_degraded = st_safe.input.hardware_hooks_degraded();
@@ -1120,6 +1157,30 @@ pub fn spawn_background_threads(
                     st_safe
                         .safety
                         .set_audit_sink_health(sink.degraded, sink.write_errors);
+                }
+
+                // Physical hardware approval/deny hotkeys (Ctrl+Alt+Shift+Y / N).
+                if let Some(ts) = st_safe.input.consume_hardware_approve() {
+                    st_safe.approvals.record_physical_approve(ts);
+                    st_safe.audit.record(
+                        AuditCategory::Approval,
+                        "hardware",
+                        "physical_approve_attested",
+                        "Physical Ctrl+Alt+Shift+Y latched (15s single-use window)",
+                    );
+                }
+                if st_safe.input.consume_hardware_deny() {
+                    st_safe.approvals.clear_physical_approve();
+                    if let Some(req_id) = st_safe.approvals.deny_oldest_pending() {
+                        st_safe.audit.record(
+                            AuditCategory::Approval,
+                            "hardware",
+                            "physical_deny_triggered",
+                            format!(
+                                "Denied pending approval request {req_id} via Ctrl+Alt+Shift+N"
+                            ),
+                        );
+                    }
                 }
 
                 // Physical hardware resume hotkey (Ctrl+Alt+Shift+R) clears emergency stop.

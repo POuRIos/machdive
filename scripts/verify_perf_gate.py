@@ -283,14 +283,54 @@ def evaluate_perf_gate(
             f"base_p50={b_p50:.4f}ms cand_p50={c_p50:.4f}ms speedup={speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
         )
 
-    b_cyc = float((base.get("sustained") or {}).get("agent_cycles_per_sec", 0.0) or 0.0)
-    c_cyc = float((cand.get("sustained") or {}).get("agent_cycles_per_sec", 0.0) or 0.0)
+    def _ver_tuple(v: str) -> Tuple[int, ...]:
+        try:
+            return tuple(int(p) for p in v.split(".")[:3])
+        except Exception:
+            return (0, 0, 0)
+
+    is_v325_plus = _ver_tuple(expected_version) >= (3, 2, 5)
+    if is_v325_plus:
+        mdefs = manifest.get("metric_definitions") or {}
+        record(
+            "metric_definitions_present",
+            all(
+                k in mdefs
+                for k in (
+                    "A_ttfa_bridge_ms",
+                    "H_observe_throughput_per_sec",
+                    "H_real_agent_cycle_ms",
+                )
+            ),
+            f"keys={sorted(mdefs.keys())}",
+        )
+
+    b_sus = base.get("sustained") or {}
+    c_sus = cand.get("sustained") or {}
+    b_cyc = float(b_sus.get("observe_throughput_per_sec", b_sus.get("agent_cycles_per_sec", 0.0)) or 0.0)
+    c_cyc = float(c_sus.get("observe_throughput_per_sec", c_sus.get("agent_cycles_per_sec", 0.0)) or 0.0)
     cyc_ratio = (c_cyc / b_cyc) if (b_cyc > 0.0 and c_cyc > 0.0) else 0.0
     record(
-        "gate_H_agent_cycles_per_sec",
+        "gate_H_observe_throughput_per_sec" if is_v325_plus else "gate_H_agent_cycles_per_sec",
         cyc_ratio >= REQUIRED_MIN_SPEEDUP_X,
         f"base={b_cyc:.3f}/s cand={c_cyc:.3f}/s ratio={cyc_ratio:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
     )
+
+    if is_v325_plus:
+        b_real_p50 = float((base_metrics.get("H_real_agent_cycle_ms") or {}).get("p50", 0.0) or 0.0)
+        c_real_p50 = float((cand_metrics.get("H_real_agent_cycle_ms") or {}).get("p50", 0.0) or 0.0)
+        real_speedup = (b_real_p50 / c_real_p50) if (b_real_p50 > 0.0 and c_real_p50 > 0.0) else 0.0
+        record(
+            "gate_H_real_agent_cycle_ms",
+            real_speedup >= REQUIRED_MIN_SPEEDUP_X,
+            f"base_p50={b_real_p50:.4f}ms cand_p50={c_real_p50:.4f}ms speedup={real_speedup:.2f}x (min={REQUIRED_MIN_SPEEDUP_X:.1f}x)",
+        )
+        c_real_cycles = int(c_sus.get("real_agent_cycles", 0) or 0)
+        record(
+            "sustained_real_agent_cycles_positive",
+            c_real_cycles > 0,
+            f"real_agent_cycles={c_real_cycles}",
+        )
 
     b_lag_p99 = float((base_metrics.get("H_loop_lag_ms") or {}).get("p99", 0.0) or 0.0)
     c_lag_p99 = float((cand_metrics.get("H_loop_lag_ms") or {}).get("p99", 0.0) or 0.0)
@@ -447,7 +487,11 @@ def run_live_runner_check(binary: Path, expected_version: str, repo_root: Path, 
                     async def send(self, msg: Any) -> None:
                         return None
 
-                bridge = OpenAIRealtimeBridge(api_key="sk-runner-check", client=op, audio_io=audio_io)
+                bridge = OpenAIRealtimeBridge(
+                    api_key="sk-runner-check",
+                    client=op,
+                    audio_io=audio_io,
+                )
                 mws = _MockWs()
                 b64_pcm = base64.b64encode(pcm_24k).decode("ascii")
                 a_vals: List[float] = []
@@ -559,7 +603,12 @@ def main() -> int:
     ap.add_argument("--skip-md", action="store_true", help="Skip companion Markdown report check")
     ap.add_argument("--live-runner-check", action="store_true", help="Run live runner-side performance sanity check")
     ap.add_argument("--binary", type=Path, default=None, help="Path to machdive binary for --live-runner-check")
+    ap.add_argument("--sig", type=str, default=None, help="Optional Ed25519 signature file or hex for the benchmark JSON")
+    ap.add_argument("--pubkey", type=str, default=None, help="Optional Ed25519 public key file or hex (required if --sig is set)")
+    ap.add_argument("--repo-root", type=Path, default=None, help="Optional repo root override")
     args = ap.parse_args()
+    if args.repo_root is not None:
+        repo_root = args.repo_root.resolve()
 
     version = args.version or read_cargo_version(repo_root)
 
@@ -579,6 +628,24 @@ def main() -> int:
             "error": f"Missing release-gate benchmark report: {json_file.as_posix()}",
         }, indent=2))
         return 1
+
+    if args.sig:
+        if not args.pubkey:
+            print(json.dumps({"passed": False, "error": "--pubkey is required when --sig is provided"}), indent=2)
+            return 1
+        bin_path = args.binary or (repo_root / "target" / "release" / ("machdive.exe" if sys.platform == "win32" else "machdive"))
+        sig_res = subprocess.run(
+            [str(bin_path), "verify-sig", str(json_file), "--sig", args.sig, "--pubkey", args.pubkey],
+            capture_output=True,
+            text=True,
+        )
+        if sig_res.returncode != 0:
+            print(json.dumps({
+                "passed": False,
+                "error": "Ed25519 signature verification failed for benchmark JSON",
+                "stderr": sig_res.stderr.strip(),
+            }, indent=2))
+            return 1
 
     report = json.loads(json_file.read_text(encoding="utf-8"))
     result = evaluate_perf_gate(

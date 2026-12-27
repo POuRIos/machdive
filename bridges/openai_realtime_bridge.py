@@ -1,4 +1,4 @@
-"""OpenAI Realtime GA bidirectional audio & live-vision bridge for MachDive v3.2.4.
+"""OpenAI Realtime GA bidirectional audio & live-vision bridge for MachDive v3.2.5.
 
 Protocol summary (GA — no legacy `OpenAI-Beta` header):
 - Endpoint: `wss://api.openai.com/v1/realtime?model=gpt-realtime`
@@ -33,6 +33,7 @@ from provider_common import (  # noqa: E402
     FFmpegAudioIO,
     get_openai_realtime_tools,
     redact_secrets,
+    validate_bridge_ws_url,
 )
 
 DEFAULT_OPENAI_REALTIME_MODEL = "gpt-realtime"
@@ -53,6 +54,7 @@ class OpenAIRealtimeBridge:
         fps: int = 4,
         mode: str = "delta",
         transcript_policy: str = "best_effort",
+        allow_insecure_localhost: bool = False,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ValueError("OPENAI_API_KEY must be provided")
@@ -66,9 +68,14 @@ class OpenAIRealtimeBridge:
         base = (ws_url or os.environ.get("OPENAI_REALTIME_URL") or DEFAULT_OPENAI_REALTIME_BASE).strip()
         if "model=" not in base and "api.openai.com" in base:
             sep = "&" if "?" in base else "?"
-            self.ws_url = f"{base}{sep}model={self.model}"
+            candidate_url = f"{base}{sep}model={self.model}"
         else:
-            self.ws_url = base
+            candidate_url = base
+        self.ws_url = validate_bridge_ws_url(
+            candidate_url,
+            allowed_hosts=("api.openai.com",),
+            allow_insecure_localhost=allow_insecure_localhost,
+        )
         self.client = client or MachDiveClient(role="operator")
         self.audio_io = audio_io or FFmpegAudioIO(input_rate=24000, output_rate=24000)
         self.fps = max(1, min(10, fps))
