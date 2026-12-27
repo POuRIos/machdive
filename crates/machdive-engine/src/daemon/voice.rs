@@ -198,6 +198,14 @@ pub async fn execute_voice_tool_call_with_id(
                         ),
                     ));
                 }
+                BeginOutcome::StaleEpoch(existing_id) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Idempotency key belongs to a previous session epoch (tx_id={existing_id})"
+                        ),
+                    ));
+                }
                 BeginOutcome::Completed(rec) => {
                     if let Some(mut val) = rec.result {
                         if let Some(obj) = val.as_object_mut() {

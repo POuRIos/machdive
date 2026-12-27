@@ -545,20 +545,29 @@ pub async fn handle_session_rotate(
             .into_response();
     }
 
-    let snapshot = match state.tokens.commit_prepared(swap) {
-        Ok((_, snap)) => snap,
-        Err(e) => {
-            if let Some(ref prev) = prev_session {
-                let _ = write_session_file_secure_to(&state.session_path, prev);
+    let snapshot = {
+        let _epoch_guard = state.epoch_transition_lock.lock();
+        let old_epoch = state.tokens.token_epoch();
+        match state.tokens.commit_prepared(swap) {
+            Ok((_, snap)) => {
+                let (_aborted_tx, _closed_streams, _cleared_approvals) =
+                    finalize_epoch_invalidation(&state, old_epoch);
+                snap
             }
-            let _ = finalize_strict_tx_http(&state, receipt, false, "rotation epoch conflict");
-            return (
-                map_auth_err(e),
-                Json(
-                    json!({ "ok": false, "error": "Session state changed during rotation; retry" }),
-                ),
-            )
-                .into_response();
+            Err(e) => {
+                drop(_epoch_guard);
+                if let Some(ref prev) = prev_session {
+                    let _ = write_session_file_secure_to(&state.session_path, prev);
+                }
+                let _ = finalize_strict_tx_http(&state, receipt, false, "rotation epoch conflict");
+                return (
+                    map_auth_err(e),
+                    Json(
+                        json!({ "ok": false, "error": "Session state changed during rotation; retry" }),
+                    ),
+                )
+                    .into_response();
+            }
         }
     };
 
@@ -620,13 +629,54 @@ pub async fn handle_session_rotate(
     .into_response()
 }
 
+fn finalize_epoch_invalidation(state: &AppState, old_epoch: u64) -> (usize, usize, usize) {
+    let cleared_approvals = state.approvals.clear_all_for_epoch_change();
+    let aborted_tx = state
+        .idempotency
+        .abort_all_in_flight_for_epoch(old_epoch, "session_epoch_changed");
+    {
+        let mut waiters = state.idempotency_waiters.lock();
+        for notify in waiters.drain().map(|(_, n)| n) {
+            notify.notify_waiters();
+        }
+    }
+    let closed_streams = state.active_ws_live_clients.load(Ordering::Acquire)
+        + state.active_mjpeg_clients.load(Ordering::Acquire)
+        + state.ws_voice_subscribers.load(Ordering::Acquire);
+    let _ = state.voice_tx.send(json!({
+        "type": "session_epoch_changed",
+        "reason": "session_epoch_changed"
+    }));
+    state.frame_notify.notify_waiters();
+    state.stream_notify.notify_waiters();
+    (aborted_tx, closed_streams, cleared_approvals)
+}
+
 pub async fn handle_session_revoke(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     _body: axum::body::Bytes,
 ) -> Result<Json<Value>, StatusCode> {
-    check_auth(&state, &headers, Role::Admin)?;
-    state.tokens.revoke_all();
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if check_auth(&state, &headers, Role::Admin).is_err() {
+        // H2: Idempotent repeat revoke using the previously revoked admin token.
+        if state.tokens.matches_revoked_admin(auth_hdr) {
+            return Ok(Json(json!({
+                "ok": true,
+                "revoked": true,
+                "aborted_tx": 0,
+                "closed_streams": 0,
+                "cleared_approvals": 0
+            })));
+        }
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (aborted_tx, closed_streams, cleared_approvals) = {
+        let _epoch_guard = state.epoch_transition_lock.lock();
+        let old_epoch = state.tokens.token_epoch();
+        state.tokens.revoke_all();
+        finalize_epoch_invalidation(&state, old_epoch)
+    };
     {
         let _tx = state.privacy_transition_lock.lock();
         state.ring.clear_and_zeroize();
@@ -639,9 +689,17 @@ pub async fn handle_session_revoke(
         AuditCategory::Session,
         "admin",
         "revoked",
-        "All tokens revoked",
+        format!(
+            "All tokens revoked (aborted_tx={aborted_tx} closed_streams={closed_streams} cleared_approvals={cleared_approvals})"
+        ),
     );
-    Ok(Json(json!({ "ok": true, "revoked": true })))
+    Ok(Json(json!({
+        "ok": true,
+        "revoked": true,
+        "aborted_tx": aborted_tx,
+        "closed_streams": closed_streams,
+        "cleared_approvals": cleared_approvals
+    })))
 }
 
 pub async fn handle_status(
@@ -859,13 +917,15 @@ pub async fn handle_approval_request(
     let steps_preview = preview_action_steps(&req.steps);
     let summary = summarize_approval_steps(&steps_preview);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
-    match state.approvals.request(
+    let auth_epoch = state.tokens.token_epoch();
+    match state.approvals.request_with_epoch(
         req_id.clone(),
         steps_hash.clone(),
         summary,
         req.reason,
         steps_preview,
         req.ttl_secs.unwrap_or(60),
+        auth_epoch,
     ) {
         Ok(view) => {
             state.audit.record(
@@ -2187,11 +2247,17 @@ pub async fn handle_mjpeg(
     Query(q): Query<StreamQuery>,
 ) -> Result<Response, StatusCode> {
     check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
+    let auth_epoch = state.tokens.token_epoch();
     let fps = q.fps.unwrap_or(30).clamp(2, 60);
     let interval = Duration::from_millis((1000 / fps) as u64);
 
     let sub_counter = state.ws_stream_subscribers.clone();
     sub_counter.fetch_add(1, Ordering::AcqRel);
+    let mjpeg_counter = state.active_mjpeg_clients.clone();
+    mjpeg_counter.fetch_add(1, Ordering::AcqRel);
+    let mjpeg_guard = Arc::new(SubGuard {
+        counter: mjpeg_counter,
+    });
     state.capture_wanted.store(true, Ordering::Release);
     {
         let _lk = state.capture_wake.0.lock();
@@ -2202,10 +2268,13 @@ pub async fn handle_mjpeg(
     });
 
     let stream = stream::unfold(
-        (state, guard, 0u64, 0u64, Option::<Instant>::None),
-        move |(st, g, mut last_seq, mut last_epoch, mut last_emit)| async move {
+        (state, guard, mjpeg_guard, 0u64, 0u64, Option::<Instant>::None),
+        move |(st, g, mg, mut last_seq, mut last_epoch, mut last_emit)| async move {
             loop {
-                if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                if st.shutdown.load(Ordering::Relaxed)
+                    || st.tokens.is_revoked()
+                    || st.tokens.token_epoch() != auth_epoch
+                {
                     return None;
                 }
                 if let Some(prev) = last_emit {
@@ -2216,7 +2285,10 @@ pub async fn handle_mjpeg(
                             _ = st.shutdown_notify.notified() => return None,
                             _ = tokio::time::sleep(wait_left) => {}
                         }
-                        if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                        if st.shutdown.load(Ordering::Relaxed)
+                            || st.tokens.is_revoked()
+                            || st.tokens.token_epoch() != auth_epoch
+                        {
                             return None;
                         }
                     }
@@ -2229,7 +2301,10 @@ pub async fn handle_mjpeg(
 
                 let candidate = {
                     let _tx = st.privacy_transition_lock.lock();
-                    if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                    if st.shutdown.load(Ordering::Relaxed)
+                        || st.tokens.is_revoked()
+                        || st.tokens.token_epoch() != auth_epoch
+                    {
                         return None;
                     }
                     match privacy_stream_epoch(&st) {
@@ -2248,12 +2323,16 @@ pub async fn handle_mjpeg(
                 };
 
                 if let Some((cur_epoch, img)) = candidate {
-                    // Re-verify privacy & revocation immediately before yielding with zero .await gap.
+                    // Re-verify privacy, revocation, & session epoch immediately before yielding.
                     if st.shutdown.load(Ordering::Relaxed)
                         || st.tokens.is_revoked()
+                        || st.tokens.token_epoch() != auth_epoch
                         || privacy_stream_epoch(&st) != Ok(cur_epoch)
                     {
-                        if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                        if st.shutdown.load(Ordering::Relaxed)
+                            || st.tokens.is_revoked()
+                            || st.tokens.token_epoch() != auth_epoch
+                        {
                             return None;
                         }
                         continue;
@@ -2271,7 +2350,7 @@ pub async fn handle_mjpeg(
                     part.extend_from_slice(&img.bytes);
                     part.extend_from_slice(b"\r\n");
                     let chunk = Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part));
-                    return Some((chunk, (st, g, last_seq, last_epoch, last_emit)));
+                    return Some((chunk, (st, g, mg, last_seq, last_epoch, last_emit)));
                 }
 
                 tokio::select! {
@@ -2301,10 +2380,13 @@ pub async fn handle_ws_live(
     Query(q): Query<StreamQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
+    let auth_epoch = state.tokens.token_epoch();
     let send_frames = q.frames.unwrap_or(0) != 0;
     let fps = q.fps.unwrap_or(30).clamp(2, 60);
     let delta_mode = q.mode.as_deref() == Some("delta");
-    Ok(ws.on_upgrade(move |socket| ws_live_loop(socket, state, send_frames, fps, delta_mode)))
+    Ok(ws.on_upgrade(move |socket| {
+        ws_live_loop(socket, state, send_frames, fps, delta_mode, auth_epoch)
+    }))
 }
 
 async fn ws_live_loop(
@@ -2313,7 +2395,13 @@ async fn ws_live_loop(
     send_frames: bool,
     fps: u32,
     delta_mode: bool,
+    auth_epoch: u64,
 ) {
+    let live_counter = state.active_ws_live_clients.clone();
+    live_counter.fetch_add(1, Ordering::AcqRel);
+    let _live_guard = SubGuard {
+        counter: live_counter,
+    };
     let _sub_guard = if send_frames {
         let counter = if delta_mode {
             state.ws_delta_subscribers.clone()
@@ -2349,11 +2437,16 @@ async fn ws_live_loop(
         if state.shutdown.load(Ordering::Relaxed) {
             break;
         }
-        if state.tokens.is_revoked() {
+        if state.tokens.is_revoked() || state.tokens.token_epoch() != auth_epoch {
+            let reason = if state.tokens.is_revoked() {
+                "session_revoked"
+            } else {
+                "session_epoch_changed"
+            };
             let _ = socket
                 .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                     code: 1008,
-                    reason: "session_revoked".into(),
+                    reason: reason.into(),
                 })))
                 .await;
             break;
@@ -2957,12 +3050,17 @@ pub async fn handle_tx_status(
             .into_response();
     };
     match found {
-        Some(rec) => Json(json!({
-            "ok": true,
-            "transaction": rec,
-            "audit_sink": state.audit.sink_status()
-        }))
-        .into_response(),
+        Some(rec) => {
+            let stale_epoch =
+                rec.created_epoch > 0 && rec.created_epoch != state.tokens.token_epoch();
+            Json(json!({
+                "ok": true,
+                "stale_epoch": stale_epoch,
+                "transaction": rec,
+                "audit_sink": state.audit.sink_status()
+            }))
+            .into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Transaction not found" })),
@@ -3411,10 +3509,11 @@ pub async fn handle_ws_voice(
     Query(q): Query<StreamQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let role = check_stream_auth(&state, &headers, q.ticket.as_deref(), Role::Observer)?;
-    Ok(ws.on_upgrade(move |socket| ws_voice_loop(socket, state, role)))
+    let auth_epoch = state.tokens.token_epoch();
+    Ok(ws.on_upgrade(move |socket| ws_voice_loop(socket, state, role, auth_epoch)))
 }
 
-async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) {
+async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role, auth_epoch: u64) {
     state.ws_voice_subscribers.fetch_add(1, Ordering::AcqRel);
     let _sub_guard = SubGuard {
         counter: state.ws_voice_subscribers.clone(),
@@ -3435,13 +3534,33 @@ async fn ws_voice_loop(mut socket: WebSocket, state: Arc<AppState>, role: Role) 
     let mut inbound_count = 0u32;
 
     loop {
-        if state.shutdown.load(Ordering::Relaxed) || state.tokens.is_revoked() {
+        if state.shutdown.load(Ordering::Relaxed)
+            || state.tokens.is_revoked()
+            || state.tokens.token_epoch() != auth_epoch
+        {
+            if state.tokens.is_revoked() || state.tokens.token_epoch() != auth_epoch {
+                let _ = socket
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 1008,
+                        reason: "session_epoch_changed".into(),
+                    })))
+                    .await;
+            }
             break;
         }
         tokio::select! {
             ev = rx.recv() => {
                 match ev {
                     Ok(payload) => {
+                        if state.tokens.is_revoked() || state.tokens.token_epoch() != auth_epoch {
+                            let _ = socket
+                                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1008,
+                                    reason: "session_epoch_changed".into(),
+                                })))
+                                .await;
+                            break;
+                        }
                         if tokio::time::timeout(
                             WS_SEND_TIMEOUT,
                             socket.send(Message::Text(payload.to_string()))

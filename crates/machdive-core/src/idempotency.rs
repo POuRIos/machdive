@@ -72,6 +72,8 @@ pub struct ActionTransactionRecord {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub duplicate_hits: u64,
+    #[serde(default)]
+    pub created_epoch: u64,
 }
 
 /// Result of attempting to start a transaction with an optional idempotency key.
@@ -81,6 +83,7 @@ pub enum BeginOutcome {
     InFlight(String),
     Completed(Box<ActionTransactionRecord>),
     Conflict(String),
+    StaleEpoch(String),
 }
 
 struct StoreInner {
@@ -196,6 +199,18 @@ impl IdempotencyStore {
         operation: &str,
         request_hash: Option<&str>,
     ) -> BeginOutcome {
+        self.try_begin_in_epoch(role_scope, idempotency_key, tx_id, operation, request_hash, 0)
+    }
+
+    pub fn try_begin_in_epoch(
+        &self,
+        role_scope: &str,
+        idempotency_key: Option<&str>,
+        tx_id: String,
+        operation: &str,
+        request_hash: Option<&str>,
+        current_epoch: u64,
+    ) -> BeginOutcome {
         let now = now_ms();
         let mut inner = self.inner.lock();
         Self::prune_locked(&mut inner, now);
@@ -204,6 +219,12 @@ impl IdempotencyStore {
             let sk = scoped_key(role_scope, key);
             if let Some(existing_tx_id) = inner.by_key.get(&sk).cloned() {
                 if let Some(rec) = inner.by_tx_id.get_mut(&existing_tx_id) {
+                    if current_epoch > 0
+                        && rec.created_epoch > 0
+                        && rec.created_epoch != current_epoch
+                    {
+                        return BeginOutcome::StaleEpoch(existing_tx_id);
+                    }
                     if let (Some(prev_h), Some(cur_h)) = (rec.request_hash.as_deref(), request_hash)
                     {
                         if prev_h != cur_h {
@@ -238,9 +259,28 @@ impl IdempotencyStore {
             created_at_ms: now,
             updated_at_ms: now,
             duplicate_hits: 0,
+            created_epoch: current_epoch,
         };
         inner.by_tx_id.insert(tx_id.clone(), rec);
         BeginOutcome::Started(tx_id)
+    }
+
+    /// Marks all non-terminal transactions belonging to `old_epoch` (or all if `old_epoch == 0`)
+    /// as `Failed` with `reason` (H2). Returns the count of aborted transactions.
+    pub fn abort_all_in_flight_for_epoch(&self, old_epoch: u64, reason: &str) -> usize {
+        let now = now_ms();
+        let mut inner = self.inner.lock();
+        let mut aborted = 0usize;
+        for rec in inner.by_tx_id.values_mut() {
+            if !rec.state.is_terminal() && (old_epoch == 0 || rec.created_epoch == old_epoch) {
+                rec.state = ActionTxLifecycle::Failed;
+                rec.http_status = 401;
+                rec.error = Some(reason.to_string());
+                rec.updated_at_ms = now;
+                aborted = aborted.saturating_add(1);
+            }
+        }
+        aborted
     }
 
     /// Transitions a non-terminal transaction to `Failed` when aborted or cancelled before completion.
@@ -361,6 +401,7 @@ impl IdempotencyStore {
             created_at_ms: now,
             updated_at_ms: now,
             duplicate_hits: 0,
+            created_epoch: 0,
         };
         inner.by_key.insert(sk, wal_tx_id.to_string());
         inner.by_tx_id.insert(wal_tx_id.to_string(), rec);
@@ -495,6 +536,7 @@ mod tests {
                     created_at_ms: 1,
                     updated_at_ms: 1,
                     duplicate_hits: 0,
+                    created_epoch: 1,
                 },
             );
         }
@@ -528,5 +570,34 @@ mod tests {
         assert!(normalize_idempotency_key(Some("bad\nkey")).is_none());
         let big = "x".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
         assert!(normalize_idempotency_key(Some(&big)).is_none());
+    }
+
+    #[test]
+    fn h2_stale_epoch_blocks_replay_and_aborts_in_flight() {
+        let store = IdempotencyStore::new(32, 60_000);
+        let b1 = store.try_begin_in_epoch(
+            "operator",
+            Some("k-ep1"),
+            "tx-ep1".into(),
+            "act_batch",
+            Some("h1"),
+            1,
+        );
+        assert!(matches!(b1, BeginOutcome::Started(_)));
+        let aborted = store.abort_all_in_flight_for_epoch(1, "session_epoch_changed");
+        assert_eq!(aborted, 1);
+        let rec = store.get_by_tx_id("tx-ep1").unwrap();
+        assert_eq!(rec.state, ActionTxLifecycle::Failed);
+        assert_eq!(rec.error.as_deref(), Some("session_epoch_changed"));
+
+        let b2 = store.try_begin_in_epoch(
+            "operator",
+            Some("k-ep1"),
+            "tx-ep2".into(),
+            "act_batch",
+            Some("h1"),
+            2,
+        );
+        assert!(matches!(b2, BeginOutcome::StaleEpoch(ref id) if id == "tx-ep1"));
     }
 }

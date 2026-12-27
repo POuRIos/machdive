@@ -358,6 +358,23 @@ pub async fn act_internal(
     req: ActBatchRequest,
     role: Role,
 ) -> Result<ActBatchResponse, ActValidationError> {
+    let auth_epoch = state.tokens.token_epoch();
+    act_internal_with_epoch(state, req, role, auth_epoch).await
+}
+
+fn check_auth_epoch(state: &AppState, auth_epoch: u64) -> Result<(), String> {
+    if state.tokens.is_revoked() || (auth_epoch > 0 && state.tokens.token_epoch() != auth_epoch) {
+        return Err("session_epoch_changed".to_string());
+    }
+    Ok(())
+}
+
+pub async fn act_internal_with_epoch(
+    state: &AppState,
+    req: ActBatchRequest,
+    role: Role,
+    auth_epoch: u64,
+) -> Result<ActBatchResponse, ActValidationError> {
     let idem_key = normalize_idempotency_key(req.idempotency_key.as_deref());
     let req_hash = steps_fingerprint(&req.steps);
     let waiter_map_key = idem_key
@@ -369,18 +386,24 @@ pub async fn act_internal(
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
 
-    let tx_id = match state.idempotency.try_begin(
+    let tx_id = match state.idempotency.try_begin_in_epoch(
         role.as_str(),
         idem_key.as_deref(),
         proposed_tx_id,
         "act_batch",
         Some(&req_hash),
+        auth_epoch,
     ) {
         BeginOutcome::Started(id) => id,
         BeginOutcome::Completed(rec) => return replay_from_record(*rec),
         BeginOutcome::Conflict(existing_tx_id) => {
             return Err(ActValidationError::Conflict(format!(
                 "Idempotency key payload mismatch with existing tx_id={existing_tx_id}"
+            )));
+        }
+        BeginOutcome::StaleEpoch(existing_tx_id) => {
+            return Err(ActValidationError::Conflict(format!(
+                "Idempotency key belongs to a previous session epoch (tx_id={existing_tx_id})"
             )));
         }
         BeginOutcome::InFlight(existing_tx_id) => {
@@ -543,7 +566,7 @@ pub async fn act_internal(
     // Consume single-use approval_token ONLY AFTER durable write-ahead INTENT has succeeded.
     if let Some(ref tok) = req.approval_token {
         let fp = steps_fingerprint(&req.steps);
-        if let Err(e) = state.approvals.consume(tok, &fp) {
+        if let Err(e) = state.approvals.consume_in_epoch(tok, &fp, auth_epoch) {
             if let Some(rc) = wal_receipt {
                 let _ = state.audit.finalize_transaction(rc, false, &e);
             }
@@ -578,6 +601,44 @@ pub async fn act_internal(
     let mut batch_focused_hwnd: Option<u64> = None;
 
     for (idx, step) in req.steps.iter().enumerate() {
+        // H2: Abort immediately if session was rotated or revoked during this batch.
+        if let Err(reason) = check_auth_epoch(state, auth_epoch) {
+            state.input.release_all_held();
+            state.audit.record(
+                AuditCategory::Session,
+                role.as_str(),
+                "aborted_epoch_changed",
+                format!("Aborted action batch at step {idx}: {reason}"),
+            );
+            if let Some(rc) = wal_receipt {
+                let _ = state.audit.finalize_transaction(rc, false, &reason);
+            }
+            let resp = ActBatchResponse {
+                ok: false,
+                executed_steps: idx,
+                total_duration_ms: t_batch.elapsed().as_secs_f32() * 1000.0,
+                paused_by_human: false,
+                blocked_reason: Some(reason.clone()),
+                results,
+                observation: None,
+                tx_id: Some(tx_id.clone()),
+                tx_state: Some(ActionTxLifecycle::Failed.as_str().to_string()),
+                wal_tx_id: wal_tx_id.clone(),
+                idempotent_replay: false,
+                action_executed: idx > 0,
+            };
+            state.idempotency.complete(
+                &tx_id,
+                ActionTxLifecycle::Failed,
+                idx > 0,
+                idx,
+                wal_tx_id,
+                401,
+                serde_json::to_value(&resp).ok(),
+                Some(reason),
+            );
+            return Ok(resp);
+        }
         // `idx == 0` was just verified immediately after acquiring `act_mutex` (A-10).
         if idx > 0 && state.input.is_desktop_locked() {
             state.safety.set_workstation_locked(true);
@@ -662,6 +723,7 @@ pub async fn act_internal(
             step,
             resolved_launches[idx].as_ref(),
             &mut batch_focused_hwnd,
+            auth_epoch,
         )
         .await;
         let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
@@ -956,7 +1018,9 @@ async fn execute_single_step(
     step: &ActionStep,
     verified_launch_path: Option<&PathBuf>,
     batch_focused_hwnd: &mut Option<u64>,
+    auth_epoch: u64,
 ) -> Result<Option<String>, String> {
+    check_auth_epoch(state, auth_epoch)?;
     match step {
         ActionStep::Focus { app } => {
             state.a11y.focus_window(app)?;
@@ -1100,6 +1164,7 @@ async fn execute_single_step(
                 if state.safety.is_stopped() {
                     return Err("Interrupted by emergency stop".to_string());
                 }
+                check_auth_epoch(state, auth_epoch)?;
                 verify_text_injection_target(
                     state,
                     target_app.as_deref(),
@@ -1110,6 +1175,7 @@ async fn execute_single_step(
                 state.input.type_text(&s)?;
             }
             if *enter && !state.safety.is_stopped() {
+                check_auth_epoch(state, auth_epoch)?;
                 verify_text_injection_target(
                     state,
                     target_app.as_deref(),
@@ -1736,6 +1802,9 @@ pub(crate) mod tests {
             stream_notify: Arc::new(tokio::sync::Notify::new()),
             ws_stream_subscribers: Arc::new(AtomicUsize::new(0)),
             ws_delta_subscribers: Arc::new(AtomicUsize::new(0)),
+            active_ws_live_clients: Arc::new(AtomicUsize::new(0)),
+            active_mjpeg_clients: Arc::new(AtomicUsize::new(0)),
+            epoch_transition_lock: Arc::new(parking_lot::Mutex::new(())),
             last_observe_ms: Arc::new(AtomicU64::new(0)),
             capture_healthy: Arc::new(AtomicBool::new(true)),
             capture_errors: Arc::new(AtomicU64::new(0)),
@@ -2041,6 +2110,7 @@ pub(crate) mod tests {
             list_calls: Arc::new(AtomicUsize::new(0)),
         }));
 
+        let cur_epoch = state.tokens.token_epoch();
         // 1. Privacy-blocked foreground rejects Type and Paste with zero injection.
         let mut pinned = None;
         let err_type = execute_single_step(
@@ -2053,6 +2123,7 @@ pub(crate) mod tests {
             },
             None,
             &mut pinned,
+            cur_epoch,
         )
         .await;
         assert!(err_type.unwrap_err().contains("privacy-protected"));
@@ -2067,6 +2138,7 @@ pub(crate) mod tests {
             },
             None,
             &mut pinned,
+            cur_epoch,
         )
         .await;
         assert!(err_paste.unwrap_err().contains("privacy-protected"));
@@ -2086,6 +2158,7 @@ pub(crate) mod tests {
             },
             None,
             &mut pinned2,
+            cur_epoch,
         )
         .await;
         assert!(err_proc.unwrap_err().contains("target_process"));
@@ -2103,6 +2176,7 @@ pub(crate) mod tests {
             },
             None,
             &mut pinned3,
+            cur_epoch,
         )
         .await;
         assert!(ok_type.is_ok());
@@ -2128,10 +2202,30 @@ pub(crate) mod tests {
             },
             None,
             &mut pinned4,
+            cur_epoch,
         )
         .await;
         assert!(err_switch.is_err());
         assert!(typed.lock().join("").len() <= 16);
+
+        // 5. H2: Stale auth_epoch aborts Type with zero injected characters.
+        typed.lock().clear();
+        let mut pinned5 = None;
+        let err_epoch = execute_single_step(
+            &state,
+            &ActionStep::Type {
+                text: "should-not-type".into(),
+                enter: false,
+                target_app: Some("Notepad".into()),
+                target_process: Some("notepad.exe".into()),
+            },
+            None,
+            &mut pinned5,
+            cur_epoch + 99,
+        )
+        .await;
+        assert_eq!(err_epoch.unwrap_err(), "session_epoch_changed");
+        assert!(typed.lock().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

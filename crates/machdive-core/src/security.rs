@@ -110,6 +110,7 @@ struct TokenState {
     ttl_secs: u64,
     max_session_secs: u64,
     revoked: bool,
+    revoked_admin_hash: Option<String>,
     ws_tickets: HashMap<String, WsTicket>,
 }
 
@@ -195,6 +196,7 @@ impl SessionTokenStore {
                 ttl_secs: ttl,
                 max_session_secs: max_secs,
                 revoked: false,
+                revoked_admin_hash: None,
                 ws_tickets: HashMap::new(),
             }),
         }
@@ -202,6 +204,34 @@ impl SessionTokenStore {
 
     pub fn session_id(&self) -> String {
         self.inner.read().session_id.clone()
+    }
+
+    /// Monotonically increasing session credential epoch bumped on every refresh, rotate, rollback, or revoke (H2).
+    pub fn token_epoch(&self) -> u64 {
+        self.inner.read().token_epoch
+    }
+
+    /// Checks whether an `Authorization: Bearer <token>` header matches the admin token that was
+    /// revoked on this session. Strictly for making `POST /session/revoke` idempotent (H2).
+    pub fn matches_revoked_admin(&self, auth_header: Option<&str>) -> bool {
+        let Some(raw) = auth_header else {
+            return false;
+        };
+        let Some(tok) = raw.strip_prefix("Bearer ") else {
+            return false;
+        };
+        if tok.is_empty() {
+            return false;
+        }
+        let presented_hash = sha256_hex(tok.as_bytes());
+        let st = self.inner.read();
+        if !st.revoked {
+            return false;
+        }
+        match st.revoked_admin_hash.as_deref() {
+            Some(saved) => ct_eq(presented_hash.as_bytes(), saved.as_bytes()),
+            None => false,
+        }
     }
 
     pub fn expires_in_secs(&self) -> u64 {
@@ -645,10 +675,16 @@ impl SessionTokenStore {
         st.ws_tickets.clear();
     }
 
-    /// Immediately revokes all tokens and live WS tickets for this session.
+    /// Immediately revokes all tokens and live WS tickets for this session, bumps `token_epoch`,
+    /// and retains a SHA-256 hash of the revoked admin token so repeated `POST /session/revoke`
+    /// calls remain idempotent.
     pub fn revoke_all(&self) {
         let mut st = self.inner.write();
+        if !st.revoked && !st.admin_token.is_empty() {
+            st.revoked_admin_hash = Some(sha256_hex(st.admin_token.as_bytes()));
+        }
         st.revoked = true;
+        st.token_epoch = st.token_epoch.wrapping_add(1);
         st.ws_tickets.clear();
         st.observer_token.zeroize();
         st.operator_token.zeroize();
@@ -715,6 +751,7 @@ struct ApprovalRecord {
     token: Option<Zeroizing<String>>,
     physical_approved: bool,
     signature_verified: bool,
+    created_epoch: u64,
 }
 
 /// Out-of-band single-use human approval store binding approvals to exact SHA-256 action hashes,
@@ -797,6 +834,24 @@ impl ApprovalStore {
         map.retain(|_, r| r.expires_at > now && r.state != ApprovalState::Consumed);
     }
 
+    /// Clears all pending requests, approved-but-unconsumed tokens, and the physical approval latch
+    /// on session rotate or revoke (H2). Returns the count of invalidated records.
+    pub fn clear_all_for_epoch_change(&self) -> usize {
+        self.clear_physical_approve();
+        let mut map = self.inner.write();
+        let mut cleared = 0usize;
+        for rec in map.values_mut() {
+            if matches!(rec.state, ApprovalState::Pending | ApprovalState::Approved) {
+                cleared = cleared.saturating_add(1);
+            }
+            if let Some(mut tok) = rec.token.take() {
+                tok.zeroize();
+            }
+        }
+        map.clear();
+        cleared
+    }
+
     pub fn request(
         &self,
         request_id: String,
@@ -805,6 +860,28 @@ impl ApprovalStore {
         reason: String,
         steps_preview: Vec<ApprovalStepPreview>,
         ttl_secs: u64,
+    ) -> Result<PendingApprovalView, String> {
+        self.request_with_epoch(
+            request_id,
+            steps_hash,
+            summary,
+            reason,
+            steps_preview,
+            ttl_secs,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_with_epoch(
+        &self,
+        request_id: String,
+        steps_hash: String,
+        summary: String,
+        reason: String,
+        steps_preview: Vec<ApprovalStepPreview>,
+        ttl_secs: u64,
+        created_epoch: u64,
     ) -> Result<PendingApprovalView, String> {
         let mut map = self.inner.write();
         let now = Instant::now();
@@ -824,6 +901,7 @@ impl ApprovalStore {
             token: None,
             physical_approved: false,
             signature_verified: false,
+            created_epoch,
         };
         let view = PendingApprovalView {
             request_id: rec.request_id.clone(),
@@ -968,31 +1046,45 @@ impl ApprovalStore {
         })
     }
 
-    /// Read-only check that an approval token is valid, approved, unexpired, and matches `expected_steps_hash`.
-    /// Call before durable write-ahead audit `INTENT` so a failed audit write never consumes the token.
+    /// Read-only check that an approval token is valid, approved, unexpired, matches `expected_steps_hash`,
+    /// and (when `current_epoch > 0`) belongs to the active session epoch (H2).
     pub fn verify_unconsumed(
         &self,
         approval_token: &str,
         expected_steps_hash: &str,
+    ) -> Result<(), String> {
+        self.verify_unconsumed_in_epoch(approval_token, expected_steps_hash, 0)
+    }
+
+    pub fn verify_unconsumed_in_epoch(
+        &self,
+        approval_token: &str,
+        expected_steps_hash: &str,
+        current_epoch: u64,
     ) -> Result<(), String> {
         if approval_token.is_empty() {
             return Err("Empty approval_token".to_string());
         }
         let map = self.inner.read();
         let now = Instant::now();
-        let mut matched_hash: Option<String> = None;
+        let mut matched: Option<(String, u64)> = None;
         for rec in map.values() {
             if rec.state == ApprovalState::Approved && rec.expires_at > now {
                 if let Some(ref tok) = rec.token {
                     if ct_eq(approval_token.as_bytes(), tok.as_bytes()) {
-                        matched_hash = Some(rec.steps_hash.clone());
+                        matched = Some((rec.steps_hash.clone(), rec.created_epoch));
                     }
                 }
             }
         }
-        let Some(steps_hash) = matched_hash else {
+        let Some((steps_hash, created_epoch)) = matched else {
             return Err("Invalid, expired, or already-used approval_token".to_string());
         };
+        if current_epoch > 0 && created_epoch > 0 && created_epoch != current_epoch {
+            return Err(
+                "Approval token epoch mismatch (session rotated or revoked)".to_string(),
+            );
+        }
         if !ct_eq(expected_steps_hash.as_bytes(), steps_hash.as_bytes()) {
             return Err("approval_token does not match the submitted action steps".to_string());
         }
@@ -1024,8 +1116,18 @@ impl ApprovalStore {
         Ok(())
     }
 
-    /// Atomically consumes a single-use approval token if it matches `expected_steps_hash`.
+    /// Atomically consumes a single-use approval token if it matches `expected_steps_hash`
+    /// and (when `current_epoch > 0`) belongs to the active session epoch (H2).
     pub fn consume(&self, approval_token: &str, expected_steps_hash: &str) -> Result<(), String> {
+        self.consume_in_epoch(approval_token, expected_steps_hash, 0)
+    }
+
+    pub fn consume_in_epoch(
+        &self,
+        approval_token: &str,
+        expected_steps_hash: &str,
+        current_epoch: u64,
+    ) -> Result<(), String> {
         if approval_token.is_empty() {
             return Err("Empty approval_token".to_string());
         }
@@ -1049,6 +1151,11 @@ impl ApprovalStore {
         let rec = map
             .get_mut(&id)
             .ok_or_else(|| "Approval record missing".to_string())?;
+        if current_epoch > 0 && rec.created_epoch > 0 && rec.created_epoch != current_epoch {
+            return Err(
+                "Approval token epoch mismatch (session rotated or revoked)".to_string(),
+            );
+        }
         if !ct_eq(expected_steps_hash.as_bytes(), rec.steps_hash.as_bytes()) {
             return Err("approval_token does not match the submitted action steps".to_string());
         }
@@ -2348,5 +2455,50 @@ mod tests {
         assert!(verify_owner_only_acl(&file).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h2_epoch_change_clears_approvals_latch_and_rejects_old_tokens() {
+        let tokens = SessionTokenStore::new(
+            "sid".into(),
+            "obs1".into(),
+            "op1".into(),
+            "adm1".into(),
+            "ref1".into(),
+            3600,
+            7200,
+        );
+        let e1 = tokens.token_epoch();
+        let approvals = ApprovalStore::new();
+        approvals.record_physical_approve(1_000);
+        approvals
+            .request_with_epoch(
+                "req_ep1".into(),
+                "hash1".into(),
+                "sum".into(),
+                "reason".into(),
+                Vec::new(),
+                60,
+                e1,
+            )
+            .unwrap();
+        let decided = approvals
+            .decide("req_ep1", true, "atok_ep1".into())
+            .unwrap();
+        let tok = decided.approval_token.unwrap();
+        assert!(approvals.verify_unconsumed_in_epoch(&tok, "hash1", e1).is_ok());
+        assert!(approvals
+            .verify_unconsumed_in_epoch(&tok, "hash1", e1 + 1)
+            .is_err());
+
+        let cleared = approvals.clear_all_for_epoch_change();
+        assert_eq!(cleared, 1);
+        assert!(!approvals.consume_physical_approve(1_500, 15_000));
+        assert!(approvals.verify_unconsumed_in_epoch(&tok, "hash1", e1).is_err());
+
+        tokens.revoke_all();
+        assert!(tokens.token_epoch() > e1);
+        assert!(tokens.matches_revoked_admin(Some("Bearer adm1")));
+        assert!(!tokens.matches_revoked_admin(Some("Bearer op1")));
     }
 }
