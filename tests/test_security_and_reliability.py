@@ -246,8 +246,13 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             (w.get("process_name") for w in wins if w.get("is_foreground") and w.get("process_name")),
             "explorer.exe",
         )
+        steps = [{"op": "press", "combo": "escape", "target_process": fg_proc}]
+        req_res = self.op.request_approval(steps, reason="synthetic esc hook test")
+        dec = self.admin.decide_approval(req_res["approval"]["request_id"], approve=True)
+        app_tok = dec["decision"]["approval_token"]
         res = self.op.act(
-            [{"op": "press", "combo": "escape", "target_process": fg_proc}],
+            steps,
+            approval_token=app_tok,
             settle_after=False,
             return_observation=False,
         )
