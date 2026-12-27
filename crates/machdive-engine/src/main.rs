@@ -5,7 +5,7 @@ mod video_clip;
 use crate::daemon::actions::ActValidationError;
 use crate::daemon::{
     act_internal, build_status, dispatch_mcp_request, managed_clips_dir, observe_internal,
-    read_session_file, redact_frame_in_place, reflex_internal, run_daemon, session_file_path,
+    pipeline, read_session_file, reflex_internal, run_daemon, session_file_path,
     spawn_background_threads, watch_internal, AppState, CachedWindows, DaemonConfig,
     PreEncodedCache,
 };
@@ -611,42 +611,11 @@ async fn cmd_mcp(args: &[String]) -> Result<(), String> {
         strict_audit,
     )?);
 
-    let windows_init = {
-        let displays = state.a11y.list_displays();
-        let windows = state.a11y.list_windows();
-        let fg = state.a11y.foreground_hwnd_id();
-        let mut wc = state.window_cache.write();
-        wc.displays = displays;
-        wc.windows = windows.clone();
-        wc.fg_hwnd = fg;
-        wc.updated_at = Some(Instant::now());
-        windows
-    };
-
     let mut initial_capturer = initial_capturer;
-    if let Some(cap) = initial_capturer.as_mut() {
-        if let Ok(CaptureOutcome::Frame {
-            width,
-            height,
-            origin_x,
-            origin_y,
-            mut bgra,
-            backend,
-        }) = cap.capture_frame(200)
-        {
-            let rc = redact_frame_in_place(
-                &state,
-                &mut bgra,
-                width,
-                height,
-                origin_x,
-                origin_y,
-                &windows_init,
-            );
-            ring.push_redacted_frame_at(
-                bgra, width, height, origin_x, origin_y, 1.0, 0.0, rc, backend,
-            );
-        }
+    if let Err(err) = pipeline::refresh_window_cache_checked(&state) {
+        pipeline::invalidate_frames_fail_closed(&state, err);
+    } else if let Some(cap) = initial_capturer.as_mut() {
+        pipeline::prime_first_frame(&state, cap);
     }
 
     spawn_background_threads(state.clone(), initial_capturer)?;
@@ -730,36 +699,10 @@ fn make_oneshot_state() -> Result<AppState, String> {
         None,
         false,
     )?;
-    let windows = st.a11y.list_windows();
-    {
-        let mut wc = st.window_cache.write();
-        wc.displays = st.a11y.list_displays();
-        wc.windows = windows.clone();
-        wc.fg_hwnd = st.a11y.foreground_hwnd_id();
-        wc.updated_at = Some(Instant::now());
-    }
-    let t0 = Instant::now();
-    if let Ok(CaptureOutcome::Frame {
-        width,
-        height,
-        origin_x,
-        origin_y,
-        mut bgra,
-        backend,
-    }) = cap.capture_frame(250)
-    {
-        let rc = redact_frame_in_place(&st, &mut bgra, width, height, origin_x, origin_y, &windows);
-        st.ring.push_redacted_frame_at(
-            bgra,
-            width,
-            height,
-            origin_x,
-            origin_y,
-            t0.elapsed().as_secs_f32() * 1000.0,
-            0.0,
-            rc,
-            backend,
-        );
+    if let Err(err) = pipeline::refresh_window_cache_checked(&st) {
+        pipeline::invalidate_frames_fail_closed(&st, err);
+    } else {
+        pipeline::prime_first_frame(&st, &mut cap);
     }
     Ok(st)
 }
@@ -1027,7 +970,9 @@ fn cmd_clip_client(args: &[String]) -> Result<(), String> {
         Some(&tmp),
         false,
     )?;
-    let frames = st.ring.window_seconds(seconds);
+    let cur_epoch = pipeline::privacy_stream_epoch(&st)
+        .map_err(|r| format!("Clip suppressed: privacy check failed ({r})"))?;
+    let frames = st.ring.window_seconds_for_epoch(seconds, cur_epoch);
     let resp = encode_ring_clip(&frames, 30, target)?;
     println!(
         "{}",

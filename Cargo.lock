@@ -459,7 +459,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "machdive-core"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "image",
  "jpeg-encoder",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "machdive-engine"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "axum",
  "base64",

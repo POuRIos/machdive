@@ -1,4 +1,4 @@
-"""OpenAI Realtime GA bidirectional audio & live-vision bridge for MachDive v3.2.3.
+"""OpenAI Realtime GA bidirectional audio & live-vision bridge for MachDive v3.2.4.
 
 Protocol summary (GA — no legacy `OpenAI-Beta` header):
 - Endpoint: `wss://api.openai.com/v1/realtime?model=gpt-realtime`

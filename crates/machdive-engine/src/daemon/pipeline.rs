@@ -97,7 +97,51 @@ pub fn get_cached_windows_for_metadata(state: &AppState) -> (Vec<DisplayInfo>, V
     refresh_window_cache(state)
 }
 
-pub fn refresh_window_cache_checked(
+/// Returns `true` when the privacy mask cache was refreshed within `MAX_PRIVACY_MASK_AGE_MS`.
+pub fn privacy_mask_is_fresh(state: &AppState) -> bool {
+    now_epoch_ms().saturating_sub(state.privacy_mask_updated_ms.load(Ordering::Acquire))
+        <= crate::daemon::MAX_PRIVACY_MASK_AGE_MS
+}
+
+/// Unified fail-closed privacy gate shared by `/observe`, `/ws/live`, `/stream/mjpeg`, and `/clip`.
+/// Returns the active `policy_epoch` when pixels may safely be exposed, or a short reason code.
+pub fn privacy_stream_epoch(state: &AppState) -> Result<u64, &'static str> {
+    if state.privacy_publishing_paused.load(Ordering::Acquire) {
+        return Err("privacy_transition");
+    }
+    if !state.privacy_healthy.load(Ordering::Acquire) {
+        return Err("privacy_suppressed");
+    }
+    if !privacy_mask_is_fresh(state) {
+        return Err("privacy_mask_stale");
+    }
+    Ok(state.safety.policy_epoch())
+}
+
+/// Immediately purges/zeroizes all ring & pre-encoded cache frames, marks privacy & capture
+/// unhealthy, records the error, and wakes both frame and stream subscribers so live streams
+/// emit fail-closed telemetry immediately.
+pub fn invalidate_frames_fail_closed(state: &AppState, err: String) {
+    {
+        let _tx = state.privacy_transition_lock.lock();
+        state.ring.clear_and_zeroize();
+        state.frame_cache.write().clear_and_zeroize();
+        state.privacy_healthy.store(false, Ordering::Release);
+        state.capture_healthy.store(false, Ordering::Release);
+        state.privacy_errors.fetch_add(1, Ordering::Relaxed);
+        state
+            .privacy_suppressed_frames
+            .fetch_add(1, Ordering::Relaxed);
+        *state.privacy_last_error.write() = Some(err);
+    }
+    state.frame_notify.notify_waiters();
+    state.stream_notify.notify_waiters();
+    state.observe_wake.1.notify_all();
+    state.stream_wake.1.notify_all();
+}
+
+/// Refreshes window cache when the caller already holds `privacy_transition_lock`.
+fn refresh_window_cache_locked_state(
     state: &AppState,
 ) -> Result<(Vec<DisplayInfo>, Vec<WindowInfo>), String> {
     let displays = state.a11y.list_displays();
@@ -118,13 +162,45 @@ pub fn refresh_window_cache_checked(
     Ok((displays, windows))
 }
 
+pub fn refresh_window_cache_checked(
+    state: &AppState,
+) -> Result<(Vec<DisplayInfo>, Vec<WindowInfo>), String> {
+    let epoch_before = state.safety.policy_epoch();
+    // Perform OS enumeration outside `privacy_transition_lock` so transitions never stall on Win32.
+    let displays = state.a11y.list_displays();
+    let windows = state.a11y.try_list_windows()?;
+    let fg_hwnd = state.a11y.foreground_hwnd_id();
+    {
+        let _tx = state.privacy_transition_lock.lock();
+        // Do not let a slow pre-transition enumeration overwrite state or flip privacy_healthy=true
+        // after a policy transition has bumped policy_epoch or paused publishing.
+        if state.safety.policy_epoch() != epoch_before
+            || state.privacy_publishing_paused.load(Ordering::Acquire)
+        {
+            let cache = state.window_cache.read();
+            return Ok((cache.displays.clone(), cache.windows.clone()));
+        }
+        {
+            let mut cache = state.window_cache.write();
+            cache.displays = displays.clone();
+            cache.windows = windows.clone();
+            cache.fg_hwnd = fg_hwnd;
+            cache.updated_at = Some(Instant::now());
+        }
+        state
+            .privacy_mask_updated_ms
+            .store(now_epoch_ms(), Ordering::Release);
+        state.privacy_healthy.store(true, Ordering::Release);
+        *state.privacy_last_error.write() = None;
+    }
+    Ok((displays, windows))
+}
+
 pub fn refresh_window_cache(state: &AppState) -> (Vec<DisplayInfo>, Vec<WindowInfo>) {
     match refresh_window_cache_checked(state) {
         Ok(res) => res,
         Err(err) => {
-            state.privacy_healthy.store(false, Ordering::Release);
-            state.privacy_errors.fetch_add(1, Ordering::Relaxed);
-            *state.privacy_last_error.write() = Some(err);
+            invalidate_frames_fail_closed(state, err);
             let cache = state.window_cache.read();
             (cache.displays.clone(), cache.windows.clone())
         }
@@ -165,56 +241,64 @@ pub fn transition_privacy_policy<F>(state: &AppState, mutate: F) -> Result<u64, 
 where
     F: FnOnce() -> Result<(), String>,
 {
-    let _guard = state.privacy_transition_lock.lock();
-    state
-        .privacy_publishing_paused
-        .store(true, Ordering::Release);
-
-    state.ring.clear_and_zeroize();
-    {
-        let mut fc = state.frame_cache.write();
-        fc.foveal = None;
-        fc.delta_patch = None;
-        fc.stream = None;
-    }
-
-    let mutate_res = mutate();
-    if let Err(err) = mutate_res {
+    let result = {
+        let _guard = state.privacy_transition_lock.lock();
         state
             .privacy_publishing_paused
-            .store(false, Ordering::Release);
-        return Err(err);
-    }
+            .store(true, Ordering::Release);
 
-    let new_epoch = state.safety.policy_epoch();
-    match refresh_window_cache_checked(state) {
-        Ok(_) => {
+        state.ring.clear_and_zeroize();
+        state.frame_cache.write().clear_and_zeroize();
+        // Wake subscribers immediately so active streams blank stale pixels during refresh.
+        state.frame_notify.notify_waiters();
+        state.stream_notify.notify_waiters();
+
+        let epoch_before = state.safety.policy_epoch();
+        let mutate_res = mutate();
+        if let Err(err) = mutate_res {
             state
                 .privacy_publishing_paused
                 .store(false, Ordering::Release);
-            state.frame_notify.notify_waiters();
-            state.stream_notify.notify_waiters();
-            state.observe_wake.1.notify_all();
-            state.stream_wake.1.notify_all();
-            Ok(new_epoch)
+            return Err(err);
         }
-        Err(err) => {
-            state.privacy_healthy.store(false, Ordering::Release);
-            state.capture_healthy.store(false, Ordering::Release);
-            state.privacy_errors.fetch_add(1, Ordering::Relaxed);
-            state
-                .privacy_suppressed_frames
-                .fetch_add(1, Ordering::Relaxed);
-            *state.privacy_last_error.write() = Some(err.clone());
-            // Keep ring & frame cache empty; privacy_healthy=false suppresses all downstream frames.
-            state
-                .privacy_publishing_paused
-                .store(false, Ordering::Release);
-            Err(format!(
-                "Privacy policy transition failed closed (window enumeration error): {err}"
-            ))
+
+        if state.safety.policy_epoch() == epoch_before {
+            state.safety.bump_policy_epoch();
         }
-    }
+        let new_epoch = state.safety.policy_epoch();
+        match refresh_window_cache_locked_state(state) {
+            Ok(_) => {
+                state
+                    .privacy_publishing_paused
+                    .store(false, Ordering::Release);
+                Ok(new_epoch)
+            }
+            Err(err) => {
+                state.ring.clear_and_zeroize();
+                state.frame_cache.write().clear_and_zeroize();
+                state.privacy_healthy.store(false, Ordering::Release);
+                state.capture_healthy.store(false, Ordering::Release);
+                state.privacy_errors.fetch_add(1, Ordering::Relaxed);
+                state
+                    .privacy_suppressed_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                *state.privacy_last_error.write() = Some(err.clone());
+                // Keep ring & frame cache empty; privacy_healthy=false suppresses all downstream frames.
+                state
+                    .privacy_publishing_paused
+                    .store(false, Ordering::Release);
+                Err(format!(
+                    "Privacy policy transition failed closed (window enumeration error): {err}"
+                ))
+            }
+        }
+    };
+
+    state.frame_notify.notify_waiters();
+    state.stream_notify.notify_waiters();
+    state.observe_wake.1.notify_all();
+    state.stream_wake.1.notify_all();
+    result
 }
 
 pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend>) {
@@ -223,12 +307,7 @@ pub fn prime_first_frame(state: &AppState, capturer: &mut Box<dyn CaptureBackend
     let windows = match refresh_window_cache_checked(state) {
         Ok((_, w)) => w,
         Err(err) => {
-            state.privacy_healthy.store(false, Ordering::Release);
-            state.privacy_errors.fetch_add(1, Ordering::Relaxed);
-            state
-                .privacy_suppressed_frames
-                .fetch_add(1, Ordering::Relaxed);
-            *state.privacy_last_error.write() = Some(err);
+            invalidate_frames_fail_closed(state, err);
             return;
         }
     };
@@ -403,12 +482,10 @@ pub fn spawn_background_threads(
                     let last_act = st_cap.last_capture_activity_ms.load(Ordering::Acquire);
                     if now_epoch_ms().saturating_sub(last_act) >= st_cap.idle_stop_secs * 1000 {
                         capturer = None;
-                        st_cap.ring.clear_and_zeroize();
                         {
-                            let mut fc = st_cap.frame_cache.write();
-                            fc.foveal = None;
-                            fc.delta_patch = None;
-                            fc.stream = None;
+                            let _tx = st_cap.privacy_transition_lock.lock();
+                            st_cap.ring.clear_and_zeroize();
+                            st_cap.frame_cache.write().clear_and_zeroize();
                         }
                         st_cap.capture_active.store(false, Ordering::Release);
                         st_cap.capture_wanted.store(false, Ordering::Release);
@@ -421,6 +498,7 @@ pub fn spawn_background_threads(
                             format!("idle_stop_secs={}", st_cap.idle_stop_secs),
                         );
                         st_cap.frame_notify.notify_waiters();
+                        st_cap.stream_notify.notify_waiters();
                         continue;
                     }
                 }
@@ -445,18 +523,30 @@ pub fn spawn_background_threads(
                         backend,
                     }) => {
                         let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        let epoch_before = st_cap.safety.policy_epoch();
                         let cur_topo = (origin_x, origin_y, width, height);
                         let topo_changed =
                             last_topology.map(|prev| prev != cur_topo).unwrap_or(false);
                         last_topology = Some(cur_topo);
-                        if topo_changed {
-                            st_cap.ring.clear_and_zeroize();
-                            let mut fc = st_cap.frame_cache.write();
-                            fc.foveal = None;
-                            fc.delta_patch = None;
-                            fc.stream = None;
-                        }
+                        let epoch_before = if topo_changed {
+                            let new_ep = {
+                                let _tx = st_cap.privacy_transition_lock.lock();
+                                st_cap
+                                    .privacy_publishing_paused
+                                    .store(true, Ordering::Release);
+                                st_cap.ring.clear_and_zeroize();
+                                st_cap.frame_cache.write().clear_and_zeroize();
+                                let ep = st_cap.safety.bump_policy_epoch();
+                                st_cap
+                                    .privacy_publishing_paused
+                                    .store(false, Ordering::Release);
+                                ep
+                            };
+                            st_cap.frame_notify.notify_waiters();
+                            st_cap.stream_notify.notify_waiters();
+                            new_ep
+                        } else {
+                            st_cap.safety.policy_epoch()
+                        };
                         *st_cap.capture_backend_name.write() = backend.to_string();
                         st_cap
                             .wgc_border_hidden
@@ -479,15 +569,9 @@ pub fn spawn_background_threads(
                                     w
                                 }
                                 Err(err) => {
-                                    // Fail closed: zeroize raw frame and suppress instead of publishing unredacted pixels.
+                                    // Fail closed: zeroize raw frame, purge ring/cache, and wake streams.
                                     machdive_core::security::zeroize_bytes(&mut bgra);
-                                    st_cap.privacy_healthy.store(false, Ordering::Release);
-                                    st_cap.privacy_errors.fetch_add(1, Ordering::Relaxed);
-                                    st_cap
-                                        .privacy_suppressed_frames
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    *st_cap.privacy_last_error.write() = Some(err);
-                                    st_cap.capture_healthy.store(false, Ordering::Release);
+                                    invalidate_frames_fail_closed(&st_cap, err);
                                     continue;
                                 }
                             }
@@ -497,15 +581,13 @@ pub fn spawn_background_threads(
                             );
                             if mask_age_ms > crate::daemon::MAX_PRIVACY_MASK_AGE_MS {
                                 machdive_core::security::zeroize_bytes(&mut bgra);
-                                st_cap.privacy_healthy.store(false, Ordering::Release);
-                                st_cap
-                                    .privacy_suppressed_frames
-                                    .fetch_add(1, Ordering::Relaxed);
-                                *st_cap.privacy_last_error.write() = Some(format!(
-                                    "Privacy mask cache stale ({mask_age_ms} ms > {} ms)",
-                                    crate::daemon::MAX_PRIVACY_MASK_AGE_MS
-                                ));
-                                st_cap.capture_healthy.store(false, Ordering::Release);
+                                invalidate_frames_fail_closed(
+                                    &st_cap,
+                                    format!(
+                                        "Privacy mask cache stale ({mask_age_ms} ms > {} ms)",
+                                        crate::daemon::MAX_PRIVACY_MASK_AGE_MS
+                                    ),
+                                );
                                 continue;
                             }
                             st_cap.capture_healthy.store(true, Ordering::Release);
@@ -785,17 +867,26 @@ pub fn spawn_background_threads(
 
                 {
                     let _tx = st_stream.privacy_transition_lock.lock();
-                    if st_stream.safety.policy_epoch() != cur_epoch
-                        || st_stream.privacy_publishing_paused.load(Ordering::Acquire)
-                        || !st_stream.privacy_healthy.load(Ordering::Acquire)
-                    {
+                    if privacy_stream_epoch(&st_stream) != Ok(cur_epoch) {
+                        if let Some(img) = stream_img.take() {
+                            img.zeroize_if_unique();
+                        }
+                        if let Some(img) = delta_img.take() {
+                            img.zeroize_if_unique();
+                        }
                         continue;
                     }
                     let mut fc = st_stream.frame_cache.write();
                     if stream_img.is_some() {
+                        if let Some(old) = fc.stream.take() {
+                            old.zeroize_if_unique();
+                        }
                         fc.stream = stream_img;
                     }
                     if delta_img.is_some() {
+                        if let Some(old) = fc.delta_patch.take() {
+                            old.zeroize_if_unique();
+                        }
                         fc.delta_patch = delta_img;
                     }
                 }
@@ -916,12 +1007,14 @@ pub fn spawn_background_threads(
                 });
                 if let Some(d_img) = delta_img {
                     let _tx = st_obs.privacy_transition_lock.lock();
-                    if st_obs.safety.policy_epoch() == cur_epoch
-                        && !st_obs.privacy_publishing_paused.load(Ordering::Acquire)
-                        && st_obs.privacy_healthy.load(Ordering::Acquire)
-                    {
-                        st_obs.frame_cache.write().delta_patch = Some(d_img);
+                    if privacy_stream_epoch(&st_obs) == Ok(cur_epoch) {
+                        let mut fc = st_obs.frame_cache.write();
+                        if let Some(old) = fc.delta_patch.take() {
+                            old.zeroize_if_unique();
+                        }
+                        fc.delta_patch = Some(d_img);
                     } else {
+                        d_img.zeroize_if_unique();
                         continue;
                     }
                 }
@@ -961,13 +1054,16 @@ pub fn spawn_background_threads(
                 });
                 if let Some(f_img) = foveal_img {
                     let _tx = st_obs.privacy_transition_lock.lock();
-                    if st_obs.safety.policy_epoch() == cur_epoch
-                        && !st_obs.privacy_publishing_paused.load(Ordering::Acquire)
-                        && st_obs.privacy_healthy.load(Ordering::Acquire)
-                    {
-                        st_obs.frame_cache.write().foveal = Some(f_img);
+                    if privacy_stream_epoch(&st_obs) == Ok(cur_epoch) {
+                        let mut fc = st_obs.frame_cache.write();
+                        if let Some(old) = fc.foveal.take() {
+                            old.zeroize_if_unique();
+                        }
+                        fc.foveal = Some(f_img);
                         last_encoded_dirty_seq = dirty_seq;
                         last_encoded_epoch = cur_epoch;
+                    } else {
+                        f_img.zeroize_if_unique();
                     }
                 }
             }
@@ -1240,5 +1336,197 @@ mod privacy_race_tests {
         assert!(!published, "stale pre-transition frame must never publish");
         assert!(ring.latest_for_epoch(epoch_start).is_none());
         assert!(ring.latest_for_epoch(safety.policy_epoch()).is_none());
+    }
+
+    #[test]
+    fn cached_image_and_pre_encoded_cache_clear_zeroizes_unique_buffers() {
+        use crate::daemon::{CachedImage, PreEncodedCache};
+
+        let bytes = vec![0xDEu8; 256];
+        let b64 = "SECRET_BASE64_PAYLOAD_DATA".to_string();
+        let make_img = |seq: u64, ep: u64| CachedImage {
+            seq,
+            timestamp_us: 1,
+            width: 8,
+            height: 8,
+            mime_type: "image/jpeg".to_string(),
+            bytes: Arc::new(bytes.clone()),
+            base64: Arc::new(b64.clone()),
+            foveal_crop_rect: None,
+            redacted_windows: 0,
+            encode_ms: 0.1,
+            processing_ms: 0.1,
+            policy_epoch: ep,
+        };
+
+        let mut cache = PreEncodedCache {
+            foveal: Some(make_img(1, 1)),
+            delta_patch: Some(make_img(1, 1)),
+            stream: Some(make_img(1, 1)),
+        };
+        cache.clear_and_zeroize();
+        assert!(cache.foveal.is_none());
+        assert!(cache.delta_patch.is_none());
+        assert!(cache.stream.is_none());
+    }
+
+    #[test]
+    fn frame_cache_and_privacy_stream_epoch_fail_closed_and_wake_streams() {
+        use crate::daemon::CachedImage;
+        use machdive_core::protocol::DisplayInfo;
+
+        struct ToggleA11y {
+            fail: Arc<AtomicBool>,
+        }
+        impl crate::platform::A11yBackend for ToggleA11y {
+            fn list_displays(&self) -> Vec<DisplayInfo> {
+                vec![DisplayInfo {
+                    index: 0,
+                    name: "test".to_string(),
+                    origin_x: 0,
+                    origin_y: 0,
+                    width: 64,
+                    height: 64,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                }]
+            }
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                if self.fail.load(Ordering::Acquire) {
+                    Vec::new()
+                } else {
+                    vec![WindowInfo {
+                        id: 1,
+                        title: "ok".to_string(),
+                        process_name: "ok.exe".to_string(),
+                        pid: 1234,
+                        bounds: machdive_core::protocol::Rect::new(0, 0, 64, 64),
+                        is_foreground: true,
+                        is_minimized: false,
+                    }]
+                }
+            }
+            fn try_list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+                if self.fail.load(Ordering::Acquire) {
+                    Err("simulated EnumWindows failure".to_string())
+                } else {
+                    Ok(self.list_windows())
+                }
+            }
+            fn list_elements(
+                &self,
+                _app_filter: Option<&str>,
+                _limit: usize,
+            ) -> Vec<machdive_core::protocol::UiElement> {
+                Vec::new()
+            }
+            fn foreground_hwnd_id(&self) -> u64 {
+                1
+            }
+            fn focus_window(&self, _app: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn minimize_window(&self, _app: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn maximize_window(&self, _app: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn restore_window(&self, _app: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn close_window(&self, _app: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn launch_app(&self, _command: &str, _args: &[String]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let st =
+            crate::daemon::actions::tests::test_state_for_privacy(Arc::new(Box::new(ToggleA11y {
+                fail: fail.clone(),
+            })));
+        st.privacy_mask_updated_ms
+            .store(now_epoch_ms(), Ordering::Release);
+        let state = Arc::new(st);
+
+        let ep1 = privacy_stream_epoch(&state).expect("fresh healthy mask must pass");
+        state.ring.push_redacted_frame_with_epoch(
+            vec![0xAA; 16 * 16 * 4],
+            16,
+            16,
+            0,
+            0,
+            0.1,
+            0.1,
+            0,
+            ep1,
+            "test",
+        );
+        state.frame_cache.write().stream = Some(CachedImage {
+            seq: 1,
+            timestamp_us: 1,
+            width: 16,
+            height: 16,
+            mime_type: "image/jpeg".to_string(),
+            bytes: Arc::new(vec![0xFF; 64]),
+            base64: Arc::new(String::new()),
+            foveal_crop_rect: None,
+            redacted_windows: 0,
+            encode_ms: 0.1,
+            processing_ms: 0.1,
+            policy_epoch: ep1,
+        });
+
+        // Simulate paused transition: refresh_window_cache_checked must NOT flip privacy_healthy true.
+        state
+            .privacy_publishing_paused
+            .store(true, Ordering::Release);
+        state.privacy_healthy.store(false, Ordering::Release);
+        let _ = refresh_window_cache_checked(&state);
+        assert!(
+            !state.privacy_healthy.load(Ordering::Acquire),
+            "wincache refresh must not flip privacy_healthy=true while paused"
+        );
+        assert_eq!(privacy_stream_epoch(&state), Err("privacy_transition"));
+        state
+            .privacy_publishing_paused
+            .store(false, Ordering::Release);
+        state.privacy_healthy.store(true, Ordering::Release);
+
+        // Simulate EnumWindows failure: invalidate_frames_fail_closed purges ring & cache and wakes stream_notify.
+        fail.store(true, Ordering::Release);
+        rt.block_on(async {
+            let notified = state.stream_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = refresh_window_cache(&state);
+            tokio::time::timeout(Duration::from_millis(50), notified)
+                .await
+                .expect("stream_notify must wake immediately on fail-closed invalidation");
+        });
+        assert!(state.ring.is_empty());
+        assert!(state.frame_cache.read().stream.is_none());
+        assert_eq!(privacy_stream_epoch(&state), Err("privacy_suppressed"));
+
+        // Stale mask timestamp must fail closed even when healthy=true.
+        fail.store(false, Ordering::Release);
+        state.privacy_healthy.store(true, Ordering::Release);
+        state.privacy_mask_updated_ms.store(
+            now_epoch_ms().saturating_sub(crate::daemon::MAX_PRIVACY_MASK_AGE_MS + 100),
+            Ordering::Release,
+        );
+        assert_eq!(privacy_stream_epoch(&state), Err("privacy_mask_stale"));
+
+        // Healthy transition must strictly advance policy_epoch and restore privacy_stream_epoch.
+        let ep2 = transition_privacy_policy(&state, || Ok(())).expect("transition must recover");
+        assert!(ep2 > ep1);
+        assert_eq!(privacy_stream_epoch(&state), Ok(ep2));
     }
 }

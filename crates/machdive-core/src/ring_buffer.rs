@@ -449,6 +449,29 @@ impl VideoRingBuffer {
         out
     }
 
+    /// Selects `count` evenly-spaced keyframes across the last `seconds` strictly from `expected_epoch`.
+    pub fn keyframes_for_filmstrip_for_epoch(
+        &self,
+        count: usize,
+        seconds: f32,
+        expected_epoch: u64,
+    ) -> Vec<FrameSlot> {
+        let count = count.clamp(2, 6);
+        let window = self.window_seconds_for_epoch(seconds, expected_epoch);
+        if window.is_empty() {
+            return Vec::new();
+        }
+        if window.len() <= count {
+            return window;
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = (i * (window.len() - 1)) / (count - 1);
+            out.push(window[idx].clone());
+        }
+        out
+    }
+
     /// Checks whether any frame since `seq` had dirty tiles intersecting `region`.
     /// Converts `region` into frame-local coordinates and tests the 16x16 `dirty_mask`
     /// directly so simultaneous unrelated corner mutations do not false-trigger.
@@ -599,6 +622,45 @@ mod tests {
         assert_eq!(kf.len(), 4);
         assert_eq!(kf.first().unwrap().seq, 1);
         assert_eq!(kf.last().unwrap().seq, 20);
+    }
+
+    #[test]
+    fn filmstrip_for_epoch_excludes_obsolete_policy_epoch_frames() {
+        let rb = VideoRingBuffer::new(32);
+        for i in 0..6u8 {
+            rb.push_redacted_frame_with_epoch(
+                vec![i; 32 * 32 * 4],
+                32,
+                32,
+                0,
+                0,
+                0.5,
+                0.1,
+                0,
+                1,
+                "test",
+            );
+        }
+        for i in 6..12u8 {
+            rb.push_redacted_frame_with_epoch(
+                vec![i; 32 * 32 * 4],
+                32,
+                32,
+                0,
+                0,
+                0.5,
+                0.1,
+                0,
+                2,
+                "test",
+            );
+        }
+        let kf_ep2 = rb.keyframes_for_filmstrip_for_epoch(4, 5.0, 2);
+        assert_eq!(kf_ep2.len(), 4);
+        assert!(kf_ep2.iter().all(|f| f.policy_epoch == 2));
+        assert_eq!(kf_ep2.first().unwrap().seq, 7);
+        assert_eq!(kf_ep2.last().unwrap().seq, 12);
+        assert!(rb.keyframes_for_filmstrip_for_epoch(4, 5.0, 3).is_empty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# MachDive v3.2.3 ("Sentinel Velocity") Architecture Reference
+# MachDive v3.2.4 ("Sentinel Velocity") Architecture Reference
 
 ## Capture, Encoding, IPC & Redaction Pipeline
 - **Windows (`Production`):** Lazy on-demand `Windows.Graphics.Capture` free-threaded 60 FPS GPU pool (`wgc_gpu_60fps`) with automatic DXGI Desktop Duplication and GDI `DIBSection` fallbacks. Supports `--idle-stop-secs` (default `20` in `mcp` mode) and `--wgc-border hide|show`.

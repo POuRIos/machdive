@@ -1,7 +1,7 @@
 ---
 name: machdive
 description: >
-  Operate any desktop application in real time with MachDive v3.2.3 ("Sentinel Velocity"): a lazy, on-demand
+  Operate any desktop application in real time with MachDive v3.2.4 ("Sentinel Velocity"): a lazy, on-demand
   60 FPS Windows.Graphics.Capture (WGC) GPU video ring buffer with auto-idle stop (0% idle GPU &
   automatic border dismissal), owner-only local IPC fast path, 8-core DRI/RST parallel JPEG,
   low-level hardware ESC/mouse hooks, out-of-band human approvals, failure-atomic session refresh,
@@ -17,9 +17,9 @@ description: >
   "machdive", "visual reflex", "record screen clip", or any GUI task.
 ---
 
-# MachDive v3.2.3 ("Sentinel Velocity") — Hardened Live-Video & Voice Desktop Control
+# MachDive v3.2.4 ("Sentinel Velocity") — Hardened Live-Video & Voice Desktop Control
 
-MachDive v3.2.3 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback, 8-core `DRI`/`RST` parallel JPEG, owner-only local IPC Named Pipe fast path) with **experimental non-60-FPS capture on Linux (RAM stdout pipes + `0600` Unix socket IPC) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (real speaker playback via WinMM/subprocess sinks, bounded 64-chunk output queue, `BridgeHealth` / `POST /voice/health`, OpenAI Realtime GA & Gemini Live bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation, and provides **12 universal MCP tools**.
+MachDive v3.2.4 is a **lazy, on-demand 60 FPS GPU video engine on Windows** (`Windows.Graphics.Capture` -> DXGI -> GDI fallback, 8-core `DRI`/`RST` parallel JPEG, owner-only local IPC Named Pipe fast path) with **experimental non-60-FPS capture on Linux (RAM stdout pipes + `0600` Unix socket IPC) and macOS (private `0600` zero-wiped temp files)**, plus the **first experimental real-time voice layer, provider-agnostic by design** (real speaker playback via WinMM/subprocess sinks, bounded 64-chunk output queue, `BridgeHealth` / `POST /voice/health`, OpenAI Realtime GA & Gemini Live bridges). It starts idle (`--idle-stop-secs 20` default in `mcp` mode), uses zero GPU while idle, drops the Windows capture border automatically, enforces out-of-band Admin isolation, and provides **12 universal MCP tools**.
 
 ## Core Mental Model: The Live-Video Reactive Loop
 

@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.2.3 Sentinel Velocity — Ruthless Audit Hardening (A-01–A-14), Local IPC & Parallel JPEG" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.2.4 Sentinel Velocity — Ruthless Audit Hardening (A-01–A-14), Local IPC & Parallel JPEG" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-Sentinel%20Velocity%20v3.2.3-f59e0b?style=for-the-badge" alt="Sentinel Velocity v3.2.3" />
+  <img src="https://img.shields.io/badge/security-Sentinel%20Velocity%20v3.2.4-f59e0b?style=for-the-badge" alt="Sentinel Velocity v3.2.4" />
   <img src="https://img.shields.io/badge/interaction-Voice%20%2B%20Typed-a855f7?style=for-the-badge" alt="Voice + Typed" />
   <img src="https://img.shields.io/badge/releases-SLSA%20Immutable-10b981?style=for-the-badge" alt="SLSA Immutable Releases" />
 </p>
 
-**MachDive v3.2.3 ("Sentinel Velocity")** is an open-source, **security-hardened live-video desktop vision, durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** (with **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live `BidiGenerateContent`** bidirectional audio) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, an owner-only local IPC + HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK (sync & async), a clearly restricted experimental Python fallback, live binary WebSocket video (`/ws/live` v2) & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.2.4 ("Sentinel Velocity")** is an open-source, **security-hardened live-video desktop vision, durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** (with **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live `BidiGenerateContent`** bidirectional audio) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, an owner-only local IPC + HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK (sync & async), a clearly restricted experimental Python fallback, live binary WebSocket video (`/ws/live` v2) & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
 
-> **Note:** `v3.2.3` closes 14 additional ruthless security, privacy, deadlock, concurrency, and IPC audit findings (`A-01`–`A-14`) on top of `v3.2.2`'s `F-01`–`F-15` closure and 600s paired A/B performance release gate (`4.67x–141.10x` latency speedups, `6.06x` agent throughput, `0` errors vs `269,773`). See [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md) for `/ws/live` v2, `/ws/voice`, local IPC, audio sinks, and idempotency details.
+> **Note:** `v3.2.4` closes 14 additional ruthless security, privacy, deadlock, concurrency, and IPC audit findings (`A-01`–`A-14`) on top of `v3.2.2`'s `F-01`–`F-15` closure and 600s paired A/B performance release gate (`4.67x–141.10x` latency speedups, `6.06x` agent throughput, `0` errors vs `269,773`). See [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md) for `/ws/live` v2, `/ws/voice`, local IPC, audio sinks, and idempotency details.
 
 ---
 
@@ -29,7 +29,7 @@
 
 ## v3.2.2 vs v3.2.1 Paired A/B Release-Gate Benchmarks (`N = 35` + `600s` Sustained Load)
 
-Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sustained-seconds 600` (self-measured, not an independent audit; identical host `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps`, with ALL RBAC, ingress privacy redaction, hardware hooks, host/origin guard, and strict schema validation enabled on both runs). Full report: [`benchmarks/results/V3_2_2_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_2_BENCHMARK_REPORT.md) | Raw JSON: [`benchmarks/results/v3.2.2-release-gate-benchmark.json`](benchmarks/results/v3.2.2-release-gate-benchmark.json).
+Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sustained-seconds 600` (self-measured, not an independent audit; identical host `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps`, with ALL RBAC, ingress privacy redaction, hardware hooks, host/origin guard, and strict schema validation enabled on both runs). Full report: [`benchmarks/results/V3_2_4_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_4_BENCHMARK_REPORT.md) | Raw JSON: [`benchmarks/results/v3.2.4-release-gate-benchmark.json`](benchmarks/results/v3.2.4-release-gate-benchmark.json).
 
 <p align="center">
   <img src="assets/benchmark-comparison.png" alt="MachDive v3.2.2 vs v3.2.1 Paired A/B Benchmark Summary" width="96%" />
@@ -57,10 +57,10 @@ Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sust
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.3 Sentinel Velocity Architecture" width="96%" />
+  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.4 Sentinel Velocity Architecture" width="96%" />
 </p>
 
-## What Changed in v3.2.3 ("Sentinel Velocity")
+## What Changed in v3.2.4 ("Sentinel Velocity")
 - **Untitled Window Redaction & UIA Root-Leak Fix (`A-01`):** Process-name-first window discovery keeps untitled sensitive popups redactable; `list_elements()` fails closed instead of falling back to `GetRootElement()`.
 - **Audio Sink Deadlock/UAF & Parallel JPEG Panic-Safety (`A-02`, `A-03`):** Split `open()`/`_open_locked()` on `WinMMWaveOutSink` and `SubprocessAudioOutSink`, retained `WAVERR_STILLPLAYING` buffers, added explicit WinMM `argtypes`, and wrapped `run_parallel_strips` in `catch_unwind` + RAII `RemainingGuard` with upfront buffer validation.
 - **Strict RBAC, Curl Config & Idempotency `409` (`A-04`, `A-05`, `A-06`, `A-09`, `A-10`):** `GET /tx/status` requires `Operator` with strict role isolation; ephemeral token minting validates `model`/`voice` and moves JSON body into escaped `Zeroizing` `--config -`; `idempotency_key` payload mismatch returns `409 Conflict` with RAII `TxCompletionGuard`/`VoiceTxGuard`; `/ws/voice` gates `interrupt`/`state` at `Operator` with rate/size/binary caps; desktop lock re-checked after `act_mutex` and per step.
@@ -114,7 +114,7 @@ Measured by `python benchmarks/bench_v322_gate.py --warmup 5 --samples 35 --sust
 
 ## Security Posture & Release Integrity Summary
 
-| Layer | Status in `v3.2.3` |
+| Layer | Status in `v3.2.4` |
 | :--- | :--- |
 | **Out-of-Band Admin Isolation** | `admin_token` is never stored in `~/.machdive/session.json` (`MACHDIVE_ADMIN_TOKEN` or `--print-admin-token`); owner-only ACLs verified before write and after atomic replace. |
 | **Durable WAL Strict Audit** | Two-phase `INTENT -> COMMITTED|FAILED` with `sync_data()`, owner-only ACL re-verification, crash recovery (`unresolved_audit_transactions`), and defensive bypass for `pause`/`deny`/`revoke`/`stop`. |
@@ -147,7 +147,7 @@ machdive audit --since-id 0
 machdive observe --mode delta_patch --out patch.jpg
 
 # 6. Arm a single-shot safe visual reflex (exact process_name match)
-machdive reflex --json '{"trigger":{"kind":"window_appear","process_name":"notepad.exe"},"then_steps":[{"op":"focus","app":"Notepad"},{"op":"paste","text":"Hello from MachDive v3.2.3!","enter":true}]}'
+machdive reflex --json '{"trigger":{"kind":"window_appear","process_name":"notepad.exe"},"then_steps":[{"op":"focus","app":"Notepad"},{"op":"paste","text":"Hello from MachDive v3.2.4!","enter":true}]}'
 
 # 7. Export a fast H.264 MP4 micro-clip from RAM
 machdive clip --seconds 1.5 --out recent.mp4
@@ -162,7 +162,7 @@ machdive clip --seconds 1.5 --out recent.mp4
 ---
 
 ## Documentation
-- [v3.2.2 Paired A/B Release-Gate Benchmark Report (`600s`)](benchmarks/results/V3_2_2_BENCHMARK_REPORT.md)
+- [v3.2.2 Paired A/B Release-Gate Benchmark Report (`600s`)](benchmarks/results/V3_2_4_BENCHMARK_REPORT.md)
 - [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md)
 - [v3.x Single-Version Diagnostic Benchmark Report (`N = 5`)](benchmarks/results/V3_BENCHMARK_REPORT.md)
 - [Security, Threat Model & Idle Checklist](docs/SECURITY_MODEL.md)

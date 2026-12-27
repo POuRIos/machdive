@@ -2,7 +2,9 @@ use crate::daemon::actions::{
     act_internal, act_requires_capture, preview_action_steps, summarize_approval_steps,
     ActValidationError,
 };
-use crate::daemon::pipeline::{get_cached_foreground_window, get_cached_windows};
+use crate::daemon::pipeline::{
+    get_cached_foreground_window, get_cached_windows, privacy_stream_epoch,
+};
 use crate::daemon::reflex::reflex_internal;
 use crate::daemon::session::{
     format_utc_rfc3339, new_random_token, now_epoch_ms, now_epoch_secs, read_session_file_from,
@@ -531,6 +533,13 @@ pub async fn handle_session_revoke(
 ) -> Result<Json<Value>, StatusCode> {
     check_auth(&state, &headers, Role::Admin)?;
     state.tokens.revoke_all();
+    {
+        let _tx = state.privacy_transition_lock.lock();
+        state.ring.clear_and_zeroize();
+        state.frame_cache.write().clear_and_zeroize();
+    }
+    state.frame_notify.notify_waiters();
+    state.stream_notify.notify_waiters();
     let _ = std::fs::remove_file(&state.session_path);
     state.audit.record(
         AuditCategory::Session,
@@ -938,7 +947,7 @@ pub async fn handle_observe(
     };
     match observe_internal(&state, req) {
         Ok(r) => Json(r).into_response(),
-        Err(e) if e.contains("privacy mask") => (
+        Err(e) if e.contains("privacy") => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "ok": false, "error": e })),
         )
@@ -957,16 +966,13 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
         .last_observe_ms
         .store(now_epoch_ms(), Ordering::Relaxed);
 
-    if req.mode != ObserveMode::TelemetryOnly
-        && (!state.privacy_healthy.load(Ordering::Acquire)
-            || state.privacy_publishing_paused.load(Ordering::Acquire))
-    {
-        return Err(
-            "Frame suppressed: privacy mask policy transition or enumeration failure".to_string(),
-        );
-    }
+    let cur_epoch = if req.mode != ObserveMode::TelemetryOnly {
+        privacy_stream_epoch(state)
+            .map_err(|reason| format!("Frame suppressed: privacy mask check failed ({reason})"))?
+    } else {
+        state.safety.policy_epoch()
+    };
 
-    let cur_epoch = state.safety.policy_epoch();
     let (latest, metrics) = state.ring.latest_for_epoch(cur_epoch).ok_or_else(|| {
         "Ring buffer has no captured frames for active privacy policy".to_string()
     })?;
@@ -1034,6 +1040,11 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
             Some(base64::engine::general_purpose::STANDARD.encode(&rendered.bytes))
         };
         let has_image = b64.is_some();
+        if privacy_stream_epoch(state) != Ok(cur_epoch) {
+            return Err(
+                "Frame suppressed: privacy mask policy changed during observation".to_string(),
+            );
+        }
         return Ok(ObserveResponse {
             ok: true,
             mode: req.mode,
@@ -1097,6 +1108,12 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
                 && (same_or_clean
                     || (age_ms <= STALE_FRAME_MS && latest.seq.saturating_sub(c.seq) <= 6))
             {
+                if privacy_stream_epoch(state) != Ok(cur_epoch) {
+                    return Err(
+                        "Frame suppressed: privacy mask policy changed during observation"
+                            .to_string(),
+                    );
+                }
                 let effective_age_ms = if same_or_clean { latest_age_ms } else { age_ms };
                 return Ok(ObserveResponse {
                     ok: true,
@@ -1147,9 +1164,11 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
     };
 
     let filmstrip_slots = if req.mode == ObserveMode::Filmstrip {
-        state
-            .ring
-            .keyframes_for_filmstrip(req.filmstrip_frames, req.filmstrip_seconds)
+        state.ring.keyframes_for_filmstrip_for_epoch(
+            req.filmstrip_frames,
+            req.filmstrip_seconds,
+            cur_epoch,
+        )
     } else {
         Vec::new()
     };
@@ -1175,6 +1194,9 @@ pub fn observe_internal(state: &AppState, req: ObserveRequest) -> Result<Observe
     };
 
     let has_image = b64.is_some();
+    if privacy_stream_epoch(state) != Ok(cur_epoch) {
+        return Err("Frame suppressed: privacy mask policy changed during observation".to_string());
+    }
     Ok(ObserveResponse {
         ok: true,
         mode: req.mode,
@@ -1494,27 +1516,41 @@ pub async fn handle_clip(
                 .into_response()
         }
     };
-    if !state.privacy_healthy.load(Ordering::Acquire)
-        || state.privacy_publishing_paused.load(Ordering::Acquire)
-    {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "ok": false,
-                "error": "Clip suppressed: privacy policy transition or enumeration failure"
-            })),
-        )
-            .into_response();
-    }
+    let cur_epoch = match privacy_stream_epoch(&state) {
+        Ok(ep) => ep,
+        Err(reason) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Clip suppressed: privacy check failed ({reason})")
+                })),
+            )
+                .into_response();
+        }
+    };
     let seconds = req.seconds.clamp(0.1, 10.0);
-    let cur_epoch = state.safety.policy_epoch();
     let frames = state.ring.window_seconds_for_epoch(seconds, cur_epoch);
     let fps = req.fps;
+    let out_path_check = target_path.clone();
 
     let res =
         tokio::task::spawn_blocking(move || encode_ring_clip(&frames, fps, target_path)).await;
     match res {
-        Ok(Ok(clip)) => Json(clip).into_response(),
+        Ok(Ok(clip)) => {
+            if privacy_stream_epoch(&state) != Ok(cur_epoch) {
+                let _ = std::fs::remove_file(&out_path_check);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Clip suppressed: privacy policy changed during encode"
+                    })),
+                )
+                    .into_response();
+            }
+            Json(clip).into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e })),
@@ -2004,6 +2040,7 @@ pub async fn handle_mjpeg(
 
     let sub_counter = state.ws_stream_subscribers.clone();
     sub_counter.fetch_add(1, Ordering::AcqRel);
+    state.capture_wanted.store(true, Ordering::Release);
     {
         let _lk = state.capture_wake.0.lock();
         state.capture_wake.1.notify_all();
@@ -2012,38 +2049,87 @@ pub async fn handle_mjpeg(
         counter: sub_counter,
     });
 
-    let stream = stream::unfold((state, guard), move |(st, g)| async move {
-        if st.shutdown.load(Ordering::Relaxed) {
-            return None;
-        }
-        let cur_epoch = st.safety.policy_epoch();
-        let privacy_ok = st.privacy_healthy.load(Ordering::Acquire)
-            && !st.privacy_publishing_paused.load(Ordering::Acquire);
-        let chunk = if privacy_ok {
-            if let Some(img) = st
-                .frame_cache
-                .read()
-                .stream
-                .clone()
-                .filter(|i| i.policy_epoch == cur_epoch)
-            {
-                let mut part = format!(
-                    "--machdiveframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                    img.bytes.len()
-                )
-                .into_bytes();
-                part.extend_from_slice(&img.bytes);
-                part.extend_from_slice(b"\r\n");
-                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part))
-            } else {
-                Ok(axum::body::Bytes::new())
+    let stream = stream::unfold(
+        (state, guard, 0u64, 0u64, Option::<Instant>::None),
+        move |(st, g, mut last_seq, mut last_epoch, mut last_emit)| async move {
+            loop {
+                if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                    return None;
+                }
+                if let Some(prev) = last_emit {
+                    let elapsed = prev.elapsed();
+                    if elapsed < interval {
+                        let wait_left = interval - elapsed;
+                        tokio::select! {
+                            _ = st.shutdown_notify.notified() => return None,
+                            _ = tokio::time::sleep(wait_left) => {}
+                        }
+                        if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                            return None;
+                        }
+                    }
+                }
+
+                let notify_arc = st.stream_notify.clone();
+                let notified = notify_arc.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let candidate = {
+                    let _tx = st.privacy_transition_lock.lock();
+                    if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                        return None;
+                    }
+                    match privacy_stream_epoch(&st) {
+                        Ok(cur_epoch) => st
+                            .frame_cache
+                            .read()
+                            .stream
+                            .clone()
+                            .filter(|img| {
+                                img.policy_epoch == cur_epoch
+                                    && (img.seq != last_seq || img.policy_epoch != last_epoch)
+                            })
+                            .map(|img| (cur_epoch, img)),
+                        Err(_) => None,
+                    }
+                };
+
+                if let Some((cur_epoch, img)) = candidate {
+                    // Re-verify privacy & revocation immediately before yielding with zero .await gap.
+                    if st.shutdown.load(Ordering::Relaxed)
+                        || st.tokens.is_revoked()
+                        || privacy_stream_epoch(&st) != Ok(cur_epoch)
+                    {
+                        if st.shutdown.load(Ordering::Relaxed) || st.tokens.is_revoked() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    last_seq = img.seq;
+                    last_epoch = cur_epoch;
+                    last_emit = Some(Instant::now());
+                    let mut part = format!(
+                        "--machdiveframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-MachDive-Policy-Epoch: {}\r\nX-MachDive-Frame-Seq: {}\r\n\r\n",
+                        img.bytes.len(),
+                        cur_epoch,
+                        img.seq,
+                    )
+                    .into_bytes();
+                    part.extend_from_slice(&img.bytes);
+                    part.extend_from_slice(b"\r\n");
+                    let chunk = Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(part));
+                    return Some((chunk, (st, g, last_seq, last_epoch, last_emit)));
+                }
+
+                tokio::select! {
+                    _ = st.shutdown_notify.notified() => return None,
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(interval.min(Duration::from_millis(100))) => {}
+                }
             }
-        } else {
-            Ok(axum::body::Bytes::new())
-        };
-        tokio::time::sleep(interval).await;
-        Some((chunk, (st, g)))
-    });
+        },
+    );
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2095,6 +2181,9 @@ async fn ws_live_loop(
 
     let mut last_seq = 0u64;
     let mut last_frame_seq = 0u64;
+    let mut last_frame_epoch = 0u64;
+    let mut last_notified_epoch = 0u64;
+    let mut was_healthy = true;
     let mut stream_seq = 0u64;
     let mut last_ev_id = state.events.latest_id();
     let mut dropped_frames = 0u64;
@@ -2105,7 +2194,16 @@ async fn ws_live_loop(
     let mut inbound_count = 0u32;
 
     loop {
-        if state.shutdown.load(Ordering::Relaxed) || state.tokens.is_revoked() {
+        if state.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if state.tokens.is_revoked() {
+            let _ = socket
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 1008,
+                    reason: "session_revoked".into(),
+                })))
+                .await;
             break;
         }
         let t_loop = Instant::now();
@@ -2130,20 +2228,12 @@ async fn ws_live_loop(
             }
         }
 
-        let cur_epoch = state.safety.policy_epoch();
-        let privacy_healthy = state.privacy_healthy.load(Ordering::Acquire);
-        let privacy_paused = state.privacy_publishing_paused.load(Ordering::Acquire);
-        let privacy_ok = privacy_healthy && !privacy_paused;
-        if privacy_ok {
-            last_unhealthy_emit = None;
-            if let Some((slot, metrics)) = state.ring.latest_for_epoch(cur_epoch) {
-                if slot.seq != last_seq {
-                    if send_frames && last_seq > 0 && slot.seq > last_seq + 1 {
-                        dropped_frames += slot.seq - last_seq - 1;
-                    }
-                    last_seq = slot.seq;
-                    stream_seq = stream_seq.wrapping_add(1);
-
+        // Take a consistent synchronous snapshot under `privacy_transition_lock`; drop before any .await.
+        let snapshot = {
+            let _tx = state.privacy_transition_lock.lock();
+            match privacy_stream_epoch(&state) {
+                Ok(cur_epoch) => {
+                    let slot_opt = state.ring.latest_for_epoch(cur_epoch);
                     let cached_opt = if send_frames {
                         let fc = state.frame_cache.read();
                         if delta_mode {
@@ -2155,96 +2245,211 @@ async fn ws_live_loop(
                     } else {
                         None
                     };
+                    Ok((cur_epoch, slot_opt, cached_opt))
+                }
+                Err(reason) => Err((
+                    state.safety.policy_epoch(),
+                    state.privacy_healthy.load(Ordering::Acquire),
+                    reason,
+                )),
+            }
+        };
 
-                    let will_send_binary = cached_opt
-                        .as_ref()
-                        .map(|img| img.seq != last_frame_seq)
-                        .unwrap_or(false);
-                    let missing_reason = if !send_frames {
-                        Some("frames_disabled")
-                    } else if cached_opt.is_none() {
-                        Some("encoder_pending")
-                    } else if !will_send_binary {
-                        Some("duplicate_seq")
-                    } else {
-                        None
-                    };
+        let mut emit_fail_closed: Option<(u64, bool, &'static str)> = None;
 
-                    let (frame_seq, frame_age_ms, enc_ms) = match &cached_opt {
-                        Some(img) => (
-                            img.seq,
-                            state.ring.frame_age_ms(img.timestamp_us),
-                            img.encode_ms,
-                        ),
-                        None => (slot.seq, state.ring.frame_age_ms(slot.timestamp_us), 0.0),
-                    };
-
-                    let new_events = state.events.since(last_ev_id, 16);
-                    if let Some(last) = new_events.last() {
-                        last_ev_id = last.id;
-                    }
-
-                    let payload = json!({
-                        "type": "telemetry",
-                        "protocol_version": 2,
-                        "stream_seq": stream_seq,
-                        "motion": metrics,
-                        "cursor": state.input.get_cursor_pos(),
-                        "events": new_events,
-                        "frame_seq": frame_seq,
-                        "latest_seq": slot.seq,
-                        "policy_epoch": cur_epoch,
-                        "privacy_healthy": true,
-                        "frame_available": will_send_binary,
-                        "frame_missing_reason": missing_reason,
-                        "frame_age_ms": frame_age_ms,
-                        "encode_ms": enc_ms,
-                        "stale": frame_age_ms > STALE_FRAME_MS,
-                        "dropped_frames": dropped_frames,
-                        "capture_healthy": state.capture_healthy.load(Ordering::Acquire),
-                    });
-
-                    let sent_text = tokio::time::timeout(
-                        WS_SEND_TIMEOUT,
-                        socket.send(Message::Text(payload.to_string())),
-                    )
-                    .await;
-                    if sent_text.map(|r| r.is_err()).unwrap_or(true) {
-                        break;
-                    }
-
-                    if let Some(img) = cached_opt {
-                        if img.seq != last_frame_seq {
-                            last_frame_seq = img.seq;
-                            let sent_bin = tokio::time::timeout(
+        match snapshot {
+            Ok((cur_epoch, slot_opt, cached_opt)) => {
+                last_unhealthy_emit = None;
+                match slot_opt {
+                    None => {
+                        if last_notified_epoch != 0 && cur_epoch != last_notified_epoch {
+                            last_notified_epoch = cur_epoch;
+                            last_seq = 0;
+                            stream_seq = stream_seq.wrapping_add(1);
+                            let payload = json!({
+                                "type": "telemetry",
+                                "protocol_version": 2,
+                                "stream_seq": stream_seq,
+                                "policy_epoch": cur_epoch,
+                                "privacy_healthy": true,
+                                "frame_available": false,
+                                "frame_missing_reason": "privacy_transition",
+                                "stale": true,
+                                "dropped_frames": dropped_frames,
+                                "capture_healthy": state.capture_healthy.load(Ordering::Acquire),
+                            });
+                            if tokio::time::timeout(
                                 WS_SEND_TIMEOUT,
-                                socket.send(Message::Binary((*img.bytes).clone())),
+                                socket.send(Message::Text(payload.to_string())),
                             )
-                            .await;
-                            if sent_bin.map(|r| r.is_err()).unwrap_or(true) {
+                            .await
+                            .map(|r| r.is_err())
+                            .unwrap_or(true)
+                            {
                                 break;
+                            }
+                        }
+                    }
+                    Some((slot, metrics)) => {
+                        let cached_ready_new = send_frames
+                            && cached_opt
+                                .as_ref()
+                                .map(|img| {
+                                    img.seq != last_frame_seq
+                                        || img.policy_epoch != last_frame_epoch
+                                })
+                                .unwrap_or(false);
+                        let should_emit = slot.seq != last_seq
+                            || cur_epoch != last_notified_epoch
+                            || cached_ready_new;
+
+                        if should_emit {
+                            if send_frames && last_seq > 0 && slot.seq > last_seq + 1 {
+                                dropped_frames += slot.seq - last_seq - 1;
+                            }
+                            let will_send_binary = cached_ready_new;
+                            let missing_reason = if !send_frames {
+                                Some("frames_disabled")
+                            } else if cached_opt.is_none() {
+                                Some("encoder_pending")
+                            } else if !will_send_binary {
+                                Some("duplicate_seq")
+                            } else {
+                                None
+                            };
+
+                            let (frame_seq, frame_age_ms, enc_ms) = match &cached_opt {
+                                Some(img) => (
+                                    img.seq,
+                                    state.ring.frame_age_ms(img.timestamp_us),
+                                    img.encode_ms,
+                                ),
+                                None => (slot.seq, state.ring.frame_age_ms(slot.timestamp_us), 0.0),
+                            };
+
+                            // Re-verify privacy right before emitting Text.
+                            if let Err(reason) = privacy_stream_epoch(&state).and_then(|ep| {
+                                if ep == cur_epoch {
+                                    Ok(ep)
+                                } else {
+                                    Err("privacy_transition")
+                                }
+                            }) {
+                                emit_fail_closed = Some((
+                                    state.safety.policy_epoch(),
+                                    state.privacy_healthy.load(Ordering::Acquire),
+                                    reason,
+                                ));
+                            } else {
+                                last_seq = slot.seq;
+                                last_notified_epoch = cur_epoch;
+                                was_healthy = true;
+                                stream_seq = stream_seq.wrapping_add(1);
+
+                                let new_events = state.events.since(last_ev_id, 16);
+                                if let Some(last) = new_events.last() {
+                                    last_ev_id = last.id;
+                                }
+
+                                let payload = json!({
+                                    "type": "telemetry",
+                                    "protocol_version": 2,
+                                    "stream_seq": stream_seq,
+                                    "motion": metrics,
+                                    "cursor": state.input.get_cursor_pos(),
+                                    "events": new_events,
+                                    "frame_seq": frame_seq,
+                                    "latest_seq": slot.seq,
+                                    "policy_epoch": cur_epoch,
+                                    "privacy_healthy": true,
+                                    "frame_available": will_send_binary,
+                                    "frame_missing_reason": missing_reason,
+                                    "frame_age_ms": frame_age_ms,
+                                    "encode_ms": enc_ms,
+                                    "stale": frame_age_ms > STALE_FRAME_MS,
+                                    "dropped_frames": dropped_frames,
+                                    "capture_healthy": state.capture_healthy.load(Ordering::Acquire),
+                                });
+
+                                let sent_text = tokio::time::timeout(
+                                    WS_SEND_TIMEOUT,
+                                    socket.send(Message::Text(payload.to_string())),
+                                )
+                                .await;
+                                if sent_text.map(|r| r.is_err()).unwrap_or(true) {
+                                    break;
+                                }
+
+                                if will_send_binary {
+                                    if let Some(img) = cached_opt {
+                                        if state.tokens.is_revoked() {
+                                            let _ = socket
+                                                .send(Message::Close(Some(
+                                                    axum::extract::ws::CloseFrame {
+                                                        code: 1008,
+                                                        reason: "session_revoked".into(),
+                                                    },
+                                                )))
+                                                .await;
+                                            break;
+                                        }
+                                        // Re-verify policy_epoch, health, pause, and mask freshness
+                                        // IMMEDIATELY before sending Binary JPEG pixels.
+                                        if let Err(reason) =
+                                            privacy_stream_epoch(&state).and_then(|ep| {
+                                                if ep == cur_epoch && img.policy_epoch == cur_epoch
+                                                {
+                                                    Ok(ep)
+                                                } else {
+                                                    Err("privacy_transition")
+                                                }
+                                            })
+                                        {
+                                            emit_fail_closed = Some((
+                                                state.safety.policy_epoch(),
+                                                state.privacy_healthy.load(Ordering::Acquire),
+                                                reason,
+                                            ));
+                                        } else {
+                                            last_frame_seq = img.seq;
+                                            last_frame_epoch = cur_epoch;
+                                            let sent_bin = tokio::time::timeout(
+                                                WS_SEND_TIMEOUT,
+                                                socket.send(Message::Binary((*img.bytes).clone())),
+                                            )
+                                            .await;
+                                            if sent_bin.map(|r| r.is_err()).unwrap_or(true) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        } else if last_unhealthy_emit
-            .map(|t| t.elapsed() >= Duration::from_millis(250))
-            .unwrap_or(true)
-        {
+            Err((ep, healthy, reason)) => {
+                let should_emit = was_healthy
+                    || last_unhealthy_emit
+                        .map(|t| t.elapsed() >= Duration::from_millis(250))
+                        .unwrap_or(true);
+                if should_emit {
+                    emit_fail_closed = Some((ep, healthy, reason));
+                }
+            }
+        }
+
+        if let Some((ep, healthy, reason)) = emit_fail_closed {
+            was_healthy = false;
             last_unhealthy_emit = Some(Instant::now());
             stream_seq = stream_seq.wrapping_add(1);
-            let reason = if privacy_paused {
-                "privacy_transition"
-            } else {
-                "privacy_suppressed"
-            };
             let payload = json!({
                 "type": "telemetry",
                 "protocol_version": 2,
                 "stream_seq": stream_seq,
-                "policy_epoch": cur_epoch,
-                "privacy_healthy": privacy_healthy,
+                "policy_epoch": ep,
+                "privacy_healthy": healthy,
                 "frame_available": false,
                 "frame_missing_reason": reason,
                 "stale": true,

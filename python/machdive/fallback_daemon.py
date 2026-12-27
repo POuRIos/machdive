@@ -1,4 +1,4 @@
-"""Restricted, experimental pure-Python fallback daemon (MachDive v3.2.3).
+"""Restricted, experimental pure-Python fallback daemon (MachDive v3.2.4).
 
 IMPORTANT:
 - This fallback does NOT provide native WGC 60 FPS capture, WH_KEYBOARD_LL/WH_MOUSE_LL
@@ -351,6 +351,8 @@ class FallbackState:
         self.privacy_updated_mono = now
         self.lock = threading.Lock()
         self.last_jpeg: bytes = b""
+        self.policy_epoch: int = 1
+        self.last_jpeg_epoch: int = 0
         self.width = 1920
         self.height = 1080
         self.stop_event = threading.Event()
@@ -429,8 +431,11 @@ class FallbackState:
                     self.capture_healthy = False
                     self.last_capture_error = "Pillow ImageGrab unavailable"
             else:
+                with self.lock:
+                    epoch_before = self.policy_epoch
+                    active_blocklist = list(self.blocklist)
                 try:
-                    rects = _win_privacy_rects(self.blocklist)
+                    rects = _win_privacy_rects(active_blocklist)
                 except Exception as exc:
                     with self.lock:
                         self.privacy_healthy = False
@@ -439,6 +444,7 @@ class FallbackState:
                         self.privacy_last_error = str(exc)
                         self.capture_healthy = False
                         self.last_jpeg = b""
+                        self.last_jpeg_epoch = 0
                 else:
                     try:
                         img = ImageGrab.grab().convert("RGB")
@@ -452,9 +458,12 @@ class FallbackState:
                         buf = io.BytesIO()
                         img.save(buf, format="JPEG", quality=78)
                         with self.lock:
+                            if self.policy_epoch != epoch_before:
+                                continue
                             self.seq += 1
                             self.redacted_windows = len(rects)
                             self.last_jpeg = buf.getvalue()
+                            self.last_jpeg_epoch = epoch_before
                             self.capture_healthy = True
                             self.last_capture_error = None
                             self.privacy_healthy = True
@@ -466,6 +475,7 @@ class FallbackState:
                             self.capture_errors += 1
                             self.last_capture_error = str(exc)
                             self.last_jpeg = b""
+                            self.last_jpeg_epoch = 0
             dt = time.monotonic() - t0
             if dt < interval:
                 time.sleep(interval - dt)
@@ -539,7 +549,7 @@ def main() -> None:
                     posture = "degraded" if (not state.privacy_healthy or not state.capture_healthy) else "restricted_experimental"
                     self._send_json(200, {
                         "ok": True,
-                        "version": "3.2.3-py",
+                        "version": "3.2.4-py",
                         "execution_mode": "experimental_restricted_fallback",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -763,10 +773,10 @@ def main() -> None:
                             "error": f"Frame suppressed: privacy check failed closed ({state.privacy_last_error})",
                         })
                         return
-                    if not state.capture_healthy or not state.last_jpeg:
+                    if not state.capture_healthy or not state.last_jpeg or state.last_jpeg_epoch != state.policy_epoch:
                         self._send_json(503, {
                             "ok": False,
-                            "error": state.last_capture_error or "No redacted frame available",
+                            "error": state.last_capture_error or "No redacted frame available for active privacy policy",
                         })
                         return
                     age_s = time.monotonic() - state.privacy_updated_mono
@@ -963,18 +973,26 @@ def main() -> None:
                     state.paused = False
                     state.record_audit("safety", role, "resumed", "Resumed via fallback admin")
                 elif action == "add_blocklist":
-                    for kw in body.get("blocklist", []):
-                        n = str(kw).strip().lower()
-                        if n and n not in state.blocklist:
-                            state.blocklist.append(n)
+                    with state.lock:
+                        for kw in body.get("blocklist", []):
+                            n = str(kw).strip().lower()
+                            if n and n not in state.blocklist:
+                                state.blocklist.append(n)
+                        state.policy_epoch += 1
+                        state.last_jpeg = b""
+                        state.last_jpeg_epoch = 0
                     state.record_audit("safety", role, "add_blocklist", "Added blocklist keywords")
                 elif action == "set_blocklist":
                     if role != "admin":
                         self._send_json(403, {"ok": False, "error": "Admin role required to replace blocklist"})
                         return
-                    state.blocklist = [str(kw).strip().lower() for kw in body.get("blocklist", []) if str(kw).strip()]
+                    with state.lock:
+                        state.blocklist = [str(kw).strip().lower() for kw in body.get("blocklist", []) if str(kw).strip()]
+                        state.policy_epoch += 1
+                        state.last_jpeg = b""
+                        state.last_jpeg_epoch = 0
                     state.record_audit("safety", role, "set_blocklist", f"entries={len(state.blocklist)}")
-                self._send_json(200, {"ok": True, "safety": {"paused_by_human": False, "manual_pause": state.paused, "privacy_blocklist": state.blocklist}})
+                self._send_json(200, {"ok": True, "policy_epoch": state.policy_epoch, "safety": {"paused_by_human": False, "manual_pause": state.paused, "privacy_blocklist": state.blocklist}})
                 return
 
             if path == "/session/rotate":
@@ -992,6 +1010,9 @@ def main() -> None:
 
             if path == "/session/revoke":
                 state.revoked = True
+                with state.lock:
+                    state.last_jpeg = b""
+                    state.last_jpeg_epoch = 0
                 try:
                     _session_path().unlink(missing_ok=True)
                 except OSError:

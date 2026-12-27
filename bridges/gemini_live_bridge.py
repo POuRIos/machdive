@@ -1,4 +1,4 @@
-"""Google Gemini Live (`BidiGenerateContent`) bidirectional audio & vision bridge for MachDive v3.2.3.
+"""Google Gemini Live (`BidiGenerateContent`) bidirectional audio & vision bridge for MachDive v3.2.4.
 
 Protocol summary:
 - Endpoint: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`

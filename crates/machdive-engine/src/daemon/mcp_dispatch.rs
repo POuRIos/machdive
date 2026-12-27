@@ -210,29 +210,24 @@ async fn execute_mcp_tool(
                 state.allow_arbitrary_clip_paths,
             )?;
             let _lease = ensure_capture_active(state, 4000).await?;
-            if !state
-                .privacy_healthy
-                .load(std::sync::atomic::Ordering::Acquire)
-                || state
-                    .privacy_publishing_paused
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(
-                    "Clip suppressed: privacy policy transition or enumeration failure".to_string(),
-                );
-            }
+            let epoch = crate::daemon::pipeline::privacy_stream_epoch(state)
+                .map_err(|r| format!("Clip suppressed: privacy check failed ({r})"))?;
             let Ok(_permit) = state.clip_semaphore.clone().try_acquire_owned() else {
                 return Err("Maximum concurrent clip encodes reached".to_string());
             };
-            let epoch = state.safety.policy_epoch();
             let frames = state
                 .ring
                 .window_seconds_for_epoch(req.seconds.clamp(0.1, 10.0), epoch);
             let fps = req.fps;
+            let out_path_check = target_path.clone();
             let resp =
                 tokio::task::spawn_blocking(move || encode_ring_clip(&frames, fps, target_path))
                     .await
                     .map_err(|e| format!("clip task join error: {e}"))??;
+            if crate::daemon::pipeline::privacy_stream_epoch(state) != Ok(epoch) {
+                let _ = std::fs::remove_file(&out_path_check);
+                return Err("Clip suppressed: privacy policy changed during encode".to_string());
+            }
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&resp).unwrap_or_default() }]
             }))

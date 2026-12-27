@@ -41,33 +41,46 @@ jobs:
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             choco install ffmpeg --no-progress -y
           }
-      - name: Run skill, parity, security, and SDK gates
+      - name: Resolve release version and verify Cargo.toml match
+        shell: pwsh
+        run: |
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) {
+            $tag = "v$cargoVer"
+          }
+          $ver = $tag.TrimStart("v")
+          if ($ver -ne $cargoVer) {
+            Write-Error "Tag version ($ver) does not match Cargo.toml workspace version ($cargoVer)."
+            exit 1
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Enforce 600s paired A/B performance release gate (code_tree_sha256 + >=4x)
+        shell: pwsh
+        run: python scripts/verify_perf_gate.py --version $env:RELEASE_VERSION
+      - name: Run skill, parity, security, SDK, privacy, and gate tests
         shell: pwsh
         env:
           MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
         run: |
           python -m unittest tests/test_skill_integrity.py tests/test_fallback_parity.py tests/test_voice_runtime.py tests/test_provider_contracts.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py -v
+          python -m unittest tests/test_security_and_reliability.py tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py tests/test_v324_privacy_and_gate.py -v
           exit $LASTEXITCODE
-      - name: Package release artifacts, SHA256SUMS.txt, and PROVENANCE.json
+      - name: Enforce live runner-side performance sanity gate
         shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          if (-not $tag.StartsWith("v")) {
-            $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-            $tag = "v$cargoVer"
-          }
-          $ver = $tag.TrimStart("v")
-          .\scripts\build_release.ps1 -Version $ver
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+        run: python scripts/verify_perf_gate.py --version $env:RELEASE_VERSION --live-runner-check --binary "${{ github.workspace }}\target\release\machdive.exe"
+      - name: Package release artifacts, benchmark evidence, SHA256SUMS.txt, and PROVENANCE.json
+        shell: pwsh
+        run: .\scripts\build_release.ps1 -Version $env:RELEASE_VERSION
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             dist/machdive-v*-windows-x86_64.exe
             dist/machdive-skill-v*.zip
+            dist/v*-release-gate-benchmark.json
             dist/SHA256SUMS.txt
             dist/PROVENANCE.json
       - name: Publish GitHub Release
@@ -103,9 +116,10 @@ jobs:
               }
               $bodyLines.Add("")
               $bodyLines.Add("---")
+              $verUnderscore = $env:RELEASE_VERSION -replace '\.', '_'
               $bodyLines.Add("### Documentation & Benchmark Evidence")
-              $bodyLines.Add("- [Paired A/B Benchmark Report (600s)](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/benchmarks/results/V3_2_2_BENCHMARK_REPORT.md)")
-              $bodyLines.Add("- [Raw Machine-Readable Benchmark JSON](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/benchmarks/results/v3.2.2-release-gate-benchmark.json)")
+              $bodyLines.Add("- [Paired A/B Benchmark Report (600s)](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/benchmarks/results/V${verUnderscore}_BENCHMARK_REPORT.md)")
+              $bodyLines.Add("- [Raw Machine-Readable Benchmark JSON](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/benchmarks/results/v$env:RELEASE_VERSION-release-gate-benchmark.json)")
               $bodyLines.Add("- [Protocol, Configuration, Migration & Troubleshooting](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/docs/PROTOCOL_AND_TROUBLESHOOTING.md)")
               $bodyLines.Add("- [Security Model & Threat Model](https://github.com/${{ github.repository }}/blob/$env:RELEASE_TAG/docs/SECURITY_MODEL.md)")
               [System.IO.File]::WriteAllText($notesFile, ($bodyLines -join "`n").Trim() + "`n", [System.Text.UTF8Encoding]::new($false))

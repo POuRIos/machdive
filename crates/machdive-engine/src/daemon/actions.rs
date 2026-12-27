@@ -1414,7 +1414,7 @@ fn is_mutating_step(step: &ActionStep) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1610,7 +1610,9 @@ mod tests {
             privacy_errors: Arc::new(AtomicU64::new(0)),
             privacy_suppressed_frames: Arc::new(AtomicU64::new(0)),
             privacy_last_error: Arc::new(parking_lot::RwLock::new(None)),
-            privacy_mask_updated_ms: Arc::new(AtomicU64::new(0)),
+            privacy_mask_updated_ms: Arc::new(AtomicU64::new(
+                crate::daemon::session::now_epoch_ms(),
+            )),
             privacy_transition_lock: Arc::new(parking_lot::Mutex::new(())),
             privacy_publishing_paused: Arc::new(AtomicBool::new(false)),
             capture_active: Arc::new(AtomicBool::new(false)),
@@ -1634,6 +1636,21 @@ mod tests {
             session_path: std::env::temp_dir().join("machdive_unused_test_session.json"),
             ipc_path: parking_lot::RwLock::new(None),
         }
+    }
+
+    pub(crate) fn test_state_for_privacy(
+        a11y: std::sync::Arc<Box<dyn crate::platform::A11yBackend>>,
+    ) -> AppState {
+        let audit_path = std::env::temp_dir().join(format!(
+            "machdive_privacy_test_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut st = make_test_state(
+            audit_path,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        st.a11y = a11y;
+        st
     }
 
     #[tokio::test]

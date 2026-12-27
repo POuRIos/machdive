@@ -10,13 +10,13 @@ pub mod voice;
 pub use actions::act_internal;
 pub use handlers::{build_status, observe_internal, watch_internal};
 pub use mcp_dispatch::dispatch_mcp_request;
-pub use pipeline::{redact_frame_in_place, spawn_background_threads};
+pub use pipeline::spawn_background_threads;
 pub use reflex::reflex_internal;
 pub use session::{managed_clips_dir, read_session_file, session_file_path};
 
 use crate::platform::{
     create_a11y_backend, create_capture_backend_with_options, create_hud_backend,
-    create_input_backend, A11yBackend, CaptureOptions, CaptureOutcome, HudBackend, InputBackend,
+    create_input_backend, A11yBackend, CaptureOptions, HudBackend, InputBackend,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
@@ -76,11 +76,39 @@ pub struct CachedImage {
     pub policy_epoch: u64,
 }
 
+impl CachedImage {
+    /// Securely zeroizes uniquely-owned encoded image and base64 buffers on eviction/purge.
+    pub fn zeroize_if_unique(self) {
+        if let Ok(mut raw) = Arc::try_unwrap(self.bytes) {
+            machdive_core::security::zeroize_bytes(&mut raw);
+        }
+        if let Ok(s) = Arc::try_unwrap(self.base64) {
+            let mut raw = s.into_bytes();
+            machdive_core::security::zeroize_bytes(&mut raw);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PreEncodedCache {
     pub foveal: Option<CachedImage>,
     pub delta_patch: Option<CachedImage>,
     pub stream: Option<CachedImage>,
+}
+
+impl PreEncodedCache {
+    /// Drops all cached encoded frames and zeroizes uniquely-owned JPEG/base64 buffers.
+    pub fn clear_and_zeroize(&mut self) {
+        if let Some(img) = self.foveal.take() {
+            img.zeroize_if_unique();
+        }
+        if let Some(img) = self.delta_patch.take() {
+            img.zeroize_if_unique();
+        }
+        if let Some(img) = self.stream.take() {
+            img.zeroize_if_unique();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -327,19 +355,6 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let window_cache = Arc::new(RwLock::new(CachedWindows::default()));
     let (voice_tx, _) = broadcast::channel(64);
 
-    // Prime window cache synchronously before frame #1.
-    let windows_init = {
-        let displays = a11y.list_displays();
-        let windows = a11y.list_windows();
-        let fg_hwnd = a11y.foreground_hwnd_id();
-        let mut wc = window_cache.write();
-        wc.displays = displays;
-        wc.windows = windows.clone();
-        wc.fg_hwnd = fg_hwnd;
-        wc.updated_at = Some(Instant::now());
-        windows
-    };
-
     let clips_dir = session::managed_clips_dir();
     let _ = std::fs::create_dir_all(&clips_dir);
     pipeline::cleanup_expired_clips(&clips_dir, cfg.clip_retention_secs);
@@ -464,46 +479,11 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         ipc_path: RwLock::new(None),
     });
 
-    // Prime first ingress-redacted frame synchronously when eager.
-    if let Some(cap) = initial_capturer.as_mut() {
-        for _ in 0..8 {
-            let t0 = Instant::now();
-            if let Ok(CaptureOutcome::Frame {
-                width,
-                height,
-                origin_x,
-                origin_y,
-                mut bgra,
-                backend,
-            }) = cap.capture_frame(200)
-            {
-                let cap_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                let t_red = Instant::now();
-                let rc = pipeline::redact_frame_in_place(
-                    &state,
-                    &mut bgra,
-                    width,
-                    height,
-                    origin_x,
-                    origin_y,
-                    &windows_init,
-                );
-                state.ring.push_redacted_frame_with_epoch(
-                    bgra,
-                    width,
-                    height,
-                    origin_x,
-                    origin_y,
-                    cap_ms,
-                    t_red.elapsed().as_secs_f32() * 1000.0,
-                    rc,
-                    state.safety.policy_epoch(),
-                    backend,
-                );
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(12));
-        }
+    // Prime window cache fail-closed and capture first ingress-redacted frame synchronously when eager.
+    if let Err(err) = pipeline::refresh_window_cache_checked(&state) {
+        pipeline::invalidate_frames_fail_closed(&state, err);
+    } else if let Some(cap) = initial_capturer.as_mut() {
+        pipeline::prime_first_frame(&state, cap);
     }
 
     pipeline::spawn_background_threads(state.clone(), initial_capturer)?;

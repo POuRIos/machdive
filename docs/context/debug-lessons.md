@@ -148,7 +148,7 @@ Clean `$env:TEMP\machdive-link-shim` after builds during cache cleanup.
 
 ---
 
-## 7. v3.2.3 Ruthless Audit Hardening Lessons (`A-01`–`A-14`)
+## 7. v3.2.4 Ruthless Audit Hardening Lessons (`A-01`–`A-14`)
 
 - **Non-Reentrant Mutex Deadlock in Audio Sinks (`A-02`):** `WinMMWaveOutSink.write()` and `SubprocessAudioOutSink.write()` acquired `self._lock` and called `self.open()`, which tried to acquire `self._lock` again — instant deadlock whenever `write()` ran before `open()` or after `reset()`. Always split `open()` into `open()` + `_open_locked()`.
 - **UIA Desktop Root Leak (`A-01`):** Falling back to `auto.GetRootElement()` in `list_elements()` when `app_filter` missed or foreground HWND was invalid risks leaking UIA text from unrelated sensitive windows. Fail closed returning `[]`.

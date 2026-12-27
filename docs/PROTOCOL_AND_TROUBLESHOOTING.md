@@ -1,4 +1,4 @@
-# MachDive v3.2.3 ("Sentinel Velocity") — Protocol, Configuration, Migration & Troubleshooting Guide
+# MachDive v3.2.4 ("Sentinel Velocity") — Protocol, Configuration, Migration & Troubleshooting Guide
 
 This guide documents the `/ws/live` v2 protocol, action transaction lifecycle & idempotency, owner-only local IPC transport, voice/audio configuration, migration from `v3.2.1` to `v3.2.2`, and troubleshooting procedures.
 

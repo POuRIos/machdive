@@ -1,4 +1,4 @@
-"""CLI entry point for MachDive v3.2.3 Sentinel Velocity Python SDK."""
+"""CLI entry point for MachDive v3.2.4 Sentinel Velocity Python SDK."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .client import MachDiveClient
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v3.2.3 Sentinel Velocity CLI")
+    parser = argparse.ArgumentParser(prog="machdive-py", description="MachDive v3.2.4 Sentinel Velocity CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status")

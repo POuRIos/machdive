@@ -1,4 +1,4 @@
-# MachDive v3.2.3 ("Sentinel Velocity") Architecture
+# MachDive v3.2.4 ("Sentinel Velocity") Architecture
 
 ## Modular Workspace Layout
 - `crates/machdive-core`:

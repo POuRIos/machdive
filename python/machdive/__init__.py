@@ -3,4 +3,4 @@
 from .client import MachDiveClient, MachDiveError, find_native_binary
 
 __all__ = ["MachDiveClient", "MachDiveError", "find_native_binary"]
-__version__ = "3.2.3"
+__version__ = "3.2.4"

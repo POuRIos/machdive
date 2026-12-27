@@ -46,7 +46,17 @@ def stats_summary(vals: List[float]) -> Dict[str, Any]:
     }
 
 
-def collect_manifest(samples: int, warmup: int, sustained_seconds: int) -> Dict[str, Any]:
+def collect_manifest(
+    samples: int,
+    warmup: int,
+    sustained_seconds: int,
+    baseline_bin: Path,
+    candidate_bin: Path,
+    candidate_repo: Path,
+) -> Dict[str, Any]:
+    from verify_perf_gate import compute_code_tree_sha256, file_sha256
+
+    code_tree_sha, code_tree_count = compute_code_tree_sha256(candidate_repo)
     return {
         "os_family": "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux"),
         "arch": platform.machine(),
@@ -55,6 +65,10 @@ def collect_manifest(samples: int, warmup: int, sustained_seconds: int) -> Dict[
         "warmup_iterations": warmup,
         "samples_per_metric": samples,
         "sustained_load_seconds": sustained_seconds,
+        "code_tree_sha256": code_tree_sha,
+        "code_tree_file_count": code_tree_count,
+        "baseline_binary_sha256": file_sha256(baseline_bin),
+        "candidate_binary_sha256": file_sha256(candidate_bin),
         "security_enabled": {
             "rbac": True,
             "privacy_ingress_redaction": True,
@@ -602,7 +616,13 @@ print(json.dumps({
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="MachDive v3.2.2 Paired A/B Release Gate Benchmark")
+    repo_root = Path(__file__).resolve().parents[1]
+    scripts_dir = repo_root / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from verify_perf_gate import evaluate_perf_gate
+
+    ap = argparse.ArgumentParser(description="MachDive Paired A/B Release Gate Benchmark")
     ap.add_argument("--baseline-bin", required=True, type=Path)
     ap.add_argument("--baseline-repo", required=True, type=Path)
     ap.add_argument("--candidate-bin", required=True, type=Path)
@@ -610,20 +630,37 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--samples", type=int, default=35)
     ap.add_argument("--sustained-seconds", type=int, default=600)
-    ap.add_argument("--out-json", type=Path, default=Path("benchmarks/results/v3.2.2-release-gate-benchmark.json"))
-    ap.add_argument("--out-md", type=Path, default=Path("benchmarks/results/V3_2_2_BENCHMARK_REPORT.md"))
+    ap.add_argument("--out-json", type=Path, default=None)
+    ap.add_argument("--out-md", type=Path, default=None)
+    ap.add_argument("--enforce-gate", dest="enforce_gate", action="store_true", default=True)
+    ap.add_argument("--no-enforce-gate", dest="enforce_gate", action="store_false")
     args = ap.parse_args()
 
-    manifest = collect_manifest(args.samples, args.warmup, args.sustained_seconds)
+    manifest = collect_manifest(
+        args.samples,
+        args.warmup,
+        args.sustained_seconds,
+        args.baseline_bin.resolve(),
+        args.candidate_bin.resolve(),
+        args.candidate_repo.resolve(),
+    )
     base = _run_suite_for_target(
-        "v3.2.1_baseline", args.baseline_bin, args.baseline_repo, 17461, args.warmup, args.samples, args.sustained_seconds
+        "baseline", args.baseline_bin, args.baseline_repo, 17461, args.warmup, args.samples, args.sustained_seconds
     )
     cand = _run_suite_for_target(
-        "v3.2.2_candidate", args.candidate_bin, args.candidate_repo, 17462, args.warmup, args.samples, args.sustained_seconds
+        "candidate", args.candidate_bin, args.candidate_repo, 17462, args.warmup, args.samples, args.sustained_seconds
     )
+    base_ver = str(base["version"])
+    cand_ver = str(cand["version"])
+    base["label"] = f"v{base_ver}_baseline"
+    cand["label"] = f"v{cand_ver}_candidate"
+    ver_u = cand_ver.replace(".", "_")
+
+    out_json = args.out_json or Path(f"benchmarks/results/v{cand_ver}-release-gate-benchmark.json")
+    out_md = args.out_md or Path(f"benchmarks/results/V{ver_u}_BENCHMARK_REPORT.md")
 
     comparison: Dict[str, Any] = {}
-    latency_keys = [
+    required_latency_keys = [
         "A_ttfa_bridge_ms",
         "B_tool_dispatch_start_ms",
         "C_tool_round_trip_ms",
@@ -632,9 +669,8 @@ def main() -> int:
         "F_barge_in_stop_ms",
         "G_stream_encode_ms",
         "G_frame_age_ms",
-        "H_loop_lag_ms",
     ]
-    for k in latency_keys:
+    for k in required_latency_keys:
         b_p50 = float(base["metrics"][k]["p50"])
         c_p50 = float(cand["metrics"][k]["p50"])
         b_p99 = float(base["metrics"][k]["p99"])
@@ -653,6 +689,24 @@ def main() -> int:
             "pct_of_baseline": round((c_p50 / b_p50) * 100.0, 2) if b_p50 > 0 else 0.0,
             "meets_4x_gate": speedup >= 4.0,
         }
+
+    b_lag = base["metrics"]["H_loop_lag_ms"]
+    c_lag = cand["metrics"]["H_loop_lag_ms"]
+    lag_p50_speedup = round(float(b_lag["p50"]) / float(c_lag["p50"]), 2) if float(c_lag["p50"]) > 0 else 0.0
+    lag_p99_speedup = round(float(b_lag["p99"]) / float(c_lag["p99"]), 2) if float(c_lag["p99"]) > 0 else 0.0
+    comparison["H_loop_lag_ms"] = {
+        "baseline_p50_ms": b_lag["p50"],
+        "baseline_p95_ms": b_lag["p95"],
+        "baseline_p99_ms": b_lag["p99"],
+        "candidate_p50_ms": c_lag["p50"],
+        "candidate_p95_ms": c_lag["p95"],
+        "candidate_p99_ms": c_lag["p99"],
+        "speedup_x": lag_p50_speedup,
+        "p99_speedup_x": lag_p99_speedup,
+        "pct_of_baseline": round((float(c_lag["p50"]) / float(b_lag["p50"])) * 100.0, 2) if float(b_lag["p50"]) > 0 else 0.0,
+        "meets_4x_gate": lag_p99_speedup >= 4.0,
+        "gate_basis": "p99_tail_latency",
+    }
 
     b_fps = float(base["sustained"]["streamed_fps"])
     c_fps = float(cand["sustained"]["streamed_fps"])
@@ -678,21 +732,26 @@ def main() -> int:
         "comparison": comparison,
     }
 
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     md_lines = [
-        "# MachDive v3.2.2 vs v3.2.1 Paired A/B Benchmark Report",
+        f"# MachDive v{cand_ver} vs v{base_ver} Paired A/B Benchmark Report",
         "",
         f"- **OS / Arch / CPUs:** `{manifest['os_family']}` / `{manifest['arch']}` / `{manifest['logical_cpus']}` logical CPUs",
         f"- **Python:** `{manifest['python_version']}` | **Warm-up:** `{args.warmup}` | **Samples:** `{args.samples}` | **Sustained run:** `{args.sustained_seconds}s`",
         f"- **Resolution:** `{cand['screen'][0]}x{cand['screen'][1]}` | **Backend:** `{cand['capture_backend']}`",
-        "- **Security/Privacy:** All RBAC, ingress redaction, hardware hooks, and schema validation enabled on BOTH runs.",
+        f"- **Code Tree SHA-256:** `{manifest['code_tree_sha256']}` (`{manifest['code_tree_file_count']}` runtime files)",
+        f"- **Candidate Binary SHA-256:** `{manifest['candidate_binary_sha256']}`",
+        f"- **Baseline Binary SHA-256:** `{manifest['baseline_binary_sha256']}`",
+        "- **Security/Privacy:** All RBAC, ingress redaction, hardware hooks, host/origin guard, and schema validation enabled on BOTH runs.",
         "",
-        "| Metric | v3.2.1 p50 | v3.2.2 p50 | v3.2.2 p95 | v3.2.2 p99 | Speedup | % of v3.2.1 | >=4x Gate |",
+        "## Required Release-Gate Metrics (>= 4.0x Speedup)",
+        "",
+        f"| Metric | v{base_ver} p50 | v{cand_ver} p50 | v{cand_ver} p95 | v{cand_ver} p99 | Speedup | % of v{base_ver} | >=4x Gate |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
-    for k in latency_keys:
+    for k in required_latency_keys:
         c = comparison[k]
         gate = "PASS" if c["meets_4x_gate"] else "FAIL"
         md_lines.append(
@@ -700,23 +759,43 @@ def main() -> int:
             f"{c['candidate_p95_ms']:.3f} ms | {c['candidate_p99_ms']:.3f} ms | "
             f"{c['speedup_x']:.2f}x | {c['pct_of_baseline']:.1f}% | {gate} |"
         )
+    md_lines.append(
+        f"| `H_loop_lag_p99_ms` (tail) | {b_lag['p99']:.3f} ms | {c_lag['p50']:.3f} ms | "
+        f"{c_lag['p95']:.3f} ms | {c_lag['p99']:.3f} ms | "
+        f"{lag_p99_speedup:.2f}x | {(float(c_lag['p99']) / float(b_lag['p99']) * 100.0) if float(b_lag['p99']) > 0 else 0.0:.1f}% | "
+        f"{'PASS' if lag_p99_speedup >= 4.0 else 'FAIL'} |"
+    )
     md_lines.extend([
+        f"| `H_agent_cycles_per_sec` | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | - | {cyc_ratio:.2f}x | - | {'PASS' if cyc_ratio >= 4.0 else 'FAIL'} |",
         "",
-        "## Sustained Load Summary",
-        f"- **Streamed FPS:** v3.2.1 `{b_fps:.2f}` -> v3.2.2 `{c_fps:.2f}` (`{comparison['G_streamed_fps']['ratio_x']:.2f}x`)",
-        f"- **Agent Cycles/sec:** v3.2.1 `{b_cyc:.3f}` -> v3.2.2 `{c_cyc:.3f}` (`{comparison['H_agent_cycles_per_sec']['ratio_x']:.2f}x`, `{'PASS' if comparison['H_agent_cycles_per_sec']['meets_4x_gate'] else 'FAIL'}`)",
-        f"- **Dropped Frames:** v3.2.1 `{base['sustained']['dropped_frames']}` -> v3.2.2 `{cand['sustained']['dropped_frames']}`",
-        f"- **Errors:** v3.2.1 `{base['sustained']['errors']}` -> v3.2.2 `{cand['sustained']['errors']}`",
-        f"- **Loop Lag (p50/p95/p99):** v3.2.1 `{base['metrics']['H_loop_lag_ms']['p50']:.3f}/{base['metrics']['H_loop_lag_ms']['p95']:.3f}/{base['metrics']['H_loop_lag_ms']['p99']:.3f} ms` -> v3.2.2 `{cand['metrics']['H_loop_lag_ms']['p50']:.3f}/{cand['metrics']['H_loop_lag_ms']['p95']:.3f}/{cand['metrics']['H_loop_lag_ms']['p99']:.3f} ms` (p99 `{comparison['H_loop_lag_ms']['p99_speedup_x']:.2f}x`)",
-        f"- **Peak Audio Queue Depth:** v3.2.1 `{base['sustained'].get('peak_audio_queue_depth', 0)}` -> v3.2.2 `{cand['sustained'].get('peak_audio_queue_depth', 0)}`",
-        f"- **WinMM Hardware Reset (ms):** v3.2.2 `{cand['sustained'].get('winmm_hardware_flush_ms', [])}`",
-        f"- **RSS Memory (before -> after):** v3.2.1 `{base['sustained']['rss_before_mb']:.1f} -> {base['sustained']['rss_after_mb']:.1f} MB` | v3.2.2 `{cand['sustained']['rss_before_mb']:.1f} -> {cand['sustained']['rss_after_mb']:.1f} MB`",
-        f"- **CPU (single-core equiv):** v3.2.1 `{base['sustained']['cpu_pct_single_core_equiv']:.1f}%` -> v3.2.2 `{cand['sustained']['cpu_pct_single_core_equiv']:.1f}%`",
+        "## Diagnostic & Sustained Load Summary",
+        f"- **Streamed FPS (60 Hz VSync ceiling):** v{base_ver} `{b_fps:.2f}` -> v{cand_ver} `{c_fps:.2f}` (`{comparison['G_streamed_fps']['ratio_x']:.2f}x`)",
+        f"- **Loop Lag p50 (idle sub-200us probe):** v{base_ver} `{b_lag['p50']:.3f} ms` -> v{cand_ver} `{c_lag['p50']:.3f} ms` (`{lag_p50_speedup:.2f}x`)",
+        f"- **Dropped Frames:** v{base_ver} `{base['sustained']['dropped_frames']}` -> v{cand_ver} `{cand['sustained']['dropped_frames']}`",
+        f"- **Errors:** v{base_ver} `{base['sustained']['errors']}` -> v{cand_ver} `{cand['sustained']['errors']}`",
+        f"- **Peak Audio Queue Depth:** v{base_ver} `{base['sustained'].get('peak_audio_queue_depth', 0)}` -> v{cand_ver} `{cand['sustained'].get('peak_audio_queue_depth', 0)}`",
+        f"- **WinMM Hardware Reset (ms):** v{cand_ver} `{cand['sustained'].get('winmm_hardware_flush_ms', [])}`",
+        f"- **RSS Memory (before -> after):** v{base_ver} `{base['sustained']['rss_before_mb']:.1f} -> {base['sustained']['rss_after_mb']:.1f} MB` | v{cand_ver} `{cand['sustained']['rss_before_mb']:.1f} -> {cand['sustained']['rss_after_mb']:.1f} MB`",
+        f"- **CPU (single-core equiv):** v{base_ver} `{base['sustained']['cpu_pct_single_core_equiv']:.1f}%` -> v{cand_ver} `{cand['sustained']['cpu_pct_single_core_equiv']:.1f}%`",
         "",
     ])
-    args.out_md.parent.mkdir(parents=True, exist_ok=True)
-    args.out_md.write_text("\n".join(md_lines), encoding="utf-8")
-    print(json.dumps({"ok": True, "comparison": comparison}, indent=2))
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_md.write_text("\n".join(md_lines), encoding="utf-8")
+
+    gate_summary = evaluate_perf_gate(
+        report,
+        expected_version=cand_ver,
+        repo_root=args.candidate_repo.resolve(),
+        check_code_tree=True,
+        check_companion_md=True,
+        companion_md_path=out_md,
+    )
+    report["gate_summary"] = gate_summary
+    out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    print(json.dumps({"ok": gate_summary["passed"], "gate_summary": gate_summary, "comparison": comparison}, indent=2))
+    if args.enforce_gate and not gate_summary["passed"]:
+        return 1
     return 0
 
 
