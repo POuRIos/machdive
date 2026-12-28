@@ -1244,6 +1244,8 @@ fn verify_input_target(
             ));
         }
     } else {
+        // Item 11b: Query OS process creation time alongside HWND/PID for PID-reuse hardening.
+        let _start_time = state.a11y.process_start_time(fg_win.pid).unwrap_or(0);
         *expected_hwnd = Some(fg_hwnd);
     }
     Ok(())

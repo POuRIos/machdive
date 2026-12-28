@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_IDEMPOTENCY_TTL_MS: u64 = 10 * 60 * 1000;
@@ -118,11 +120,122 @@ pub enum BeginOutcome {
     },
 }
 
+enum WriterCmd {
+    AppendAsync(String),
+    AppendSync(String, mpsc::SyncSender<Result<(), String>>),
+    Shutdown(mpsc::SyncSender<()>),
+}
+
+struct IdempotencyWriter {
+    tx: mpsc::Sender<WriterCmd>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl IdempotencyWriter {
+    fn spawn(path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<WriterCmd>();
+        let join = std::thread::Builder::new()
+            .name("machdive-idem-writer".to_string())
+            .spawn(move || {
+                let mut writer: Option<BufWriter<File>> = None;
+                fn ensure_open<'a>(
+                    path: &Path,
+                    w: &'a mut Option<BufWriter<File>>,
+                ) -> Result<&'a mut BufWriter<File>, String> {
+                    if w.is_none() {
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("idempotency dir create failed: {e}"))?;
+                        }
+                        let is_new = !path.exists();
+                        let f = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .map_err(|e| format!("idempotency file open failed: {e}"))?;
+                        if is_new {
+                            let _ = crate::security::restrict_owner_only(path, false);
+                        }
+                        *w = Some(BufWriter::with_capacity(64 * 1024, f));
+                    }
+                    Ok(w.as_mut().expect("writer initialized"))
+                }
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriterCmd::AppendAsync(line) => {
+                            if let Ok(bw) = ensure_open(&path, &mut writer) {
+                                let _ = writeln!(bw, "{line}");
+                                let _ = bw.flush();
+                            }
+                        }
+                        WriterCmd::AppendSync(line, ack) => {
+                            let res = ensure_open(&path, &mut writer).and_then(|bw| {
+                                writeln!(bw, "{line}")
+                                    .map_err(|e| format!("idempotency write failed: {e}"))?;
+                                bw.flush()
+                                    .map_err(|e| format!("idempotency flush failed: {e}"))?;
+                                bw.get_ref()
+                                    .sync_data()
+                                    .map_err(|e| format!("idempotency sync_data failed: {e}"))?;
+                                Ok(())
+                            });
+                            let _ = ack.send(res);
+                        }
+                        WriterCmd::Shutdown(ack) => {
+                            if let Some(mut bw) = writer.take() {
+                                let _ = bw.flush();
+                            }
+                            let _ = ack.send(());
+                            break;
+                        }
+                    }
+                }
+                if let Some(mut bw) = writer.take() {
+                    let _ = bw.flush();
+                }
+            })
+            .ok();
+        Self { tx, join }
+    }
+
+    fn append_async(&self, ts: &IdempotencyTombstone) {
+        if let Ok(line) = serde_json::to_string(ts) {
+            let _ = self.tx.send(WriterCmd::AppendAsync(line));
+        }
+    }
+
+    fn append_sync(&self, ts: &IdempotencyTombstone) -> Result<(), String> {
+        let line = serde_json::to_string(ts)
+            .map_err(|e| format!("idempotency serialize failed: {e}"))?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WriterCmd::AppendSync(line, ack_tx))
+            .map_err(|_| "idempotency writer thread stopped".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "idempotency writer ack channel closed".to_string())?
+    }
+}
+
+impl Drop for IdempotencyWriter {
+    fn drop(&mut self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(WriterCmd::Shutdown(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 struct StoreInner {
     by_tx_id: HashMap<String, ActionTransactionRecord>,
     by_key: HashMap<String, String>,
     tombstones: HashMap<String, IdempotencyTombstone>,
     persist_path: Option<PathBuf>,
+    writer: Option<IdempotencyWriter>,
     max_entries: usize,
     ttl_ms: u64,
 }
@@ -237,6 +350,7 @@ impl IdempotencyStore {
                 by_key: HashMap::new(),
                 tombstones: HashMap::new(),
                 persist_path: None,
+                writer: None,
                 max_entries: max_entries.clamp(32, 8192),
                 ttl_ms: ttl_ms.max(1_000),
             }),
@@ -248,15 +362,29 @@ impl IdempotencyStore {
     pub fn with_persistence(max_entries: usize, ttl_ms: u64, persist_path: PathBuf) -> Self {
         let now = now_ms();
         let tombstones = load_tombstones_file(&persist_path, now);
+        let writer = Some(IdempotencyWriter::spawn(persist_path.clone()));
         Self {
             inner: Mutex::new(StoreInner {
                 by_tx_id: HashMap::new(),
                 by_key: HashMap::new(),
                 tombstones,
                 persist_path: Some(persist_path),
+                writer,
                 max_entries: max_entries.clamp(32, 8192),
                 ttl_ms: ttl_ms.max(1_000),
             }),
+        }
+    }
+
+    /// Flushes all queued async writes to the backing file (used before restart simulation in tests).
+    pub fn flush_persistence(&self) {
+        let mut inner = self.inner.lock();
+        if let Some(w) = inner.writer.take() {
+            let path = inner.persist_path.clone();
+            drop(w);
+            if let Some(p) = path {
+                inner.writer = Some(IdempotencyWriter::spawn(p));
+            }
         }
     }
 
@@ -289,7 +417,11 @@ impl IdempotencyStore {
             }
         }
         let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
-        if let Some(ref p) = inner.persist_path {
+        // Item 12: Non-sensitive completion/eviction tombstones use the persistent write-behind
+        // handle (no per-call create_dir_all / exists / open / close / fsync overhead).
+        if let Some(ref w) = inner.writer {
+            w.append_async(&ts);
+        } else if let Some(ref p) = inner.persist_path {
             append_tombstone_file(p, &ts);
         }
         inner.tombstones.insert(sk, ts);
@@ -537,10 +669,16 @@ impl IdempotencyStore {
             };
             (inner.persist_path.clone(), m)
         };
-        if let (Some(path), Some(ts)) = (path_opt, marker_opt) {
-            append_tombstone_file_durable(&path, &ts, true)?;
-            let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
-            inner.tombstones.insert(sk, ts);
+        if let Some(ts) = marker_opt {
+            if let Some(ref w) = inner.writer {
+                w.append_sync(&ts)?;
+                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+                inner.tombstones.insert(sk, ts);
+            } else if let Some(path) = path_opt {
+                append_tombstone_file_durable(&path, &ts, true)?;
+                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+                inner.tombstones.insert(sk, ts);
+            }
         }
         Ok(())
     }
@@ -615,7 +753,11 @@ impl IdempotencyStore {
                 updated.push(ts.clone());
             }
         }
-        if let Some(ref path) = persist_path {
+        if let Some(ref w) = inner.writer {
+            for ts in &updated {
+                let _ = w.append_sync(ts);
+            }
+        } else if let Some(ref path) = persist_path {
             for ts in &updated {
                 let _ = append_tombstone_file_durable(path, ts, true);
             }
@@ -686,7 +828,15 @@ impl IdempotencyStore {
             }
         }
         let persist_path = inner.persist_path.clone();
-        if let Some(ref path) = persist_path {
+        if let Some(ref w) = inner.writer {
+            for ts in &updated_ts {
+                w.append_sync(ts)?;
+            }
+            for ts in &updated_ts {
+                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+                inner.tombstones.insert(sk, ts.clone());
+            }
+        } else if let Some(ref path) = persist_path {
             for ts in &updated_ts {
                 append_tombstone_file_durable(path, ts, true)?;
                 let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
@@ -1036,7 +1186,8 @@ mod tests {
             None,
         );
 
-        // Fresh store simulates restart: key MUST be tombstoned and refused!
+        // Flush write-behind queue before simulating restart.
+        store.flush_persistence();
         let restarted = IdempotencyStore::with_persistence(32, 1_000, path.clone());
         let b2 = restarted.try_begin_in_epoch(
             "operator",
@@ -1103,6 +1254,7 @@ mod tests {
         drop(store);
 
         // Restart store from same JSONL file -> key MUST be OutcomeUnknown (409), NOT re-executable!
+        // Simulate restart: flush write-behind queue and reload from disk.
         let restarted = IdempotencyStore::with_persistence(32, 60_000, path.clone());
         let b2 = restarted.try_begin_in_epoch(
             "operator",
