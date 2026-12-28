@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,6 +123,7 @@ pub enum BeginOutcome {
 enum WriterCmd {
     AppendAsync(String),
     AppendSync(String, mpsc::SyncSender<Result<(), String>>),
+    Flush(mpsc::SyncSender<()>),
     Shutdown(mpsc::SyncSender<()>),
 }
 
@@ -182,6 +183,12 @@ impl IdempotencyWriter {
                             });
                             let _ = ack.send(res);
                         }
+                        WriterCmd::Flush(ack) => {
+                            if let Some(ref mut bw) = writer {
+                                let _ = bw.flush();
+                            }
+                            let _ = ack.send(());
+                        }
                         WriterCmd::Shutdown(ack) => {
                             if let Some(mut bw) = writer.take() {
                                 let _ = bw.flush();
@@ -216,6 +223,13 @@ impl IdempotencyWriter {
             .recv()
             .map_err(|_| "idempotency writer ack channel closed".to_string())?
     }
+
+    fn flush_blocking(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(WriterCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
 }
 
 impl Drop for IdempotencyWriter {
@@ -235,7 +249,7 @@ struct StoreInner {
     by_key: HashMap<String, String>,
     tombstones: HashMap<String, IdempotencyTombstone>,
     persist_path: Option<PathBuf>,
-    writer: Option<IdempotencyWriter>,
+    writer: Option<Arc<IdempotencyWriter>>,
     max_entries: usize,
     ttl_ms: u64,
 }
@@ -369,7 +383,7 @@ impl IdempotencyStore {
     pub fn with_persistence(max_entries: usize, ttl_ms: u64, persist_path: PathBuf) -> Self {
         let now = now_ms();
         let tombstones = load_tombstones_file(&persist_path, now);
-        let writer = Some(IdempotencyWriter::spawn(persist_path.clone()));
+        let writer = Some(Arc::new(IdempotencyWriter::spawn(persist_path.clone())));
         Self {
             inner: Mutex::new(StoreInner {
                 by_tx_id: HashMap::new(),
@@ -385,13 +399,9 @@ impl IdempotencyStore {
 
     /// Flushes all queued async writes to the backing file (used before restart simulation in tests).
     pub fn flush_persistence(&self) {
-        let mut inner = self.inner.lock();
-        if let Some(w) = inner.writer.take() {
-            let path = inner.persist_path.clone();
-            drop(w);
-            if let Some(p) = path {
-                inner.writer = Some(IdempotencyWriter::spawn(p));
-            }
+        let writer_opt = self.inner.lock().writer.clone();
+        if let Some(w) = writer_opt {
+            w.flush_blocking();
         }
     }
 
@@ -649,8 +659,8 @@ impl IdempotencyStore {
         durable_marker: bool,
     ) -> Result<(), String> {
         let now = now_ms();
-        let mut inner = self.inner.lock();
-        let (path_opt, marker_opt) = {
+        let (writer_opt, path_opt, marker_opt) = {
+            let mut inner = self.inner.lock();
             let Some(rec) = inner.by_tx_id.get_mut(tx_id) else {
                 return Ok(());
             };
@@ -674,16 +684,24 @@ impl IdempotencyStore {
             } else {
                 None
             };
-            (inner.persist_path.clone(), m)
+            (inner.writer.clone(), inner.persist_path.clone(), m)
         };
         if let Some(ts) = marker_opt {
-            if let Some(ref w) = inner.writer {
+            if let Some(ref w) = writer_opt {
                 w.append_sync(&ts)?;
-                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
-                inner.tombstones.insert(sk, ts);
-            } else if let Some(path) = path_opt {
-                append_tombstone_file_durable(&path, &ts, true)?;
-                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+            } else if let Some(ref path) = path_opt {
+                append_tombstone_file_durable(path, &ts, true)?;
+            } else {
+                return Ok(());
+            }
+            let mut inner = self.inner.lock();
+            let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
+            let superseded = inner
+                .tombstones
+                .get(&sk)
+                .map(|existing| existing.tx_id == ts.tx_id && existing.state.is_terminal())
+                .unwrap_or(false);
+            if !superseded {
                 inner.tombstones.insert(sk, ts);
             }
         }
@@ -732,35 +750,37 @@ impl IdempotencyStore {
     /// tombstone) to `ResultDelivered` once Admin reconciles it via `POST /audit/reconcile` (H3).
     pub fn mark_wal_reconciled(&self, wal_tx_id: &str) {
         let now = now_ms();
-        let mut inner = self.inner.lock();
-        for rec in inner.by_tx_id.values_mut() {
-            if rec.wal_tx_id.as_deref() == Some(wal_tx_id)
-                && matches!(
-                    rec.state,
-                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
-                )
-            {
-                rec.state = ActionTxLifecycle::ResultDelivered;
-                rec.error = None;
-                rec.updated_at_ms = now;
+        let (writer_opt, persist_path, updated) = {
+            let mut inner = self.inner.lock();
+            for rec in inner.by_tx_id.values_mut() {
+                if rec.wal_tx_id.as_deref() == Some(wal_tx_id)
+                    && matches!(
+                        rec.state,
+                        ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                    )
+                {
+                    rec.state = ActionTxLifecycle::ResultDelivered;
+                    rec.error = None;
+                    rec.updated_at_ms = now;
+                }
             }
-        }
-        let persist_path = inner.persist_path.clone();
-        let mut updated: Vec<IdempotencyTombstone> = Vec::new();
-        for ts in inner.tombstones.values_mut() {
-            if (ts.wal_tx_id.as_deref() == Some(wal_tx_id) || ts.tx_id == wal_tx_id)
-                && matches!(
-                    ts.state,
-                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
-                )
-            {
-                ts.state = ActionTxLifecycle::ResultDelivered;
-                ts.timestamp_ms = now;
-                ts.expires_at_ms = now.saturating_add(TOMBSTONE_TTL_MS);
-                updated.push(ts.clone());
+            let mut updated: Vec<IdempotencyTombstone> = Vec::new();
+            for ts in inner.tombstones.values_mut() {
+                if (ts.wal_tx_id.as_deref() == Some(wal_tx_id) || ts.tx_id == wal_tx_id)
+                    && matches!(
+                        ts.state,
+                        ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                    )
+                {
+                    ts.state = ActionTxLifecycle::ResultDelivered;
+                    ts.timestamp_ms = now;
+                    ts.expires_at_ms = now.saturating_add(TOMBSTONE_TTL_MS);
+                    updated.push(ts.clone());
+                }
             }
-        }
-        if let Some(ref w) = inner.writer {
+            (inner.writer.clone(), inner.persist_path.clone(), updated)
+        };
+        if let Some(ref w) = writer_opt {
             for ts in &updated {
                 let _ = w.append_sync(ts);
             }
@@ -785,69 +805,77 @@ impl IdempotencyStore {
             ActionTxLifecycle::Failed
         };
         let now = now_ms();
-        let mut inner = self.inner.lock();
-        let mut found = false;
-        let mut updated_ts: Vec<IdempotencyTombstone> = Vec::new();
+        let (found, writer_opt, persist_path, updated_ts) = {
+            let mut inner = self.inner.lock();
+            let mut found = false;
+            let mut updated_ts: Vec<IdempotencyTombstone> = Vec::new();
 
-        for rec in inner.by_tx_id.values_mut() {
-            if (rec.tx_id == tx_id || rec.wal_tx_id.as_deref() == Some(tx_id))
-                && matches!(
-                    rec.state,
-                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
-                )
-            {
-                rec.state = next_state;
-                rec.error = None;
-                rec.http_status = if next_state == ActionTxLifecycle::ResultDelivered {
-                    200
-                } else {
-                    409
-                };
-                rec.updated_at_ms = now;
-                found = true;
-                if let Some(ref k) = rec.idempotency_key {
-                    updated_ts.push(IdempotencyTombstone {
-                        role_scope: rec.role_scope.clone(),
-                        key_hash: hash_key(k),
-                        payload_hash: rec.request_hash.clone(),
-                        state: next_state,
-                        tx_id: rec.tx_id.clone(),
-                        wal_tx_id: rec.wal_tx_id.clone(),
-                        created_epoch: rec.created_epoch,
-                        timestamp_ms: now,
-                        expires_at_ms: now.saturating_add(TOMBSTONE_TTL_MS),
-                    });
+            for rec in inner.by_tx_id.values_mut() {
+                if (rec.tx_id == tx_id || rec.wal_tx_id.as_deref() == Some(tx_id))
+                    && matches!(
+                        rec.state,
+                        ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                    )
+                {
+                    rec.state = next_state;
+                    rec.error = None;
+                    rec.http_status = if next_state == ActionTxLifecycle::ResultDelivered {
+                        200
+                    } else {
+                        409
+                    };
+                    rec.updated_at_ms = now;
+                    found = true;
+                    if let Some(ref k) = rec.idempotency_key {
+                        updated_ts.push(IdempotencyTombstone {
+                            role_scope: rec.role_scope.clone(),
+                            key_hash: hash_key(k),
+                            payload_hash: rec.request_hash.clone(),
+                            state: next_state,
+                            tx_id: rec.tx_id.clone(),
+                            wal_tx_id: rec.wal_tx_id.clone(),
+                            created_epoch: rec.created_epoch,
+                            timestamp_ms: now,
+                            expires_at_ms: now.saturating_add(TOMBSTONE_TTL_MS),
+                        });
+                    }
                 }
             }
-        }
-        for ts in inner.tombstones.values_mut() {
-            if (ts.tx_id == tx_id || ts.wal_tx_id.as_deref() == Some(tx_id))
-                && matches!(
-                    ts.state,
-                    ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
-                )
-            {
-                ts.state = next_state;
-                ts.timestamp_ms = now;
-                ts.expires_at_ms = now.saturating_add(TOMBSTONE_TTL_MS);
-                updated_ts.push(ts.clone());
-                found = true;
+            for ts in inner.tombstones.values_mut() {
+                if (ts.tx_id == tx_id || ts.wal_tx_id.as_deref() == Some(tx_id))
+                    && matches!(
+                        ts.state,
+                        ActionTxLifecycle::OutcomeUnknown | ActionTxLifecycle::FinalizationFailed
+                    )
+                {
+                    ts.state = next_state;
+                    ts.timestamp_ms = now;
+                    ts.expires_at_ms = now.saturating_add(TOMBSTONE_TTL_MS);
+                    updated_ts.push(ts.clone());
+                    found = true;
+                }
             }
-        }
-        let persist_path = inner.persist_path.clone();
-        if let Some(ref w) = inner.writer {
-            for ts in &updated_ts {
-                w.append_sync(ts)?;
+            (
+                found,
+                inner.writer.clone(),
+                inner.persist_path.clone(),
+                updated_ts,
+            )
+        };
+        if !updated_ts.is_empty() {
+            if let Some(ref w) = writer_opt {
+                for ts in &updated_ts {
+                    w.append_sync(ts)?;
+                }
+            } else if let Some(ref path) = persist_path {
+                for ts in &updated_ts {
+                    append_tombstone_file_durable(path, ts, true)?;
+                }
             }
-            for ts in &updated_ts {
+            let mut inner = self.inner.lock();
+            for ts in updated_ts {
                 let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
-                inner.tombstones.insert(sk, ts.clone());
-            }
-        } else if let Some(ref path) = persist_path {
-            for ts in &updated_ts {
-                append_tombstone_file_durable(path, ts, true)?;
-                let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
-                inner.tombstones.insert(sk, ts.clone());
+                inner.tombstones.insert(sk, ts);
             }
         }
         Ok(found)

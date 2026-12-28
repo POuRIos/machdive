@@ -11,6 +11,13 @@ use machdive_core::security::{act_request_fingerprint, sha256_hex, ApprovalStepP
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedInputTarget {
+    hwnd: u64,
+    pid: u32,
+    start_time: u64,
+}
+
 struct PinnedKbGuard;
 impl PinnedKbGuard {
     fn activate(hwnd: u64, pid: u32) -> Self {
@@ -785,7 +792,7 @@ pub async fn act_internal_with_epoch(
 
     let t_batch = Instant::now();
     let mut results = Vec::with_capacity(req.steps.len());
-    let mut batch_focused_hwnd: Option<u64> = None;
+    let mut batch_focused_target: Option<PinnedInputTarget> = None;
 
     for (idx, step) in req.steps.iter().enumerate() {
         // H2: Abort immediately if session was rotated or revoked during this batch.
@@ -909,7 +916,7 @@ pub async fn act_internal_with_epoch(
             state,
             step,
             resolved_launches[idx].as_ref(),
-            &mut batch_focused_hwnd,
+            &mut batch_focused_target,
             auth_epoch,
             req.target_process.as_deref(),
             req.target_app.as_deref(),
@@ -1151,9 +1158,9 @@ fn verify_input_target(
     state: &AppState,
     target_app: Option<&str>,
     target_process: Option<&str>,
-    expected_hwnd: &mut Option<u64>,
+    expected_target: &mut Option<PinnedInputTarget>,
     has_valid_approval: bool,
-) -> Result<(), String> {
+) -> Result<PinnedInputTarget, String> {
     let fg_hwnd = state.a11y.foreground_hwnd_id();
     if fg_hwnd == 0 {
         return Err("Blocked keyboard input: foreground window handle is unavailable".to_string());
@@ -1236,20 +1243,34 @@ fn verify_input_target(
         }
     }
 
-    if let Some(pinned) = *expected_hwnd {
-        if fg_hwnd != pinned {
-            // H4 (5a): Release held modifiers immediately on foreground change.
+    let fg_start_time = state.a11y.process_start_time(fg_win.pid).unwrap_or(0);
+    let current = PinnedInputTarget {
+        hwnd: fg_hwnd,
+        pid: fg_win.pid,
+        start_time: fg_start_time,
+    };
+
+    if let Some(pinned) = *expected_target {
+        let start_mismatch = pinned.start_time != 0
+            && current.start_time != 0
+            && current.start_time != pinned.start_time;
+        if current.hwnd != pinned.hwnd || current.pid != pinned.pid || start_mismatch {
+            // H4 (5a) / Item 11b: Release held modifiers immediately on identity mismatch.
             state.input.release_all_held();
             return Err(format!(
-                "Aborted keyboard input: foreground window changed mid-step (expected hwnd={pinned}, got hwnd={fg_hwnd})"
+                "Aborted keyboard input: foreground window identity changed mid-step (expected hwnd={} pid={} start_time={}, got hwnd={} pid={} start_time={})",
+                pinned.hwnd,
+                pinned.pid,
+                pinned.start_time,
+                current.hwnd,
+                current.pid,
+                current.start_time
             ));
         }
     } else {
-        // Item 11b: Query OS process creation time alongside HWND/PID for PID-reuse hardening.
-        let _start_time = state.a11y.process_start_time(fg_win.pid).unwrap_or(0);
-        *expected_hwnd = Some(fg_hwnd);
+        *expected_target = Some(current);
     }
-    Ok(())
+    Ok(current)
 }
 
 /// H4 (5b): Gates pointer actions against elevated windows, privacy blocklist/allowlist,
@@ -1361,7 +1382,7 @@ async fn execute_single_step(
     state: &AppState,
     step: &ActionStep,
     verified_launch_path: Option<&PathBuf>,
-    batch_focused_hwnd: &mut Option<u64>,
+    batch_focused_target: &mut Option<PinnedInputTarget>,
     auth_epoch: u64,
     batch_target_process: Option<&str>,
     batch_target_app: Option<&str>,
@@ -1372,11 +1393,24 @@ async fn execute_single_step(
         ActionStep::Focus { app } => {
             state.a11y.focus_window(app)?;
             let fg = state.a11y.foreground_hwnd_id();
-            *batch_focused_hwnd = if fg != 0 { Some(fg) } else { None };
+            *batch_focused_target = if fg != 0 {
+                state
+                    .a11y
+                    .try_list_windows()
+                    .ok()
+                    .and_then(|wins| wins.into_iter().find(|w| w.id == fg))
+                    .map(|w| PinnedInputTarget {
+                        hwnd: fg,
+                        pid: w.pid,
+                        start_time: state.a11y.process_start_time(w.pid).unwrap_or(0),
+                    })
+            } else {
+                None
+            };
             Ok(Some(format!("focused '{app}'")))
         }
         ActionStep::Launch { command, args } => {
-            *batch_focused_hwnd = None;
+            *batch_focused_target = None;
             let target = verified_launch_path
                 .map(|p| p.to_string_lossy().to_string())
                 .ok_or_else(|| format!("Missing verified canonical path for '{command}'"))?;
@@ -1456,7 +1490,7 @@ async fn execute_single_step(
                 batch_target_app,
                 has_valid_approval,
             )?;
-            *batch_focused_hwnd = None;
+            *batch_focused_target = None;
             state.hud.click_ripple(*x, *y);
             state.input.click(*x, *y, "left", 1)?;
             state.safety.record_synthetic_cursor(*x, *y);
@@ -1593,12 +1627,12 @@ async fn execute_single_step(
         } => {
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
-            let mut expected_hwnd = *batch_focused_hwnd;
+            let mut expected_target = *batch_focused_target;
             verify_input_target(
                 state,
                 eff_app,
                 eff_proc,
-                &mut expected_hwnd,
+                &mut expected_target,
                 has_valid_approval,
             )?;
             let chars: Vec<char> = text.chars().collect();
@@ -1607,38 +1641,34 @@ async fn execute_single_step(
                     return Err("Interrupted by emergency stop".to_string());
                 }
                 check_auth_epoch(state, auth_epoch)?;
-                verify_input_target(
+                let pinned = verify_input_target(
                     state,
                     eff_app,
                     eff_proc,
-                    &mut expected_hwnd,
+                    &mut expected_target,
                     has_valid_approval,
                 )?;
                 let s: String = chunk.iter().collect();
-                let fg_pid = state
-                    .a11y
-                    .try_list_windows()
-                    .ok()
-                    .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
-                    .map(|w| w.pid)
-                    .unwrap_or(0);
-                let _pin = PinnedKbGuard::activate(expected_hwnd.unwrap_or(0), fg_pid);
+                let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
                 state.input.type_text(&s)?;
                 drop(_pin);
                 check_hook_swallowed_after_injection(state)?;
             }
             if *enter && !state.safety.is_stopped() {
                 check_auth_epoch(state, auth_epoch)?;
-                verify_input_target(
+                let pinned = verify_input_target(
                     state,
                     eff_app,
                     eff_proc,
-                    &mut expected_hwnd,
+                    &mut expected_target,
                     has_valid_approval,
                 )?;
+                let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
                 state.input.press_combo("enter")?;
+                drop(_pin);
+                check_hook_swallowed_after_injection(state)?;
             }
-            *batch_focused_hwnd = expected_hwnd;
+            *batch_focused_target = expected_target;
             Ok(None)
         }
         ActionStep::Paste {
@@ -1650,12 +1680,12 @@ async fn execute_single_step(
         } => {
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
-            let mut expected_hwnd = *batch_focused_hwnd;
+            let mut expected_target = *batch_focused_target;
             verify_input_target(
                 state,
                 eff_app,
                 eff_proc,
-                &mut expected_hwnd,
+                &mut expected_target,
                 has_valid_approval,
             )?;
             let prev = if *restore_clipboard {
@@ -1675,35 +1705,31 @@ async fn execute_single_step(
             };
             interruptible_sleep(state, 6).await?;
             check_auth_epoch(state, auth_epoch)?;
-            verify_input_target(
+            let pinned = verify_input_target(
                 state,
                 eff_app,
                 eff_proc,
-                &mut expected_hwnd,
+                &mut expected_target,
                 has_valid_approval,
             )?;
-            let fg_pid = state
-                .a11y
-                .try_list_windows()
-                .ok()
-                .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
-                .map(|w| w.pid)
-                .unwrap_or(0);
-            let _pin = PinnedKbGuard::activate(expected_hwnd.unwrap_or(0), fg_pid);
+            let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
             state.input.press_combo("ctrl+v")?;
             drop(_pin);
             check_hook_swallowed_after_injection(state)?;
             if *enter {
                 interruptible_sleep(state, 6).await?;
                 check_auth_epoch(state, auth_epoch)?;
-                verify_input_target(
+                let pinned = verify_input_target(
                     state,
                     eff_app,
                     eff_proc,
-                    &mut expected_hwnd,
+                    &mut expected_target,
                     has_valid_approval,
                 )?;
+                let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
                 state.input.press_combo("enter")?;
+                drop(_pin);
+                check_hook_swallowed_after_injection(state)?;
             }
             if clip_guard.active {
                 let _ = interruptible_sleep(state, 20).await;
@@ -1714,7 +1740,7 @@ async fn execute_single_step(
                 }
                 clip_guard.active = false;
             }
-            *batch_focused_hwnd = expected_hwnd;
+            *batch_focused_target = expected_target;
             Ok(None)
         }
         ActionStep::Press {
@@ -1724,23 +1750,16 @@ async fn execute_single_step(
         } => {
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
-            let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(
+            let mut expected_target = *batch_focused_target;
+            let pinned = verify_input_target(
                 state,
                 eff_app,
                 eff_proc,
-                &mut expected_hwnd,
+                &mut expected_target,
                 has_valid_approval,
             )?;
-            *batch_focused_hwnd = expected_hwnd;
-            let fg_pid = state
-                .a11y
-                .try_list_windows()
-                .ok()
-                .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
-                .map(|w| w.pid)
-                .unwrap_or(0);
-            let _pin = PinnedKbGuard::activate(expected_hwnd.unwrap_or(0), fg_pid);
+            *batch_focused_target = expected_target;
+            let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
             state.input.press_combo(combo)?;
             drop(_pin);
             check_hook_swallowed_after_injection(state)?;
@@ -1753,16 +1772,19 @@ async fn execute_single_step(
         } => {
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
-            let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(
+            let mut expected_target = *batch_focused_target;
+            let pinned = verify_input_target(
                 state,
                 eff_app,
                 eff_proc,
-                &mut expected_hwnd,
+                &mut expected_target,
                 has_valid_approval,
             )?;
-            *batch_focused_hwnd = expected_hwnd;
+            *batch_focused_target = expected_target;
+            let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
             state.input.key_event(key, true)?;
+            drop(_pin);
+            check_hook_swallowed_after_injection(state)?;
             Ok(None)
         }
         ActionStep::KeyUp {
@@ -1772,16 +1794,19 @@ async fn execute_single_step(
         } => {
             let eff_proc = target_process.as_deref().or(batch_target_process);
             let eff_app = target_app.as_deref().or(batch_target_app);
-            let mut expected_hwnd = *batch_focused_hwnd;
-            verify_input_target(
+            let mut expected_target = *batch_focused_target;
+            let pinned = verify_input_target(
                 state,
                 eff_app,
                 eff_proc,
-                &mut expected_hwnd,
+                &mut expected_target,
                 has_valid_approval,
             )?;
-            *batch_focused_hwnd = expected_hwnd;
+            *batch_focused_target = expected_target;
+            let _pin = PinnedKbGuard::activate(pinned.hwnd, pinned.pid);
             state.input.key_event(key, false)?;
+            drop(_pin);
+            check_hook_swallowed_after_injection(state)?;
             Ok(None)
         }
         ActionStep::WaitMotion { timeout_ms } => {
@@ -3517,7 +3542,11 @@ pub(crate) mod tests {
         // 5c: Paste with empty clipboard and mid-paste emergency stop clears clipboard on abort.
         *clipboard.lock() = None;
         fg.store(20, Ordering::SeqCst);
-        let mut pinned = Some(20u64);
+        let mut pinned = Some(PinnedInputTarget {
+            hwnd: 20,
+            pid: 200,
+            start_time: 0,
+        });
         state_arc.safety.set_manual_pause(true);
         let _ = execute_single_step(
             &state_arc,
@@ -3544,7 +3573,11 @@ pub(crate) mod tests {
 
         // 5c (restore existing clipboard on mid-paste abort).
         *clipboard.lock() = Some("original_clip".to_string());
-        let mut pinned2 = Some(20u64);
+        let mut pinned2 = Some(PinnedInputTarget {
+            hwnd: 20,
+            pid: 200,
+            start_time: 0,
+        });
         let _ = execute_single_step(
             &state_arc,
             &ActionStep::Paste {
@@ -3571,7 +3604,11 @@ pub(crate) mod tests {
         // 5c (sensitive foreground blocks Paste and secret text is never logged in audit).
         state_arc.safety.set_manual_pause(false);
         fg.store(30, Ordering::SeqCst);
-        let mut pinned3 = Some(30u64);
+        let mut pinned3 = Some(PinnedInputTarget {
+            hwnd: 30,
+            pid: 300,
+            start_time: 0,
+        });
         let paste_sens = execute_single_step(
             &state_arc,
             &ActionStep::Paste {
@@ -3597,5 +3634,147 @@ pub(crate) mod tests {
                 "pasted secret must never appear in audit log"
             );
         }
+    }
+
+    #[test]
+    fn item11b_verify_input_target_rejects_pid_and_start_time_reuse() {
+        use crate::platform::{A11yBackend, InputBackend};
+        use machdive_core::protocol::{DisplayInfo, UiElement, WindowInfo};
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct ReleaseCounterInput {
+            releases: Arc<AtomicUsize>,
+        }
+        impl InputBackend for ReleaseCounterInput {
+            fn get_cursor_pos(&self) -> (i32, i32) {
+                (0, 0)
+            }
+            fn is_escape_pressed(&self) -> bool {
+                false
+            }
+            fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+                Ok(())
+            }
+            fn mouse_button(&self, _x: i32, _y: i32, _b: &str, _d: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn click(&self, _x: i32, _y: i32, _b: &str, _c: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn scroll(&self, _x: i32, _y: i32, _d: i32) -> Result<(), String> {
+                Ok(())
+            }
+            fn type_text(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn press_combo(&self, _c: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn key_event(&self, _k: &str, _d: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_clipboard_text(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_clipboard_text(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn release_all_held(&self) {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct MutableIdentityA11y {
+            pid: Arc<AtomicU32>,
+            start_time: Arc<AtomicU64>,
+        }
+        impl A11yBackend for MutableIdentityA11y {
+            fn foreground_hwnd_id(&self) -> u64 {
+                42
+            }
+            fn list_displays(&self) -> Vec<DisplayInfo> {
+                vec![]
+            }
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                vec![WindowInfo {
+                    id: 42,
+                    title: "Notes".into(),
+                    process_name: "notepad.exe".into(),
+                    pid: self.pid.load(Ordering::SeqCst),
+                    bounds: Rect::new(0, 0, 500, 500),
+                    is_foreground: true,
+                    is_minimized: false,
+                }]
+            }
+            fn list_elements(&self, _: Option<&str>, _: usize) -> Vec<UiElement> {
+                vec![]
+            }
+            fn process_start_time(&self, _pid: u32) -> Option<u64> {
+                Some(self.start_time.load(Ordering::SeqCst))
+            }
+            fn focus_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn minimize_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn maximize_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn restore_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn close_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn launch_app(&self, _: &str, _: &[String]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let pid = Arc::new(AtomicU32::new(200));
+        let start_time = Arc::new(AtomicU64::new(1000));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let mut st = test_state_for_privacy(Arc::new(Box::new(MutableIdentityA11y {
+            pid: pid.clone(),
+            start_time: start_time.clone(),
+        })));
+        st.input = Arc::new(Box::new(ReleaseCounterInput {
+            releases: releases.clone(),
+        }));
+
+        let mut pinned = None;
+        let first = verify_input_target(&st, None, Some("notepad.exe"), &mut pinned, false)
+            .expect("initial identity pin should succeed");
+        assert_eq!(
+            first,
+            PinnedInputTarget {
+                hwnd: 42,
+                pid: 200,
+                start_time: 1000
+            }
+        );
+
+        // 1. Same hwnd + pid + process_name, different start_time (PID reuse) -> abort + release!
+        start_time.store(2000, Ordering::SeqCst);
+        let err_start =
+            verify_input_target(&st, None, Some("notepad.exe"), &mut pinned, false).unwrap_err();
+        assert!(
+            err_start.contains("identity changed"),
+            "unexpected error: {err_start}"
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+
+        // 2. Same hwnd + start_time, different pid -> abort + release!
+        start_time.store(1000, Ordering::SeqCst);
+        pid.store(201, Ordering::SeqCst);
+        let err_pid =
+            verify_input_target(&st, None, Some("notepad.exe"), &mut pinned, false).unwrap_err();
+        assert!(
+            err_pid.contains("identity changed"),
+            "unexpected error: {err_pid}"
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
     }
 }
