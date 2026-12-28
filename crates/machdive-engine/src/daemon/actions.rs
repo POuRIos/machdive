@@ -2394,13 +2394,16 @@ pub(crate) mod tests {
         let previews = preview_action_steps(&steps);
         state
             .approvals
-            .request(
+            .register_hud_bound_request(
                 "req_f13".into(),
                 fp.clone(),
                 "close".into(),
                 "test".into(),
                 previews,
                 60,
+                state.tokens.token_epoch(),
+                "test-f13-summary-hash".into(),
+                false,
             )
             .unwrap();
         let decided = state

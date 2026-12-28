@@ -1,5 +1,5 @@
 use crate::daemon::actions::{
-    act_internal, act_requires_capture, preview_action_steps, summarize_approval_steps,
+    act_internal, act_requires_capture,
     ActValidationError,
 };
 use crate::daemon::handlers::{build_status, observe_internal};
@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use machdive_core::audit::AuditCategory;
 use machdive_core::idempotency::{normalize_idempotency_key, ActionTxLifecycle, BeginOutcome};
 use machdive_core::protocol::{ActBatchRequest, ActionStep, ObserveMode, ObserveRequest};
-use machdive_core::security::{steps_fingerprint, Role};
+use machdive_core::security::Role;
 use machdive_core::voice::{
     parse_utterance_for_mode, redact_steps_for_response, redact_text_for_conversation,
     InteractRequest, InteractResponse, InteractionMode, ParsedIntent, VoiceSessionState,
@@ -492,27 +492,19 @@ pub async fn execute_voice_tool_call_with_id(
                 )
             });
             if needs_voice_approval && batch.approval_token.is_none() {
-                let steps_hash = steps_fingerprint(&batch.steps);
-                let steps_preview = preview_action_steps(&batch.steps);
-                let summary = summarize_approval_steps(&steps_preview);
-                let req_id = uuid::Uuid::new_v4().simple().to_string();
-                let view = state
-                    .approvals
-                    .request(
-                        req_id.clone(),
-                        steps_hash.clone(),
-                        summary,
+                let (view, requires_physical, summary_hash) =
+                    crate::daemon::handlers::register_approval_request(
+                        state,
+                        &batch.steps,
                         "Voice provider tool call requiring out-of-band human approval".to_string(),
-                        steps_preview,
                         60,
+                        eff_role,
+                        "voice_tool",
+                        batch.target_process.as_deref(),
+                        batch.target_app.as_deref(),
+                        batch.verify_change,
                     )
                     .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e))?;
-                state.audit.record(
-                    AuditCategory::Approval,
-                    eff_role.as_str(),
-                    "requested",
-                    format!("source=voice_tool id={req_id} hash={}", &steps_hash[..12]),
-                );
                 state
                     .conversation
                     .set_state(VoiceSessionState::AwaitingApproval);
@@ -526,7 +518,9 @@ pub async fn execute_voice_tool_call_with_id(
                         "step_count": view.step_count,
                         "state": view.state,
                         "expires_in_secs": view.expires_in_secs,
-                        "reason": view.reason
+                        "reason": view.reason,
+                        "requires_physical": requires_physical,
+                        "displayed_summary_hash": summary_hash
                     }
                 }))
             } else {
@@ -1060,4 +1054,43 @@ pub async fn interact_internal(
     );
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn item6_voice_tool_call_routes_through_hud_bound_approval_registration() {
+        let state = Arc::new(crate::daemon::actions::tests::test_state_for_privacy(
+            Arc::new(crate::platform::create_a11y_backend()),
+        ));
+        let res = execute_voice_tool_call_with_id(
+            &state,
+            "machdive_act",
+            json!({
+                "steps": [{ "op": "type", "text": "hello", "target_process": "notepad.exe" }],
+                "target_process": "notepad.exe"
+            }),
+            Role::Operator,
+            Some("voice-item6-key"),
+        )
+        .await
+        .expect("voice tool call should succeed by requesting approval");
+
+        assert_eq!(res["requires_approval"], json!(true));
+        let ar = &res["approval_request"];
+        let req_id = ar["request_id"].as_str().unwrap();
+        let sum_hash = ar["displayed_summary_hash"].as_str().unwrap_or("");
+        assert!(!sum_hash.is_empty(), "displayed_summary_hash must be bound");
+        assert!(
+            ar["requires_physical"].is_boolean(),
+            "requires_physical must be set per policy"
+        );
+        assert_eq!(
+            state.approvals.displayed_request_id().as_deref(),
+            Some(req_id),
+            "voice tool approval must be bound to HUD display"
+        );
+    }
 }

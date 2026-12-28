@@ -1168,7 +1168,7 @@ pub(crate) fn register_approval_request(
         )
         .as_bytes(),
     );
-    let view = state.approvals.request_with_epoch(
+    let view = state.approvals.register_hud_bound_request(
         req_id.clone(),
         steps_hash.clone(),
         summary,
@@ -1176,10 +1176,9 @@ pub(crate) fn register_approval_request(
         steps_preview,
         ttl_secs,
         auth_epoch,
+        summary_hash.clone(),
+        requires_physical,
     )?;
-    state
-        .approvals
-        .set_request_binding(&req_id, summary_hash.clone(), requires_physical);
     if state.approvals.displayed_request_id().is_none() {
         state.approvals.set_displayed_request(
             &req_id,
@@ -4437,5 +4436,75 @@ mod session_atomicity_tests {
         assert!(state2.tokens.is_revoked());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item6_single_approval_registration_site_source_guard() {
+        fn walk_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        walk_rs(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk_rs(&src_dir, &mut files);
+        assert!(!files.is_empty());
+
+        let mut hud_bound_sites = Vec::new();
+        let mut legacy_sites = Vec::new();
+        for f in files {
+            let content = std::fs::read_to_string(&f).unwrap();
+            let rel = f
+                .strip_prefix(&src_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let prod_end = [
+                "\n#[cfg(test)]\nmod ",
+                "\n#[cfg(test)]\r\nmod ",
+                "\n#[cfg(test)]\npub(crate) mod ",
+                "\n#[cfg(test)]\r\npub(crate) mod ",
+            ]
+            .iter()
+            .filter_map(|pat| content.find(pat))
+            .min()
+            .unwrap_or(content.len());
+            let prod_part = &content[..prod_end];
+            for (i, line) in prod_part.lines().enumerate() {
+                let ln = line.trim();
+                if ln.starts_with("//") {
+                    continue;
+                }
+                if ln.contains(".approvals.request(")
+                    || ln.contains(".approvals.request_with_epoch(")
+                {
+                    legacy_sites.push(format!("{rel}:{}: {ln}", i + 1));
+                }
+                if ln.contains(".approvals.register_hud_bound_request(") {
+                    hud_bound_sites.push(format!("{rel}:{}", i + 1));
+                }
+            }
+        }
+        assert!(
+            legacy_sites.is_empty(),
+            "Direct legacy approval creation sites found: {legacy_sites:?}"
+        );
+        assert_eq!(
+            hud_bound_sites.len(),
+            1,
+            "register_hud_bound_request must have exactly 1 engine call site (handlers.rs::register_approval_request), found: {hud_bound_sites:?}"
+        );
+        assert!(
+            hud_bound_sites[0].starts_with("daemon/handlers.rs:"),
+            "sole site must be daemon/handlers.rs, got {}",
+            hud_bound_sites[0]
+        );
     }
 }

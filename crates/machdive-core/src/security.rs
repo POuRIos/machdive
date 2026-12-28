@@ -1287,6 +1287,7 @@ impl ApprovalStore {
         cleared
     }
 
+    #[cfg(test)]
     pub fn request(
         &self,
         request_id: String,
@@ -1307,6 +1308,7 @@ impl ApprovalStore {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn request_with_epoch(
         &self,
@@ -1318,6 +1320,40 @@ impl ApprovalStore {
         ttl_secs: u64,
         created_epoch: u64,
     ) -> Result<PendingApprovalView, String> {
+        self.register_hud_bound_request(
+            request_id,
+            steps_hash,
+            summary,
+            reason,
+            steps_preview,
+            ttl_secs,
+            created_epoch,
+            "test-summary-hash".to_string(),
+            *self.physical_policy.read() == PhysicalApprovalPolicy::Always,
+        )
+    }
+
+    /// Sole public approval registration constructor (Item 6).
+    /// Requires non-empty canonical `steps_hash` and HUD-bound `summary_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_hud_bound_request(
+        &self,
+        request_id: String,
+        steps_hash: String,
+        summary: String,
+        reason: String,
+        steps_preview: Vec<ApprovalStepPreview>,
+        ttl_secs: u64,
+        created_epoch: u64,
+        summary_hash: String,
+        requires_physical: bool,
+    ) -> Result<PendingApprovalView, String> {
+        if steps_hash.trim().is_empty() || summary_hash.trim().is_empty() {
+            return Err(
+                "register_hud_bound_request requires non-empty steps_hash and summary_hash"
+                    .to_string(),
+            );
+        }
         let mut map = self.inner.write();
         let now = Instant::now();
         Self::prune(&mut map, now);
@@ -1337,8 +1373,8 @@ impl ApprovalStore {
             physical_approved: false,
             signature_verified: false,
             created_epoch,
-            summary_hash: String::new(),
-            requires_physical: *self.physical_policy.read() == PhysicalApprovalPolicy::Always,
+            summary_hash,
+            requires_physical,
         };
         let view = PendingApprovalView {
             request_id: rec.request_id.clone(),
@@ -2002,6 +2038,119 @@ pub fn is_forbidden_root_or_system_dir(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Atomically creates a brand-new file (`CREATE_NEW` / `O_CREAT|O_EXCL`) with an
+/// owner-only protected ACL / `0o600` mode FROM THE MOMENT OF CREATION (Item 9).
+pub fn create_owner_only_file(path: &Path) -> Result<std::fs::File, String> {
+    if is_reparse_or_symlink(path) {
+        return Err(format!(
+            "Refusing to create file at symlink/reparse point: {}",
+            path.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        };
+
+        let sid = current_windows_sid()?;
+        let sddl = format!("D:P(A;;FA;;;{sid})");
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: Valid NUL-terminated UTF-16 SDDL string and output stack pointer.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| {
+                format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}")
+            })?;
+        }
+        struct SdGuard(HLOCAL);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0 .0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(self.0);
+                    }
+                }
+            }
+        }
+        let _sd_guard = SdGuard(HLOCAL(sd.0));
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: windows::Win32::Foundation::BOOL(0),
+        };
+        // SAFETY: `path_w` and `sa` (with `sd`) live for the entire `CreateFileW` call.
+        // `CREATE_NEW` atomically fails if the file already exists.
+        // `FILE_SHARE_READ` allows same-owner ACL verification while open; the DACL denies all other users.
+        let handle: HANDLE = unsafe {
+            CreateFileW(
+                PCWSTR(path_w.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_READ,
+                Some(&sa),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "Failed to atomically create owner-only file {}: {e}",
+                    path.display()
+                )
+            })?
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "CreateFileW returned INVALID_HANDLE_VALUE for {}",
+                path.display()
+            ));
+        }
+        // SAFETY: `handle` is a newly created, uniquely owned valid Windows file handle.
+        let file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+        Ok(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| {
+                format!(
+                    "Failed to atomically create owner-only file {}: {e}",
+                    path.display()
+                )
+            })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("Failed to create file {}: {e}", path.display()))
+    }
 }
 
 /// Restricts directory/file ACLs strictly to the current user (owner-only).
