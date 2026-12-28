@@ -1,5 +1,72 @@
 # Changelog
 
+## v3.2.7 ("First Baseline")
+### Trust-Gap Hardening, Key Lifecycle, Residual Race Bounds & 3-Run Variance Perf Gate
+
+Internal review only; no independent external audit.
+
+#### 1. Summary of Changes (Items 1–13)
+- **Item 1 (`H5`) — Canonical Request Approval Fingerprint (`crates/machdive-core/src/security.rs`, `crates/machdive-engine/src/daemon/handlers.rs`, `actions.rs`, `voice.rs`, `python/machdive/client.py`):**
+  - Replaced bare `steps_fingerprint` with versioned, domain-separated `machdive/approval/v2` canonical request encoding binding steps, effective `target_process` for every keyboard step (step-level overriding batch-level), `target_app`, and behavior-changing flags (`verify_change`, `allow_destructive`).
+  - Derived HUD summary hash from the same canonical request; mismatched consumption is denied and audited with both stored and submitted hashes.
+  - Voice `PlannedBatch` binds untargeted keyboard steps to the verified foreground process inside the same canonicalization.
+- **Item 2 (`H2`, VERIFY confirmed & fixed) — Terminal `Revoked` State Machine & In-Lock Rotate Re-Auth (`crates/machdive-core/src/security.rs`, `crates/machdive-engine/src/daemon/handlers.rs`):**
+  - Replaced boolean revocation with explicit `Active` / `Rotating` / `Revoked` state machine where `Revoked` is terminal and idempotent.
+  - Made `rollback` conditional (skips with `rollback_skipped_epoch_moved` if `token_epoch` moved).
+  - Serialized rotate/revoke/refresh/rollback under `session_transition_mutex` and moved admin token re-authentication inside the critical section (`prepare_rotate_authenticated`). Deterministic barrier tests verify interleavings.
+- **Item 3 (`H3`) — Durable Non-Strict In-Flight Markers, Required MCP Keys & CLI Retry Safety (`crates/machdive-core/src/idempotency.rs`, `mcp.rs`, `crates/machdive-engine/src/daemon/actions.rs`, `handlers.rs`, `mcp_dispatch.rs`, `main.rs`, `python/machdive/mcp_server.py`, `bridges/provider_common.py`, `skills/machdive/references/mcp-tools.md` + mirrors):**
+  - **3a:** Persisted synchronous fsynced `Executing` marker before the first injected effect of any mutating batch even in non-strict mode; startup converts surviving markers to `OutcomeUnknown` (HTTP `409`) until Admin `POST /audit/reconcile`.
+  - **3a (live fix):** Fixed a validation mismatch in `handle_audit_reconcile` where non-strict idempotency reconciliation checked a different `confirmed_outcome` set than `reconcile_transaction`; both now accept `confirmed_committed`, `confirmed_aborted`, and `unknown_acknowledged` (plus legacy aliases on the idempotency branch).
+  - **3b:** Marked `idempotency_key` `required` (`minLength: 1`) on all mutating MCP tool schemas and wrappers (`machdive_act`, `machdive_interact`, `machdive_clip`, `machdive_hud`, `machdive_safety`, `machdive_reflex`), and auto-generated UUIDv4 keys in `MachDiveClient.reflex()`.
+  - **3c (VERIFY confirmed & fixed):** Wrapped CLI daemon HTTP calls in `DaemonHttpResult` so mutating commands never fall back locally after a request was sent.
+  - **3d:** Added crash-mid-batch unit test and live persisted-marker HTTP `409` -> `POST /audit/reconcile` `200` test (`test_h3_live_persisted_executing_marker_returns_409_until_reconciled`).
+- **Item 4 (`H1`, VERIFY confirmed & fixed) — Server Identity Check on Every Credentialed Path (`crates/machdive-engine/src/daemon/session.rs`, `handlers.rs`, `main.rs`, `python/machdive/client.py`, `fallback_daemon.py`):**
+  - Added `daemon_start_time` (`GetProcessTimes` on Windows, `/proc/<pid>/stat` on Linux) to `session.json` and `GET /session/whoami` for PID-reuse protection.
+  - Verified identity (preferring verified IPC; on TCP verifying `session_id`, `daemon_pid`, and `daemon_start_time`) before sending credentials in both Python (`refresh_session`, `ws_auth_headers`, sync/async requests) and Rust CLI.
+- **Item 5 (`H4`, VERIFY confirmed & fixed) — Held-Key Release, Pointer Gating & Clipboard Restoration (`crates/machdive-engine/src/daemon/actions.rs`, `platform/windows/a11y.rs`, `input.rs`):**
+  - **5a:** `BatchActiveGuard::drop` unconditionally calls `release_all_held()` on batch exit (success, error, abort, or panic) and on foreground identity mismatch.
+  - **5b:** Implemented `verify_pointer_target` using Win32 `WindowFromPoint` + `GetAncestor(GA_ROOT)` (with z-order fallback) gating `Click`/`RClick`/`DblClick`/`TripleClick`/`MouseDown`/`MouseUp`/`Drag`/`Scroll` (and `Move`/`Hover` when batch `target_process`/`target_app` is set).
+  - **5c:** Added Win32 `clear_clipboard()` and RAII `ClipboardRestoreGuard` in `Paste` (restores prior text or clears empty clipboard on abort; pasted text is never logged).
+- **Item 6 (VERIFY confirmed & guarded) — Single HUD-Bound Approval Registration Site (`crates/machdive-core/src/security.rs`, `crates/machdive-engine/src/daemon/handlers.rs`, `voice.rs`):**
+  - Restricted `ApprovalStore::request` / `request_with_epoch` to `#[cfg(test)]`; exposed sole public `register_hud_bound_request`, routed voice `machdive_act` through `register_approval_request`, and added source-guard and behavioral tests.
+- **Item 7 & Item 13 — Beta Positioning, Unsigned Honesty, Doc Consistency & 3-Run Variance Gate (`pyproject.toml`, `README.md`, `docs/SECURITY_MODEL.md`, `scripts/verify_perf_gate.py`, `benchmarks/bench_v322_gate.py`, `tests/test_v327_trust_gaps.py`):**
+  - Updated classifiers and platform table from Production to **Beta** (`Development Status :: 4 - Beta`, `Windows | Beta`), explicitly stating binaries are **unsigned** (verified via SHA-256 + GitHub SLSA build provenance attestation only).
+  - Removed contradictory `"opt-in --require-physical-approval"` wording (default policy is `DefaultSensitive`) and added doc-consistency regression tests.
+  - Upgraded `v3.2.7+` perf gate to require `>= 3` independent paired runs (`3 x 200s = 600s` aggregate per side), variance-derived regression bound `median(v3.2.6) + max(3 * stdev, 0.20 * median, 0.25 ms)`, and `H_real_agent_cycle_ms` ceiling (`p50 <= 1.60 ms`, `p99 <= 25.0 ms`).
+- **Item 9 — Atomic Owner-Only Private Key Creation (`crates/machdive-core/Cargo.toml`, `crates/machdive-core/src/crypto.rs`, `crates/machdive-engine/src/main.rs`):**
+  - Implemented `create_owner_only_file` (`CreateFileW` + `CREATE_NEW` + `FILE_SHARE_READ` + protected owner-only SDDL `D:P(A;;FA;;;{sid})` on Windows; `create_new(true).mode(0o600)` on Unix). Refuses overwrite unless `keygen --force` is specified. Verified with 0-byte ACL fault-injection hook test.
+- **Item 10 — Audit Signing Key Lifecycle & Rotation (`crates/machdive-core/src/audit.rs`, `crates/machdive-engine/src/main.rs`, `tests/test_v327_trust_gaps.py`):**
+  - Added explicit `AuditSigningKeyConfig::{Persistent, Ephemeral}`, `--audit-ephemeral-key`, and `--audit-prev-signing-key`. Strict-audit refuses startup without an explicit key or ephemeral flag.
+  - Recorded signed `KeyAnnounce` entries (with `key_id` and countersignature `machdive/key-rotate/v1|...` on rotation) across restarts and verified full chain continuity + tampered-chain rejection with `machdive verify-audit` in a live 2-restart + rotation test.
+- **Item 11 — Residual Race Bounds (`crates/machdive-engine/src/daemon/handlers.rs`, `actions.rs`, `platform/windows/hooks.rs`):**
+  - **11a:** Shrunk `/ws/live` per-connection TCP send buffer (`SO_SNDBUF`) to `32 KiB`, bounded app-level queued chunks to `1`, and performed final `policy_epoch` check immediately before write (`checked_stream_send`).
+  - **11b:** Added `WH_KEYBOARD_LL` foreground mismatch guard swallowing marked `MACHDIVE_INPUT_MAGIC` events on focus change; pinned full `PinnedInputTarget { hwnd, pid, start_time }` across `Type`, `Paste`, `Press`, `KeyDown`, and `KeyUp` (releasing held keys on any HWND, PID, or start-time mismatch).
+- **Item 12 — Real Agent Cycle Recovery (`crates/machdive-core/src/idempotency.rs`):**
+  - Replaced per-call open/close on non-sensitive completion tombstones with a persistent `BufWriter<File>` + background `IdempotencyWriter` thread (`Arc<IdempotencyWriter>`). Kept synchronous `sync_data()` strictly for durable in-flight markers and reconciliation, **releasing the `IdempotencyStore` mutex across disk `sync_data()`**.
+  - Recovered `H_real_agent_cycle_ms` 3-run median from `3.444 ms` (`v3.2.6` paired baseline; `2.264 ms` single-run archived) down to **`1.188 ms`** (`2.90x` faster, `p99 = 3.913 ms`).
+
+#### 2. Paired 3-Run A/B Release-Gate Benchmark (`v3.2.7` vs `v3.2.6`, `3 x 200s = 600s` per side)
+- **Code Tree SHA-256:** `714083cbbe698f10222c71679137fc84972e2088282272bcb2bf9b4267c99523` (`48` runtime files) — **44/44 required checks PASSED**
+- `A_ttfa_bridge_ms` *(local bridge only, excludes LLM & network)*: `0.081 ms` (sd `0.003`) -> `0.079 ms` `[0.073..0.084]` (p99 `0.195 ms`, budget `<= 5.0 ms`)
+- `B_tool_dispatch_start_ms`: `0.041 ms` (sd `0.003`) -> `0.041 ms` `[0.040..0.041]` (p99 `0.098 ms`, budget `<= 5.0 ms`)
+- `C_tool_round_trip_ms`: `0.532 ms` (sd `0.008`) -> `0.548 ms` `[0.548..0.584]` (p99 `0.733 ms`, budget `<= 50.0 ms`)
+- `D_observe_to_decision_ms`: `4.065 ms` (sd `0.115`) -> `4.267 ms` `[4.059..4.276]` (p99 `5.086 ms`, budget `<= 120.0 ms`)
+- `E_e2e_request_to_action_ms`: `5.043 ms` (sd `0.182`) -> `4.304 ms` `[4.086..4.461]` (p99 `5.738 ms`, budget `<= 150.0 ms`)
+- `F_barge_in_stop_ms`: `0.027 ms` (sd `0.003`) -> `0.029 ms` `[0.025..0.029]` (p99 `0.061 ms`, budget `<= 15.0 ms`)
+- `G_stream_encode_ms`: `2.094 ms` (sd `0.007`) -> `2.146 ms` `[2.119..2.177]` (p99 `4.391 ms`, budget `<= 30.0 ms`)
+- `G_frame_age_ms`: `3.000 ms` (sd `0.000`) -> `3.000 ms` `[3.000..3.000]` (p99 `21.000 ms`, budget `<= 80.0 ms`)
+- `H_loop_lag_p99_ms` (tail, `600s` aggregate): `1.329 ms` -> `1.297 ms` (p50 `0.170 ms`, budget `<= 25.0 ms`)
+- `H_observe_throughput_per_sec` *(observe-only)*: `688.711/s` -> `693.375/s` (`1.01x`, `416,666` total ops)
+- `H_real_agent_cycle_ms` *(closed-loop observe->decide->act)*: `3.444 ms` (sd `0.007`) -> **`1.188 ms`** `[1.161..1.665]` (p99 `3.913 ms`, ceiling `<= 1.600 ms`, p99 budget `<= 25.0 ms`, `3,989` cycles)
+- Sustained reliability (`600s` aggregate): `streamed_fps` `58.30 -> 58.21 FPS`, `dropped_frames` `1 -> 2`, `errors` **`0`**, `peak_audio_queue_depth` `512`, `peak_rss_mb` `558.15 MB` (budget `<= 768.0 MB`).
+
+#### 3. Remaining Honest Limits (H1–H5 are NOT claimed "closed")
+- **Same-user trust boundary (`H1` / Item 4 / Item 10):** `session.json` and the Ed25519 audit signing key live on the same machine under the same OS user (protected by owner-only ACL). A same-user process with debugger/memory/disk access can rewrite `session.json` or forge future audit records; signatures are **tamper-evident**, not preventive. `session.json` signing was intentionally skipped because the same-user threat boundary covers both the file and local key material.
+- **Residual input & kernel boundary (`H4` / `H5` / Item 11b):** `WH_KEYBOARD_LL` catches focus drift for MachDive's `SendInput` events, but cannot stop input injected below low-level hooks (kernel driver/hardware) or compromise of the OS user account.
+- **Residual stream buffer (`Item 11a`):** Up to `32 KiB` already handed to the OS TCP socket send buffer (`SO_SNDBUF`) before a policy transition may still be delivered to the connected client.
+- **Idempotency key reuse (`H3`):** Callers intentionally generating distinct `idempotency_key` values for the same logical action bypass deduplication.
+- **Distribution & audit status:** Windows-focused **Beta**; binaries are **unsigned** (SHA-256 checksums + GitHub SLSA build provenance attestation only). Internal review only; no independent external audit.
+
 ## v3.2.6
 ### Trust Layer: Nonce IPC Identity, Atomic Epoch Invalidation, Mandatory Idempotency, Unified Keyboard Target Gate & HUD-Bound Physical Approvals
 
