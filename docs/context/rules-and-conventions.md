@@ -14,7 +14,10 @@
 ---
 
 ## 2. Naming & Branding Conventions
-- **Current Release Codename:** None assigned yet for `v3.2.6` (intentionally omitted pending final developer review; historical `v3.2.2`–`v3.2.5` used `"Sentinel Velocity"`, `v3.2.0`–`v3.2.1` used `"Sentinel Live"`).
+- **Current Release Codename:** `"First Baseline"` for `v3.2.7` (Beta positioning; never use `"Approved"` or imply independent external audit). Historical `v3.2.2`–`v3.2.5` used `"Sentinel Velocity"`, `v3.2.0`–`v3.2.1` used `"Sentinel Live"`.
+- **Mandatory Audit Honesty Line:** Every release note / `CHANGELOG.md` entry for `v3.2.7+` keeps `"Internal review only; no independent external audit."` and states remaining H1–H5 limits honestly (never claiming them "closed").
+- **Unsigned Distribution Honesty:** Binaries are unsigned and verified via SHA-256 + GitHub SLSA build provenance attestation only.
+- **Physical Approval Default:** Default policy is `PhysicalApprovalPolicy::DefaultSensitive` (never describe physical approval as `"opt-in --require-physical-approval"`).
 - **GitHub Release Title Format:** `MachDive vX.Y.Z` (or `MachDive vX.Y.Z (<Codename>)` when a codename is specified in `CHANGELOG.md`). `.github/workflows/release.yml` derives the optional codename dynamically from `CHANGELOG.md` so titles never drift from docs.
 - **Voice Feature Wording:** Always describe the voice layer honestly as:
   > **"first experimental real-time voice layer, provider-agnostic by design"**

@@ -29,8 +29,8 @@ use machdive_core::protocol::{
     ObserveRequest, ObserveResponse, Rect, ReflexRequest, WatchEvent, WatchRequest, WatchResponse,
 };
 use machdive_core::security::{
-    steps_fingerprint, validate_clip_path, validate_host_header, validate_origin_header,
-    verify_canonical_clip_target, AuthError, Role,
+    approval_request_fingerprint, canonical_approval_steps, validate_clip_path,
+    validate_host_header, validate_origin_header, verify_canonical_clip_target, AuthError, Role,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -173,6 +173,7 @@ pub async fn handle_session_whoami(State(state): State<Arc<AppState>>) -> Json<V
         "ok": true,
         "session_id": state.tokens.session_id(),
         "daemon_pid": std::process::id(),
+        "daemon_start_time": crate::daemon::session::current_process_start_time(),
     }))
 }
 
@@ -263,7 +264,8 @@ pub async fn handle_session_refresh(
         return resp;
     }
 
-    // Serialize concurrent refreshes so only one renewal races on refresh_token.
+    // Serialize concurrent refreshes, rotates, revokes, and rollbacks in one total order (H2).
+    let _sess_guard = state.session_transition_mutex.lock().await;
     let _tx_guard = state.strict_tx_mutex.lock().await;
     let obs = new_random_token();
     let op = new_random_token();
@@ -308,6 +310,7 @@ pub async fn handle_session_refresh(
     let session = SessionInfo {
         pid: std::process::id(),
         daemon_pid: std::process::id(),
+        daemon_start_time: crate::daemon::session::current_process_start_time(),
         daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
@@ -395,13 +398,35 @@ pub async fn handle_session_refresh(
     };
 
     if let Some(rc) = receipt {
-        if let Err(err) = state.audit.finalize_transaction(
-            rc,
-            true,
-            &format!("renewed expires_in_secs={committed_rem}"),
-        ) {
-            // Roll back both memory and disk so operators are never locked out.
-            state.tokens.rollback(snapshot);
+        if let Err(err) =
+            state
+                .audit
+                .finalize_transaction(rc, true, &format!("expires_in_secs={committed_rem}"))
+        {
+            // Conditional rollback: only revert if no revoke or newer epoch transition occurred (H2).
+            let rolled_back = state.tokens.rollback(snapshot);
+            if !rolled_back {
+                state.audit.record(
+                    AuditCategory::Session,
+                    "refresh",
+                    "rollback_skipped_epoch_moved",
+                    "Skipped refresh rollback because session was revoked or epoch moved",
+                );
+                state
+                    .session_persistence_degraded
+                    .store(true, Ordering::Release);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "rollback_applied": false,
+                        "rollback_skipped": true,
+                        "error": format!("Strict-audit finalization failed; rollback skipped because epoch moved or session revoked: {err}"),
+                        "audit_sink": state.audit.sink_status()
+                    })),
+                )
+                    .into_response();
+            }
             let disk_restored = prev_session
                 .as_ref()
                 .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
@@ -460,6 +485,9 @@ pub async fn handle_session_rotate(
     headers: HeaderMap,
     _body: axum::body::Bytes,
 ) -> Response {
+    // H2: Serialize rotate/refresh/revoke/rollback and authenticate INSIDE the critical section
+    // so a rotate queued behind a revoke or competing rotate fails immediately and mints nothing.
+    let sess_guard = state.session_transition_mutex.lock().await;
     if let Err(s) = check_auth(&state, &headers, Role::Admin) {
         return (
             s,
@@ -467,6 +495,7 @@ pub async fn handle_session_rotate(
         )
             .into_response();
     }
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     let _tx_guard = state.strict_tx_mutex.lock().await;
     let receipt = match begin_strict_tx_http(
         &state,
@@ -484,10 +513,24 @@ pub async fn handle_session_rotate(
     let op = new_random_token();
     let adm = new_random_token();
     let new_ref = new_random_token();
-    let (swap, _rem, max_rem) =
-        state
-            .tokens
-            .prepare_rotate(obs.clone(), op.clone(), adm.clone(), new_ref.clone(), ttl);
+    let (swap, _rem, max_rem) = match state.tokens.prepare_rotate_authenticated(
+        auth_hdr,
+        obs.clone(),
+        op.clone(),
+        adm.clone(),
+        new_ref.clone(),
+        ttl,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = finalize_strict_tx_http(&state, receipt, false, "rotation auth rejected");
+            return (
+                map_auth_err(e),
+                Json(json!({ "ok": false, "error": "Admin token invalid, rotated, or revoked" })),
+            )
+                .into_response();
+        }
+    };
 
     let prev_session = read_session_file_from(&state.session_path);
     let now_s = now_epoch_secs();
@@ -496,6 +539,7 @@ pub async fn handle_session_rotate(
     let session = SessionInfo {
         pid: std::process::id(),
         daemon_pid: std::process::id(),
+        daemon_start_time: crate::daemon::session::current_process_start_time(),
         daemon_exe: crate::daemon::session::current_daemon_exe(),
         port: state.port,
         session_id: state.tokens.session_id(),
@@ -521,6 +565,7 @@ pub async fn handle_session_rotate(
         &session,
         fault_mode,
     ) {
+        state.tokens.abort_rotating();
         let disk_restored = if let Some(ref prev) = prev_session {
             write_session_file_secure_to(&state.session_path, prev).is_ok()
         } else {
@@ -574,6 +619,7 @@ pub async fn handle_session_rotate(
                 snap
             }
             Err(e) => {
+                state.tokens.abort_rotating();
                 drop(_epoch_guard);
                 if let Some(ref prev) = prev_session {
                     let _ = write_session_file_secure_to(&state.session_path, prev);
@@ -590,13 +636,47 @@ pub async fn handle_session_rotate(
         }
     };
 
+    // Release session_transition_mutex before optional test hook / finalize so tests can
+    // deterministically interleave a revoke between commit and audit finalization (H2).
+    drop(sess_guard);
+    #[cfg(test)]
+    {
+        if let Some(hook) = state.rotate_post_commit_hook.read().clone() {
+            hook();
+        }
+    }
+
     if let Some(rc) = receipt {
         if let Err(err) = state.audit.finalize_transaction(
             rc,
             true,
             "All tokens rotated (admin token kept off disk)",
         ) {
-            state.tokens.rollback(snapshot);
+            // Re-acquire serializer and perform conditional rollback (never undoes revoke!).
+            let _rb_guard = state.session_transition_mutex.lock().await;
+            let rolled_back = state.tokens.rollback(snapshot);
+            if !rolled_back {
+                state.audit.record(
+                    AuditCategory::Session,
+                    "admin",
+                    "rollback_skipped_epoch_moved",
+                    "Skipped rotation rollback because session was revoked or epoch moved",
+                );
+                state
+                    .session_persistence_degraded
+                    .store(true, Ordering::Release);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "rollback_applied": false,
+                        "rollback_skipped": true,
+                        "error": format!("Strict-audit finalization failed; rollback skipped because epoch moved or session revoked: {err}"),
+                        "audit_sink": state.audit.sink_status()
+                    })),
+                )
+                    .into_response();
+            }
             let disk_restored = prev_session
                 .as_ref()
                 .map(|p| write_session_file_secure_to(&state.session_path, p).is_ok())
@@ -676,6 +756,7 @@ pub async fn handle_session_revoke(
     headers: HeaderMap,
     _body: axum::body::Bytes,
 ) -> Result<Json<Value>, StatusCode> {
+    let _sess_guard = state.session_transition_mutex.lock().await;
     let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     if check_auth(&state, &headers, Role::Admin).is_err() {
         // H2: Idempotent repeat revoke using the previously revoked admin token.
@@ -883,6 +964,64 @@ pub async fn handle_audit_reconcile(
             .into_response()
         }
         Err(err) => {
+            if err.contains("not found") {
+                if !matches!(
+                    req.confirmed_outcome.as_str(),
+                    "confirmed_committed"
+                        | "confirmed_aborted"
+                        | "unknown_acknowledged"
+                        | "committed"
+                        | "rolled_back"
+                        | "aborted"
+                        | "not_executed"
+                ) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": format!("Invalid confirmed_outcome '{}'; expected confirmed_committed, confirmed_aborted, or unknown_acknowledged", req.confirmed_outcome),
+                            "audit_sink": state.audit.sink_status()
+                        })),
+                    )
+                        .into_response();
+                }
+                match state
+                    .idempotency
+                    .reconcile_outcome_unknown(&req.tx_id, &req.confirmed_outcome)
+                {
+                    Ok(true) => {
+                        let _ = state.audit.record(
+                            AuditCategory::Safety,
+                            "admin",
+                            "audit_reconcile_idempotency",
+                            format!(
+                                "tx_id={} outcome={} note={}",
+                                req.tx_id, req.confirmed_outcome, req.note
+                            ),
+                        );
+                        let sink = state.audit.sink_status();
+                        return Json(json!({
+                            "ok": true,
+                            "reconciled_idempotency_tx": req.tx_id,
+                            "confirmed_outcome": req.confirmed_outcome,
+                            "audit_sink": sink
+                        }))
+                        .into_response();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "ok": false,
+                                "error": e,
+                                "audit_sink": state.audit.sink_status()
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             let status = if err.contains("Invalid confirmed_outcome") {
                 StatusCode::BAD_REQUEST
             } else if err.contains("not found") {
@@ -912,11 +1051,18 @@ pub struct ApprovalRequestBody {
     ttl_secs: Option<u64>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    target_process: Option<String>,
+    #[serde(default)]
+    target_app: Option<String>,
+    #[serde(default)]
+    verify_change: bool,
 }
 
-/// Shared approval registration helper used by BOTH HTTP `/approval/request` and voice/interact
-/// so every approval request carries `token_epoch`, `summary_hash`, `requires_physical`, and HUD
-/// display binding (H2, H5).
+/// Shared approval registration helper used by HTTP `/approval/request` and voice/interact
+/// so every approval request carries `token_epoch`, canonical `machdive/approval/v2` fingerprint,
+/// `summary_hash`, `requires_physical`, and HUD display binding (H2, H5).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_approval_request(
     state: &Arc<AppState>,
     steps: &[ActionStep],
@@ -924,15 +1070,25 @@ pub(crate) fn register_approval_request(
     ttl_secs: u64,
     role: Role,
     source: &str,
+    batch_target_process: Option<&str>,
+    batch_target_app: Option<&str>,
+    verify_change: bool,
 ) -> Result<(machdive_core::security::PendingApprovalView, bool, String), String> {
-    let steps_hash = steps_fingerprint(steps);
-    let steps_preview = preview_action_steps(steps);
+    let canonical_steps = canonical_approval_steps(steps, batch_target_process, batch_target_app);
+    let steps_hash = approval_request_fingerprint(
+        steps,
+        batch_target_process,
+        batch_target_app,
+        verify_change,
+        false,
+    );
+    let steps_preview = preview_action_steps(&canonical_steps);
     let summary = summarize_approval_steps(&steps_preview);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let auth_epoch = state.tokens.token_epoch();
     let ttl_secs = ttl_secs.clamp(10, 300);
     let policy = state.approvals.physical_approval_policy();
-    let batch_is_sensitive = steps.iter().any(|s| {
+    let batch_is_sensitive = canonical_steps.iter().any(|s| {
         matches!(
             s,
             ActionStep::Type { .. }
@@ -981,18 +1137,44 @@ pub(crate) fn register_approval_request(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let batch_tag = batch_target_process
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" target={}", s.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let app_tag = batch_target_app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" app={s}"))
+        .unwrap_or_default();
     let hud_label = format!(
-        "id={} {} fp={} role={} ttl={}s",
+        "id={} {}{}{} fp={} verify={} role={} ttl={}s",
         &req_id[..req_id.len().min(8)],
         redacted_hud_summary,
+        batch_tag,
+        app_tag,
         &steps_hash[..12],
+        verify_change,
         role.as_str(),
         ttl_secs
     );
     let summary_hash = machdive_core::security::sha256_hex(
-        format!("{req_id}|{steps_hash}|{hud_label}|{}", role.as_str()).as_bytes(),
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            machdive_core::security::APPROVAL_FINGERPRINT_DOMAIN,
+            req_id,
+            steps_hash,
+            hud_label,
+            batch_target_process
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+            batch_target_app.map(str::trim).unwrap_or_default(),
+            verify_change,
+            role.as_str()
+        )
+        .as_bytes(),
     );
-    let view = state.approvals.request_with_epoch(
+    let view = state.approvals.register_hud_bound_request(
         req_id.clone(),
         steps_hash.clone(),
         summary,
@@ -1000,10 +1182,9 @@ pub(crate) fn register_approval_request(
         steps_preview,
         ttl_secs,
         auth_epoch,
+        summary_hash.clone(),
+        requires_physical,
     )?;
-    state
-        .approvals
-        .set_request_binding(&req_id, summary_hash.clone(), requires_physical);
     if state.approvals.displayed_request_id().is_none() {
         state.approvals.set_displayed_request(
             &req_id,
@@ -1065,6 +1246,9 @@ pub async fn handle_approval_request(
         req.ttl_secs.unwrap_or(60),
         role,
         "http",
+        req.target_process.as_deref(),
+        req.target_app.as_deref(),
+        req.verify_change,
     ) {
         Ok((view, requires_physical, summary_hash)) => Json(json!({
             "ok": true,
@@ -1693,7 +1877,7 @@ pub async fn watch_internal(state: &AppState, req: WatchRequest) -> Result<Watch
 pub async fn handle_reflex(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ReflexRequest>,
+    Json(mut req): Json<ReflexRequest>,
 ) -> Response {
     let role = match check_auth(&state, &headers, Role::Operator) {
         Ok(r) => r,
@@ -1705,6 +1889,12 @@ pub async fn handle_reflex(
                 .into_response()
         }
     };
+    let idem_key =
+        match extract_required_idempotency_key(req.idempotency_key.as_deref(), None, &headers) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+    req.idempotency_key = Some(idem_key);
     let rkey = client_rate_key(&state, &headers, role, "/reflex");
     if let Err(resp) = check_rate_limit(&state, &rkey, 5.0, 10.0) {
         return resp;
@@ -2444,6 +2634,23 @@ impl Drop for SubGuard {
     }
 }
 
+/// Item 11a: Final-moment privacy_epoch gate immediately before handing a frame chunk to a stream sink.
+/// Returns `Err("privacy_transition")` without invoking `send_fn` if the policy epoch changed.
+pub async fn checked_stream_send<F, Fut, E>(
+    state: &AppState,
+    expected_epoch: u64,
+    send_fn: F,
+) -> Result<(), &'static str>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+{
+    if privacy_stream_epoch(state) != Ok(expected_epoch) {
+        return Err("privacy_transition");
+    }
+    send_fn().await.map_err(|_| "sink_closed")
+}
+
 pub async fn handle_mjpeg(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2868,12 +3075,25 @@ async fn ws_live_loop(
                                         } else {
                                             last_frame_seq = img.seq;
                                             last_frame_epoch = cur_epoch;
-                                            let sent_bin = tokio::time::timeout(
-                                                WS_SEND_TIMEOUT,
-                                                socket.send(Message::Binary((*img.bytes).clone())),
-                                            )
-                                            .await;
-                                            if sent_bin.map(|r| r.is_err()).unwrap_or(true) {
+                                            let bin_bytes = (*img.bytes).clone();
+                                            let sent_bin =
+                                                checked_stream_send(&state, cur_epoch, || async {
+                                                    tokio::time::timeout(
+                                                        WS_SEND_TIMEOUT,
+                                                        socket.send(Message::Binary(bin_bytes)),
+                                                    )
+                                                    .await
+                                                    .map_err(|_| ())
+                                                    .and_then(|r| r.map_err(|_| ()))
+                                                })
+                                                .await;
+                                            if sent_bin == Err("privacy_transition") {
+                                                emit_fail_closed = Some((
+                                                    state.safety.policy_epoch(),
+                                                    state.privacy_healthy.load(Ordering::Acquire),
+                                                    "privacy_transition",
+                                                ));
+                                            } else if sent_bin.is_err() {
                                                 break;
                                             }
                                         }
@@ -3935,6 +4155,7 @@ mod session_atomicity_tests {
         let init_sess = SessionInfo {
             pid: std::process::id(),
             daemon_pid: std::process::id(),
+            daemon_start_time: crate::daemon::session::current_process_start_time(),
             daemon_exe: crate::daemon::session::current_daemon_exe(),
             port: 17499,
             session_id: "sid_atom".into(),
@@ -4058,5 +4279,323 @@ mod session_atomicity_tests {
             .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h2_rotate_commit_revoke_finalize_fail_keeps_session_revoked() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h2_interleave_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let audit_path = dir.join("strict_wal.jsonl");
+        let sess_path = dir.join("session.json");
+        let mut st = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st.audit = Arc::new(machdive_core::audit::AuditLog::new_strict(64, audit_path).unwrap());
+        st.strict_audit = true;
+        st.session_path = sess_path.clone();
+        st.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_h2_int".into(),
+            "obs_init".into(),
+            "op_init".into(),
+            "adm_init".into(),
+            "ref_init".into(),
+            3600,
+            7200,
+        ));
+        let init_sess = SessionInfo {
+            pid: std::process::id(),
+            daemon_pid: std::process::id(),
+            daemon_start_time: crate::daemon::session::current_process_start_time(),
+            daemon_exe: crate::daemon::session::current_daemon_exe(),
+            port: 17499,
+            session_id: "sid_h2_int".into(),
+            token: "op_init".into(),
+            tokens: SessionTokens {
+                observer: "obs_init".into(),
+                operator: "op_init".into(),
+            },
+            refresh_token: "ref_init".into(),
+            started_at: format_utc_rfc3339(now_epoch_secs()),
+            expires_at: format_utc_rfc3339(now_epoch_secs() + 3600),
+            max_session_expires_at: format_utc_rfc3339(now_epoch_secs() + 7200),
+            ttl_seconds: 3600,
+            privacy_mode: "blocklist".into(),
+            backend: "mock".into(),
+            ipc_path: None,
+        };
+        write_session_file_secure_to(&sess_path, &init_sess).unwrap();
+        let state = Arc::new(st);
+
+        // Deterministic hook right after rotate commit, BEFORE audit finalize:
+        // revoke the session and force audit finalize to fail!
+        let st_hook = state.clone();
+        let sp_hook = sess_path.clone();
+        *state.rotate_post_commit_hook.write() = Some(Arc::new(move || {
+            st_hook.tokens.revoke_all();
+            let _ = std::fs::remove_file(&sp_hook);
+            st_hook
+                .audit
+                .set_fault_mode(AuditFaultMode::FailFinalizeSync);
+        }));
+
+        let mut adm_hdr = HeaderMap::new();
+        adm_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_init"));
+        let resp = handle_session_rotate(
+            State(state.clone()),
+            adm_hdr.clone(),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            state.tokens.is_revoked(),
+            "session MUST stay revoked after skipped rollback"
+        );
+        assert!(
+            !sess_path.exists(),
+            "skipped rollback MUST NOT restore session.json over a revoked session"
+        );
+        assert!(state
+            .audit
+            .since(0, 50)
+            .iter()
+            .any(|e| e.outcome == "rollback_skipped_epoch_moved"));
+        assert!(state
+            .tokens
+            .authenticate_bearer(Some("Bearer adm_init"), Role::Admin)
+            .is_err());
+
+        // Subsequent refresh cannot revive a revoked session.
+        let ref_resp = handle_session_refresh(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(RefreshReq {
+                refresh_token: "ref_init".into(),
+            }),
+        )
+        .await;
+        assert_eq!(ref_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(state.tokens.is_revoked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h2_concurrent_rotates_and_queued_rotate_vs_revoke() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_h2_conc_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sess_path = dir.join("session.json");
+        let mut st = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st.strict_audit = false;
+        st.session_path = sess_path.clone();
+        st.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_h2_c".into(),
+            "obs_1".into(),
+            "op_1".into(),
+            "adm_1".into(),
+            "ref_1".into(),
+            3600,
+            7200,
+        ));
+        let state = Arc::new(st);
+        let mut adm_hdr = HeaderMap::new();
+        adm_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_1"));
+
+        // 1. Two concurrent rotates synchronized on a Barrier -> at most one succeeds!
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let s1 = state.clone();
+        let h1 = adm_hdr.clone();
+        let b1 = barrier.clone();
+        let t1 = tokio::spawn(async move {
+            b1.wait().await;
+            handle_session_rotate(State(s1), h1, axum::body::Bytes::new())
+                .await
+                .status()
+        });
+        let s2 = state.clone();
+        let h2 = adm_hdr.clone();
+        let b2 = barrier.clone();
+        let t2 = tokio::spawn(async move {
+            b2.wait().await;
+            handle_session_rotate(State(s2), h2, axum::body::Bytes::new())
+                .await
+                .status()
+        });
+        let r1 = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+        let ok_count = [r1, r2].iter().filter(|s| s.is_success()).count();
+        assert_eq!(
+            ok_count, 1,
+            "expected strictly 1 rotate winner, got {r1:?} and {r2:?}"
+        );
+        assert!(
+            [r1, r2].contains(&StatusCode::UNAUTHORIZED),
+            "expected losing rotate to return 401"
+        );
+
+        // 2. Queued rotate behind held session_transition_mutex during revoke -> fails 401 & mints nothing!
+        let mut st2 = crate::daemon::actions::tests::test_state_for_privacy(Arc::new(
+            crate::platform::create_a11y_backend(),
+        ));
+        st2.strict_audit = false;
+        st2.session_path = dir.join("session2.json");
+        st2.tokens = Arc::new(machdive_core::security::SessionTokenStore::new(
+            "sid_h2_q".into(),
+            "obs_q".into(),
+            "op_q".into(),
+            "adm_q".into(),
+            "ref_q".into(),
+            3600,
+            7200,
+        ));
+        let state2 = Arc::new(st2);
+        let guard = state2.session_transition_mutex.lock().await;
+        let sq = state2.clone();
+        let mut hq = HeaderMap::new();
+        hq.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_q"));
+        let rot_task = tokio::spawn(async move {
+            handle_session_rotate(State(sq), hq, axum::body::Bytes::new())
+                .await
+                .status()
+        });
+        tokio::task::yield_now().await;
+        // Revoke executes before queued rotate can acquire the lock.
+        state2.tokens.revoke_all();
+        drop(guard);
+        let rot_status = rot_task.await.unwrap();
+        assert_eq!(rot_status, StatusCode::UNAUTHORIZED);
+        assert!(state2.tokens.is_revoked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item6_single_approval_registration_site_source_guard() {
+        fn walk_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        walk_rs(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk_rs(&src_dir, &mut files);
+        assert!(!files.is_empty());
+
+        let mut hud_bound_sites = Vec::new();
+        let mut legacy_sites = Vec::new();
+        for f in files {
+            let content = std::fs::read_to_string(&f).unwrap();
+            let rel = f
+                .strip_prefix(&src_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let prod_end = [
+                "\n#[cfg(test)]\nmod ",
+                "\n#[cfg(test)]\r\nmod ",
+                "\n#[cfg(test)]\npub(crate) mod ",
+                "\n#[cfg(test)]\r\npub(crate) mod ",
+            ]
+            .iter()
+            .filter_map(|pat| content.find(pat))
+            .min()
+            .unwrap_or(content.len());
+            let prod_part = &content[..prod_end];
+            for (i, line) in prod_part.lines().enumerate() {
+                let ln = line.trim();
+                if ln.starts_with("//") {
+                    continue;
+                }
+                if ln.contains(".approvals.request(")
+                    || ln.contains(".approvals.request_with_epoch(")
+                {
+                    legacy_sites.push(format!("{rel}:{}: {ln}", i + 1));
+                }
+                if ln.contains(".approvals.register_hud_bound_request(") {
+                    hud_bound_sites.push(format!("{rel}:{}", i + 1));
+                }
+            }
+        }
+        assert!(
+            legacy_sites.is_empty(),
+            "Direct legacy approval creation sites found: {legacy_sites:?}"
+        );
+        assert_eq!(
+            hud_bound_sites.len(),
+            1,
+            "register_hud_bound_request must have exactly 1 engine call site (handlers.rs::register_approval_request), found: {hud_bound_sites:?}"
+        );
+        assert!(
+            hud_bound_sites[0].starts_with("daemon/handlers.rs:"),
+            "sole site must be daemon/handlers.rs, got {}",
+            hud_bound_sites[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn item11a_privacy_stream_bounds_post_epoch_change_chunks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = Arc::new(crate::daemon::actions::tests::test_state_for_privacy(
+            Arc::new(crate::platform::create_a11y_backend()),
+        ));
+        state.privacy_healthy.store(true, Ordering::Release);
+        state.capture_healthy.store(true, Ordering::Release);
+        let initial_epoch = state.safety.policy_epoch();
+        state
+            .privacy_publishing_paused
+            .store(false, Ordering::Release);
+        state
+            .privacy_mask_updated_ms
+            .store(crate::daemon::session::now_epoch_ms(), Ordering::Release);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let delivered_clone = delivered.clone();
+        let sent_after_change = Arc::new(AtomicUsize::new(0));
+        let sent_after_clone = sent_after_change.clone();
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let changed_clone = changed.clone();
+
+        // Simulate chunk 1 in flight when policy_epoch bumps.
+        let res1 = checked_stream_send(&state, initial_epoch, || async {
+            // Policy tightens while chunk 1 is inside the send call.
+            state.safety.bump_policy_epoch();
+            changed_clone.store(true, Ordering::Release);
+            delivered_clone.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), ()>(())
+        })
+        .await;
+        assert!(res1.is_ok());
+        // Attempt chunk 2 immediately after policy change -> MUST be rejected before calling sink.
+        let res2 = checked_stream_send(&state, initial_epoch, || async {
+            if changed.load(Ordering::Acquire) {
+                sent_after_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            delivered.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), ()>(())
+        })
+        .await;
+        assert!(
+            res2.is_err(),
+            "chunk after policy_epoch change must be dropped before reaching sink"
+        );
+        assert_eq!(sent_after_change.load(Ordering::SeqCst), 0);
+        assert!(
+            sent_after_change.load(Ordering::SeqCst) <= crate::daemon::MAX_QUEUED_STREAM_CHUNKS
+        );
     }
 }

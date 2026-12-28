@@ -7,7 +7,7 @@
 //! - Signed `--strict-audit` WAL records
 //! - Release & benchmark artifact signatures (`machdive-file-v1:{sha256_hex}`)
 
-use crate::security::{restrict_owner_only, sha256_hex};
+use crate::security::{create_owner_only_file, sha256_hex, verify_owner_only_acl};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -83,8 +83,34 @@ impl Ed25519Keypair {
         Self::from_seed_hex(&content)
     }
 
-    /// Writes the 32-byte hex seed to `path` with strict owner-only ACLs.
+    /// Atomically creates `path` with strict owner-only ACLs BEFORE writing the 32-byte hex seed.
+    /// Refuses to overwrite an existing file (Item 9).
     pub fn write_seed_file_secure(&self, path: &Path) -> Result<(), String> {
+        self.write_seed_file_inner(path, false, |_| {})
+    }
+
+    /// Atomically replaces `path` with a newly created owner-only seed file (requires explicit `--force`).
+    pub fn write_seed_file_secure_force(&self, path: &Path) -> Result<(), String> {
+        self.write_seed_file_inner(path, true, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_seed_file_secure_with_hook(
+        &self,
+        path: &Path,
+        force: bool,
+        after_create: impl FnOnce(&Path),
+    ) -> Result<(), String> {
+        self.write_seed_file_inner(path, force, after_create)
+    }
+
+    fn write_seed_file_inner(
+        &self,
+        path: &Path,
+        force: bool,
+        after_create: impl FnOnce(&Path),
+    ) -> Result<(), String> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 std::fs::create_dir_all(parent)
@@ -93,9 +119,92 @@ impl Ed25519Keypair {
         }
         let seed_bytes = Zeroizing::new(self.signing_key.to_bytes());
         let seed_hex = Zeroizing::new(encode_hex(&*seed_bytes));
-        std::fs::write(path, seed_hex.as_bytes())
-            .map_err(|e| format!("Failed to write Ed25519 key file {}: {e}", path.display()))?;
-        restrict_owner_only(path, false)?;
+
+        if !force {
+            let mut file = create_owner_only_file(path).map_err(|e| {
+                format!(
+                    "Refusing to write key file {} (pass --force to overwrite): {e}",
+                    path.display()
+                )
+            })?;
+            after_create(path);
+            let write_res = file
+                .write_all(seed_hex.as_bytes())
+                .and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(path);
+                return Err(format!(
+                    "Failed to write Ed25519 key file {}: {e}",
+                    path.display()
+                ));
+            }
+            verify_owner_only_acl(path)?;
+            return Ok(());
+        }
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
+        let tmp_path = parent.join(format!(
+            ".{name}.tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut file = create_owner_only_file(&tmp_path)?;
+        after_create(&tmp_path);
+        let write_res = file
+            .write_all(seed_hex.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write temp Ed25519 key file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+        if let Err(e) = verify_owner_only_acl(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mv_res = unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if let Err(e) = mv_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to atomically replace key file {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Err(e) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to atomically replace key file {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+        verify_owner_only_acl(path)?;
         Ok(())
     }
 
@@ -244,6 +353,53 @@ mod tests {
         // Malformed hex must fail.
         assert!(verifier.verify_hex(&msg, "not-hex").is_err());
         assert!(Ed25519Verifier::from_hex("1234").is_err());
+    }
+
+    #[test]
+    fn item9_key_file_created_owner_only_before_write_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_item9_key_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key_path = dir.join("audit.key");
+        let kp1 = Ed25519Keypair::generate();
+        let kp2 = Ed25519Keypair::generate();
+
+        let mut hook_ran = false;
+        kp1.write_seed_file_secure_with_hook(&key_path, false, |p| {
+            hook_ran = true;
+            assert_eq!(
+                std::fs::metadata(p).unwrap().len(),
+                0,
+                "hook must inspect file BEFORE any seed bytes are written"
+            );
+            verify_owner_only_acl(p).expect("key file must already have owner-only ACL at 0 bytes");
+        })
+        .unwrap();
+        assert!(hook_ran);
+        let original = std::fs::read_to_string(&key_path).unwrap();
+
+        // Refuses overwrite without --force.
+        assert!(
+            kp2.write_seed_file_secure(&key_path).is_err(),
+            "write_seed_file_secure must refuse overwriting existing key file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key_path).unwrap(),
+            original,
+            "existing key file contents must remain untouched"
+        );
+
+        // --force replaces atomically with owner-only ACL.
+        kp2.write_seed_file_secure_force(&key_path).unwrap();
+        assert_ne!(std::fs::read_to_string(&key_path).unwrap(), original);
+        verify_owner_only_acl(&key_path).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

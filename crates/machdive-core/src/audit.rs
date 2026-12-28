@@ -52,6 +52,53 @@ pub enum AuditFaultMode {
     SimulateCrashAfterIntent,
 }
 
+/// Payload recorded on startup when announcing or rotating the WAL Ed25519 signing key (Item 10).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyAnnouncePayload {
+    pub key_id: String,
+    pub pubkey_hex: String,
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_key_countersig: Option<String>,
+}
+
+/// Explicit signing key configuration required for `--strict-audit` startup (Item 10).
+#[allow(clippy::large_enum_variant)]
+pub enum AuditSigningKeyConfig {
+    Persistent {
+        key: Ed25519Keypair,
+        previous_key: Option<Ed25519Keypair>,
+    },
+    Ephemeral(Ed25519Keypair),
+}
+
+/// Computes a short deterministic key ID (first 16 hex chars of SHA-256 of the public key).
+pub fn key_id_from_pubkey(pubkey_hex: &str) -> String {
+    let norm = pubkey_hex.trim().to_ascii_lowercase();
+    let digest = crate::security::sha256_hex(norm.as_bytes());
+    digest[..16].to_string()
+}
+
+fn key_rotation_signing_msg(
+    prev_key_id: &str,
+    prev_pubkey_hex: &str,
+    new_key_id: &str,
+    new_pubkey_hex: &str,
+) -> Vec<u8> {
+    format!(
+        "machdive/key-rotate/v1|{}|{}|{}|{}",
+        prev_key_id,
+        prev_pubkey_hex.to_ascii_lowercase(),
+        new_key_id,
+        new_pubkey_hex.to_ascii_lowercase()
+    )
+    .into_bytes()
+}
+
 /// Structured audit entry (never contains bearer tokens, approval tokens, or sensitive secrets).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -74,6 +121,10 @@ pub struct AuditEntry {
     pub record_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig_ed25519: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_announce: Option<KeyAnnouncePayload>,
 }
 
 /// Unresolved write-ahead transaction discovered during startup crash recovery
@@ -129,6 +180,8 @@ struct WalReconstruction {
     recovered_idempotency: Vec<(String, String, String, AuditTxPhase)>,
     corrupt_records: u64,
     last_corrupt_error: Option<String>,
+    last_active_pubkey: Option<String>,
+    last_active_key_id: Option<String>,
 }
 
 struct AuditInner {
@@ -149,6 +202,8 @@ struct AuditInner {
     unresolved_transactions: Vec<UnresolvedAuditTx>,
     recovered_idempotency: Vec<(String, String, String, AuditTxPhase)>,
     fault_mode: AuditFaultMode,
+    last_announced_pubkey: Option<String>,
+    last_announced_key_id: Option<String>,
 }
 
 fn genesis_wal_hash() -> String {
@@ -156,7 +211,7 @@ fn genesis_wal_hash() -> String {
 }
 
 fn canonical_entry_payload(entry: &AuditEntry) -> String {
-    serde_json::json!({
+    let mut val = serde_json::json!({
         "id": entry.id,
         "timestamp_ms": entry.timestamp_ms,
         "category": entry.category,
@@ -165,11 +220,28 @@ fn canonical_entry_payload(entry: &AuditEntry) -> String {
         "detail": entry.detail,
         "tx_id": entry.tx_id,
         "tx_phase": entry.tx_phase,
-    })
-    .to_string()
+    });
+    if entry.key_id.is_some() || entry.key_announce.is_some() {
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(ref kid) = entry.key_id {
+                obj.insert("key_id".to_string(), serde_json::Value::String(kid.clone()));
+            }
+            if let Some(ref ka) = entry.key_announce {
+                if let Ok(v) = serde_json::to_value(ka) {
+                    obj.insert("key_announce".to_string(), v);
+                }
+            }
+        }
+    }
+    val.to_string()
 }
 
 fn seal_entry_chain(entry: &mut AuditEntry, last_hash: &str, signing_key: Option<&Ed25519Keypair>) {
+    if let Some(kp) = signing_key {
+        if entry.key_id.is_none() {
+            entry.key_id = Some(key_id_from_pubkey(&kp.public_key_hex()));
+        }
+    }
     let payload = canonical_entry_payload(entry);
     let rec_hash = wal_record_hash(last_hash, &payload);
     entry.prev_hash = Some(last_hash.to_string());
@@ -331,6 +403,8 @@ fn reconstruct_wal_state(
     let mut last_hash = genesis_wal_hash();
     let mut corrupt_records = 0u64;
     let mut last_corrupt_error: Option<String> = None;
+    let mut last_active_pubkey: Option<String> = None;
+    let mut last_active_key_id: Option<String> = None;
 
     for (line_idx, raw_line) in content.lines().enumerate() {
         let trimmed = raw_line.trim();
@@ -340,6 +414,10 @@ fn reconstruct_wal_state(
         match serde_json::from_str::<AuditEntry>(trimmed) {
             Ok(entry) => {
                 max_id = max_id.max(entry.id);
+                if let Some(ref ka) = entry.key_announce {
+                    last_active_pubkey = Some(ka.pubkey_hex.clone());
+                    last_active_key_id = Some(ka.key_id.clone());
+                }
                 if let Some(ref rh) = entry.record_hash {
                     if rh.len() == 64 {
                         last_hash = rh.clone();
@@ -416,6 +494,8 @@ fn reconstruct_wal_state(
         recovered_idempotency,
         corrupt_records,
         last_corrupt_error,
+        last_active_pubkey,
+        last_active_key_id,
     })
 }
 
@@ -539,6 +619,8 @@ impl AuditLog {
                 unresolved_transactions: recovered,
                 recovered_idempotency,
                 fault_mode: AuditFaultMode::None,
+                last_announced_pubkey: None,
+                last_announced_key_id: None,
             }),
         }
     }
@@ -566,6 +648,20 @@ impl AuditLog {
         startup_fault: AuditFaultMode,
     ) -> Result<Self, String> {
         Self::new_strict_inner(capacity, file_path, startup_fault, None)
+    }
+
+    pub fn new_strict_with_config(
+        capacity: usize,
+        file_path: PathBuf,
+        key_cfg: AuditSigningKeyConfig,
+    ) -> Result<Self, String> {
+        let (kp, ephemeral, prev_key) = match key_cfg {
+            AuditSigningKeyConfig::Persistent { key, previous_key } => (key, false, previous_key),
+            AuditSigningKeyConfig::Ephemeral(key) => (key, true, None),
+        };
+        let log = Self::new_strict_inner(capacity, file_path, AuditFaultMode::None, Some(kp))?;
+        log.announce_startup_key(ephemeral, prev_key.as_ref())?;
+        Ok(log)
     }
 
     fn new_strict_inner(
@@ -616,6 +712,8 @@ impl AuditLog {
                 unresolved_transactions: recon.unresolved,
                 recovered_idempotency: recon.recovered_idempotency,
                 fault_mode: AuditFaultMode::None,
+                last_announced_pubkey: recon.last_active_pubkey,
+                last_announced_key_id: recon.last_active_key_id,
             }),
         })
     }
@@ -666,6 +764,8 @@ impl AuditLog {
             prev_hash: None,
             record_hash: None,
             sig_ed25519: None,
+            key_id: None,
+            key_announce: None,
         };
 
         {
@@ -768,6 +868,8 @@ impl AuditLog {
             prev_hash: None,
             record_hash: None,
             sig_ed25519: None,
+            key_id: None,
+            key_announce: None,
         };
         {
             let inner = self.inner.read();
@@ -859,6 +961,8 @@ impl AuditLog {
             prev_hash: None,
             record_hash: None,
             sig_ed25519: None,
+            key_id: None,
+            key_announce: None,
         };
         {
             let inner = self.inner.read();
@@ -997,6 +1101,8 @@ impl AuditLog {
             prev_hash: None,
             record_hash: None,
             sig_ed25519: None,
+            key_id: None,
+            key_announce: None,
         };
         {
             let inner = self.inner.read();
@@ -1060,12 +1166,107 @@ impl AuditLog {
             .map(|k| k.public_key_hex())
     }
 
-    /// Verifies SHA-256 hash chain linkage and optional Ed25519 signatures across a WAL file.
+    fn announce_startup_key(
+        &self,
+        ephemeral: bool,
+        previous_key: Option<&Ed25519Keypair>,
+    ) -> Result<(), String> {
+        let _guard = self.tx_lock.lock();
+        let (last_pub, last_kid, new_pub, sink_path, id, timestamp_ms, last_hash) = {
+            let mut inner = self.inner.write();
+            let new_pub = inner
+                .signing_key
+                .as_ref()
+                .ok_or_else(|| "Missing active audit signing key".to_string())?
+                .public_key_hex();
+            let last_pub = inner.last_announced_pubkey.clone();
+            let last_kid = inner.last_announced_key_id.clone();
+            let id = inner.next_id;
+            inner.next_id += 1;
+            (
+                last_pub,
+                last_kid,
+                new_pub,
+                inner.file_path.clone(),
+                id,
+                now_ms(),
+                inner.last_hash.clone(),
+            )
+        };
+        let new_kid = key_id_from_pubkey(&new_pub);
+        let (prev_key_id, prev_pubkey_hex, prev_key_countersig) = if let Some(prev_p) = last_pub {
+            if !prev_p.eq_ignore_ascii_case(&new_pub) {
+                let prev_kp = previous_key.ok_or_else(|| {
+                    format!(
+                        "Audit WAL key rotation requires --audit-prev-signing-key matching active WAL key {} (id={})",
+                        &prev_p[..12.min(prev_p.len())],
+                        last_kid.as_deref().unwrap_or("unknown")
+                    )
+                })?;
+                if !prev_kp.public_key_hex().eq_ignore_ascii_case(&prev_p) {
+                    return Err(
+                        "Provided --audit-prev-signing-key does not match the previous active WAL key"
+                            .to_string(),
+                    );
+                }
+                let pkid = last_kid.unwrap_or_else(|| key_id_from_pubkey(&prev_p));
+                let msg = key_rotation_signing_msg(&pkid, &prev_p, &new_kid, &new_pub);
+                let csig = prev_kp.sign_hex(&msg);
+                (Some(pkid), Some(prev_p), Some(csig))
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+        let new_kid_saved = new_kid.clone();
+        let new_pub_saved = new_pub.clone();
+        let mut entry = AuditEntry {
+            id,
+            timestamp_ms,
+            category: AuditCategory::Session,
+            role: "system".to_string(),
+            outcome: "key_announce".to_string(),
+            detail: format!("key_id={new_kid} ephemeral={ephemeral}"),
+            tx_id: None,
+            tx_phase: None,
+            persisted: false,
+            prev_hash: None,
+            record_hash: None,
+            sig_ed25519: None,
+            key_id: Some(new_kid.clone()),
+            key_announce: Some(KeyAnnouncePayload {
+                key_id: new_kid,
+                pubkey_hex: new_pub,
+                ephemeral,
+                prev_key_id,
+                prev_pubkey_hex,
+                prev_key_countersig,
+            }),
+        };
+        let mut inner = self.inner.write();
+        seal_entry_chain(&mut entry, &last_hash, inner.signing_key.as_ref());
+        let path = sink_path.ok_or_else(|| "Missing WAL file path for key_announce".to_string())?;
+        entry.persisted = true;
+        append_durable_line(&path, &entry, true, false, false, false)?;
+        inner.last_announced_pubkey = Some(new_pub_saved);
+        inner.last_announced_key_id = Some(new_kid_saved);
+        if let Some(ref rh) = entry.record_hash {
+            inner.last_hash = rh.clone();
+        }
+        if inner.entries.len() >= inner.capacity {
+            inner.entries.pop_front();
+        }
+        inner.entries.push_back(entry);
+        Ok(())
+    }
+
+    /// Verifies SHA-256 hash chain linkage, KeyAnnounce transitions, and Ed25519 signatures across a WAL file.
     pub fn verify_wal_chain(
         path: &Path,
         expected_pubkey_hex: Option<&str>,
     ) -> Result<usize, String> {
-        let verifier = match expected_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        let caller_verifier = match expected_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(spec) => Some(Ed25519Verifier::from_hex_or_file(spec)?),
             None => None,
         };
@@ -1073,6 +1274,10 @@ impl AuditLog {
             .map_err(|e| format!("Failed to read WAL {}: {e}", path.display()))?;
         let mut expected_prev = genesis_wal_hash();
         let mut verified = 0usize;
+        let mut active_pubkey: Option<String> = None;
+        let mut active_key_id: Option<String> = None;
+        let mut active_verifier: Option<Ed25519Verifier> = None;
+        let mut initial_pubkey: Option<String> = None;
 
         for (line_idx, raw_line) in content.lines().enumerate() {
             let trimmed = raw_line.trim();
@@ -1104,7 +1309,83 @@ impl AuditLog {
                     line_idx + 1
                 ));
             }
-            if let Some(ref v) = verifier {
+
+            if entry.outcome == "key_announce" || entry.key_announce.is_some() {
+                let ka = entry.key_announce.as_ref().ok_or_else(|| {
+                    format!("WAL line {} key_announce missing payload", line_idx + 1)
+                })?;
+                let computed_kid = key_id_from_pubkey(&ka.pubkey_hex);
+                if ka.key_id != computed_kid {
+                    return Err(format!(
+                        "WAL line {} key_announce key_id mismatch (expected {computed_kid}, got {})",
+                        line_idx + 1,
+                        ka.key_id
+                    ));
+                }
+                let new_verifier = Ed25519Verifier::from_hex(&ka.pubkey_hex).map_err(|e| {
+                    format!("WAL line {} invalid key_announce pubkey: {e}", line_idx + 1)
+                })?;
+                if let (Some(ref prev_p), Some(ref prev_kid), Some(ref prev_v)) =
+                    (&active_pubkey, &active_key_id, &active_verifier)
+                {
+                    if !prev_p.eq_ignore_ascii_case(&ka.pubkey_hex) {
+                        let got_prev_p = ka.prev_pubkey_hex.as_deref().ok_or_else(|| {
+                            format!(
+                                "WAL line {} key rotation missing prev_pubkey_hex",
+                                line_idx + 1
+                            )
+                        })?;
+                        let got_prev_kid = ka.prev_key_id.as_deref().ok_or_else(|| {
+                            format!("WAL line {} key rotation missing prev_key_id", line_idx + 1)
+                        })?;
+                        let csig = ka.prev_key_countersig.as_deref().ok_or_else(|| {
+                            format!(
+                                "WAL line {} key rotation missing prev_key_countersig",
+                                line_idx + 1
+                            )
+                        })?;
+                        if !got_prev_p.eq_ignore_ascii_case(prev_p) || got_prev_kid != prev_kid {
+                            return Err(format!(
+                                "WAL line {} key rotation gap: expected previous key {prev_kid}",
+                                line_idx + 1
+                            ));
+                        }
+                        let msg =
+                            key_rotation_signing_msg(prev_kid, prev_p, &ka.key_id, &ka.pubkey_hex);
+                        prev_v.verify_hex(&msg, csig).map_err(|e| {
+                            format!(
+                                "WAL line {} key rotation countersignature invalid: {e}",
+                                line_idx + 1
+                            )
+                        })?;
+                    }
+                }
+                let sig = entry.sig_ed25519.as_deref().ok_or_else(|| {
+                    format!("WAL line {} key_announce missing signature", line_idx + 1)
+                })?;
+                new_verifier
+                    .verify_hex(rec_hash.as_bytes(), sig)
+                    .map_err(|e| {
+                        format!(
+                            "WAL line {} key_announce signature invalid: {e}",
+                            line_idx + 1
+                        )
+                    })?;
+                if initial_pubkey.is_none() {
+                    initial_pubkey = Some(ka.pubkey_hex.to_ascii_lowercase());
+                }
+                active_pubkey = Some(ka.pubkey_hex.to_ascii_lowercase());
+                active_key_id = Some(ka.key_id.clone());
+                active_verifier = Some(new_verifier);
+            } else if let Some(v) = active_verifier.as_ref().or(caller_verifier.as_ref()) {
+                if let (Some(ref exp_kid), Some(ref got_kid)) = (&active_key_id, &entry.key_id) {
+                    if got_kid != exp_kid {
+                        return Err(format!(
+                            "WAL line {} key_id mismatch (expected {exp_kid}, got {got_kid})",
+                            line_idx + 1
+                        ));
+                    }
+                }
                 let sig = entry.sig_ed25519.as_deref().ok_or_else(|| {
                     format!("WAL line {} missing Ed25519 signature", line_idx + 1)
                 })?;
@@ -1117,6 +1398,18 @@ impl AuditLog {
             }
             expected_prev = rec_hash.to_string();
             verified += 1;
+        }
+        if let Some(ref cv) = caller_verifier {
+            let want = cv.public_key_hex().to_ascii_lowercase();
+            let matched = initial_pubkey.as_deref() == Some(want.as_str())
+                || active_pubkey.as_deref() == Some(want.as_str())
+                || (initial_pubkey.is_none() && active_pubkey.is_none());
+            if !matched {
+                return Err(format!(
+                    "WAL signing key mismatch: expected pubkey {} not found as initial or active key",
+                    &want[..12.min(want.len())]
+                ));
+            }
         }
         Ok(verified)
     }
@@ -1210,6 +1503,102 @@ mod tests {
         f.write_all(content.as_bytes()).unwrap();
         f.flush().unwrap();
         f.sync_data().unwrap();
+    }
+
+    #[test]
+    fn item10_key_announce_continuity_rotation_and_gap_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "machdive_item10_audit_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let wal = dir.join("wal").join("audit.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+
+        let k1 = Ed25519Keypair::generate();
+        let k1_seed = k1.public_key_hex();
+        let k1_a = Ed25519Keypair::generate();
+        let k1_a_copy_path = dir.join("k1.key");
+        let k2_path = dir.join("k2.key");
+        k1_a.write_seed_file_secure(&k1_a_copy_path).unwrap();
+        let k2 = Ed25519Keypair::generate();
+        k2.write_seed_file_secure(&k2_path).unwrap();
+        let _ = k1_seed;
+
+        // Restart 1 with persistent key k1.
+        {
+            let log1 = AuditLog::new_strict_with_config(
+                64,
+                wal.clone(),
+                AuditSigningKeyConfig::Persistent {
+                    key: Ed25519Keypair::from_seed_file(&k1_a_copy_path).unwrap(),
+                    previous_key: None,
+                },
+            )
+            .unwrap();
+            log1.record(AuditCategory::Auth, "operator", "ok", "run1");
+        }
+        // Restart 2 with same persistent key k1.
+        {
+            let log2 = AuditLog::new_strict_with_config(
+                64,
+                wal.clone(),
+                AuditSigningKeyConfig::Persistent {
+                    key: Ed25519Keypair::from_seed_file(&k1_a_copy_path).unwrap(),
+                    previous_key: None,
+                },
+            )
+            .unwrap();
+            log2.record(AuditCategory::Auth, "operator", "ok", "run2");
+        }
+        assert!(AuditLog::verify_wal_chain(&wal, Some(&k1_a.public_key_hex())).is_ok());
+
+        // Rotation without matching previous_key MUST fail closed at startup.
+        let unauth_rot = AuditLog::new_strict_with_config(
+            64,
+            wal.clone(),
+            AuditSigningKeyConfig::Persistent {
+                key: Ed25519Keypair::from_seed_file(&k2_path).unwrap(),
+                previous_key: None,
+            },
+        );
+        assert!(
+            unauth_rot.is_err(),
+            "rotating WAL key without --audit-prev-signing-key must fail closed"
+        );
+
+        // Countersigned rotation from k1 -> k2 succeeds and verifies end-to-end.
+        {
+            let log3 = AuditLog::new_strict_with_config(
+                64,
+                wal.clone(),
+                AuditSigningKeyConfig::Persistent {
+                    key: Ed25519Keypair::from_seed_file(&k2_path).unwrap(),
+                    previous_key: Some(Ed25519Keypair::from_seed_file(&k1_a_copy_path).unwrap()),
+                },
+            )
+            .unwrap();
+            log3.record(AuditCategory::Auth, "admin", "ok", "after-rotate");
+        }
+        let verified_count = AuditLog::verify_wal_chain(&wal, Some(&k2.public_key_hex())).unwrap();
+        assert!(verified_count >= 6);
+
+        // Tampering with prev_key_countersig on the rotation record MUST fail verify_wal_chain.
+        let raw = fs::read_to_string(&wal).unwrap();
+        let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+        for l in &mut lines {
+            if l.contains("prev_key_countersig") {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                v["key_announce"]["prev_key_countersig"] =
+                    serde_json::Value::String("00".repeat(64));
+                *l = v.to_string();
+            }
+        }
+        let bad_wal = dir.join("bad_rot.jsonl");
+        fs::write(&bad_wal, lines.join("\n") + "\n").unwrap();
+        assert!(AuditLog::verify_wal_chain(&bad_wal, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

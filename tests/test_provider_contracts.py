@@ -198,8 +198,11 @@ class TestProviderContractsAndAudio(unittest.TestCase):
         # Valid calls pass
         self.assertEqual(validate_tool_arguments("machdive_status", {}), {})
         self.assertEqual(
-            validate_tool_arguments("machdive_act", {"steps": [{"op": "click", "x": 100, "y": 200}]}),
-            {"steps": [{"op": "click", "x": 100, "y": 200}]},
+            validate_tool_arguments(
+                "machdive_act",
+                {"steps": [{"op": "click", "x": 100, "y": 200}], "idempotency_key": "test-key-1"},
+            ),
+            {"steps": [{"op": "click", "x": 100, "y": 200}], "idempotency_key": "test-key-1"},
         )
 
         # Fuzz / negative cases all rejected

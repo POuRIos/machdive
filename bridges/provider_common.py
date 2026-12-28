@@ -1,5 +1,5 @@
 """Shared strict tool schemas, async dispatch, health telemetry, and bidirectional PCM16 audio I/O
-for MachDive v3.2.6 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
+for MachDive v3.2.7 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
 
 Security & reliability invariants:
 - Zero `allow_destructive` anywhere in schemas or forwarded payloads.
@@ -256,7 +256,7 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["on", "off", "clear", "status"]},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
-            "required": ["action"],
+            "required": ["action", "idempotency_key"],
         },
     },
     {
@@ -276,7 +276,7 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                 },
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
-            "required": ["action"],
+            "required": ["action", "idempotency_key"],
         },
     },
     {
@@ -311,7 +311,7 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                 "target_process": {"type": "string", "minLength": 1, "maxLength": 256},
                 "target_app": {"type": "string", "minLength": 1, "maxLength": 256},
             },
-            "required": ["steps"],
+            "required": ["steps", "idempotency_key"],
         },
     },
     {
@@ -327,7 +327,7 @@ VOICE_TOOL_SPECS: List[Dict[str, Any]] = [
                 "observe_context": {"type": "boolean"},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
-            "required": ["text"],
+            "required": ["text", "idempotency_key"],
         },
     },
 ]
@@ -836,17 +836,19 @@ class AsyncToolDispatcher:
         call_id: Optional[str] = None,
         timeout_secs: Optional[float] = None,
     ) -> Dict[str, Any]:
-        try:
-            safe_args = validate_tool_arguments(name, arguments)
-        except ToolValidationError as exc:
-            self._health.tool_failed += 1
-            return {"ok": False, "error": str(exc), "error_class": "ToolValidationError"}
-
         read_only = is_read_only_tool(name)
         dedup_key = (call_id or "").strip()
         if not dedup_key and not read_only:
             # H3: Every mutating bridge call carries an explicit UUIDv4 idempotency_key.
             dedup_key = str(uuid.uuid4())
+        if not read_only and isinstance(arguments, dict) and not arguments.get("idempotency_key"):
+            arguments = dict(arguments)
+            arguments["idempotency_key"] = dedup_key
+        try:
+            safe_args = validate_tool_arguments(name, arguments)
+        except ToolValidationError as exc:
+            self._health.tool_failed += 1
+            return {"ok": False, "error": str(exc), "error_class": "ToolValidationError"}
         if dedup_key:
             async with self._lock:
                 if dedup_key in self._dedup:

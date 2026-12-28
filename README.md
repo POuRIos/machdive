@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="MachDive v3.2.6 — Nonce IPC, Atomic Epoch Invalidation, Mandatory Idempotency, Keyboard Target Gate & HUD-Bound Physical Approvals" width="100%" />
+  <img src="assets/hero-banner.png" alt="MachDive v3.2.7 (First Baseline) — Trust-Gap Hardening, Key Lifecycle, Residual Race Bounds & 3-Run Variance Perf Gate" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/POuRIos/machdive/releases"><img src="https://img.shields.io/github/v/release/POuRIos/machdive?color=00e5ff&style=for-the-badge" alt="Release" /></a>
   <a href="https://github.com/POuRIos/machdive/actions"><img src="https://img.shields.io/github/actions/workflow/status/POuRIos/machdive/ci.yml?branch=main&style=for-the-badge" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/security-v3.2.6-f59e0b?style=for-the-badge" alt="MachDive v3.2.6" />
+  <img src="https://img.shields.io/badge/security-v3.2.7%20(Beta)-f59e0b?style=for-the-badge" alt="MachDive v3.2.7 (Beta)" />
   <img src="https://img.shields.io/badge/interaction-Voice%20%2B%20Typed-a855f7?style=for-the-badge" alt="Voice + Typed" />
   <img src="https://img.shields.io/badge/releases-SLSA%20Immutable-10b981?style=for-the-badge" alt="SLSA Immutable Releases" />
 </p>
 
-**MachDive v3.2.6** is an open-source, **security-hardened live-video desktop vision, hybrid `SHA-256 + Ed25519` durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** (with **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live GA `models/gemini-live-1`** bidirectional audio with real `setupComplete` handshake gating) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, a verified random-nonce owner-only local IPC + HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK (sync & async), a non-production opt-in Python fallback (`--i-understand-no-security-guarantees`), live binary WebSocket video (`/ws/live` v2) & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
+**MachDive v3.2.7 ("First Baseline" — Beta)** is an open-source, **security-hardened live-video desktop vision, hybrid `SHA-256 + Ed25519` durable write-ahead strict-audit, and interactive desktop automation engine** featuring our **first experimental real-time voice layer, provider-agnostic by design** (with **OpenAI Realtime GA** WebRTC/WS and **Google Gemini Live GA `models/gemini-live-1`** bidirectional audio with real `setupComplete` handshake gating) — packaged as a native Rust binary, a **12-tool Model Context Protocol (MCP) server**, a verified random-nonce owner-only local IPC + HTTP/1.1 keep-alive (`TCP_NODELAY`) Python SDK (sync & async), a non-production opt-in Python fallback (`--i-understand-no-security-guarantees`), live binary WebSocket video (`/ws/live` v2) & voice streaming, and a **universal AI Agent Skill** (`SKILL.md`).
 
-> **Note:** `v3.2.6` closes the trust-layer audit items `H1`–`H5`, `M1`, `M2`, `L1`, and `L2`: **random-nonce verified IPC & `/session/whoami`** (`H1`), **atomic `token_epoch` invalidation** (`H2`), **mandatory `idempotency_key` with 24 h durable tombstones & `/tx/status` retry reconciliation** (`H3`), **unified `target_process` gate across all keyboard ops (`Type`/`Paste`/`Press`/`KeyDown`/`KeyUp`) with sensitive denylist & integrity check** (`H4`), **default HUD-bound per-request physical approvals (`Ctrl+Alt+Shift+Y/N`)** (`H5`), **active `VK_F24` + absolute virtual-desktop mouse low-level hook probe** (`M1`), **parallel JPEG direct-encode fallback & checked `u16` dims** (`M2`), **non-production gate on `fallback_daemon.py`** (`L1`), and **honest threat-model table, regression perf gate & benchmark provenance** (`L2`). See [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md) and [Security Model](docs/SECURITY_MODEL.md).
+> **Note:** `v3.2.7 ("First Baseline")` is a **Windows-focused Beta** (unsigned binaries verified via SHA-256 + GitHub SLSA build provenance attestation only; internal review only, no independent external audit). It hardens the remaining gaps found in `H1`–`H5` without claiming them closed — see [Changelog](CHANGELOG.md), [Protocol, Configuration, Migration & Troubleshooting](docs/PROTOCOL_AND_TROUBLESHOOTING.md), and [Security Model](docs/SECURITY_MODEL.md) for exact guarantees and remaining limits.
 
 ---
 
@@ -21,37 +21,37 @@
 
 | Platform | Status | Capture Backend | Notes |
 | :--- | :---: | :--- | :--- |
-| **Windows** | **Production** | `wgc_gpu_60fps` -> `dxgi_desktop_duplication` -> `gdi_bitblt_dib` | Lazy on-demand 60 FPS GPU pool, auto-idle stop (`0.0 MB` RAM), `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hardware hooks, checked `SendInput`, `WDA_EXCLUDEFROMCAPTURE` HUD, `OpenInputDesktop` lock gate |
+| **Windows** | **Beta** | `wgc_gpu_60fps` -> `dxgi_desktop_duplication` -> `gdi_bitblt_dib` | Lazy on-demand 60 FPS GPU pool, auto-idle stop (`0.0 MB` RAM), `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hardware hooks, checked `SendInput`, `WDA_EXCLUDEFROMCAPTURE` HUD, `OpenInputDesktop` lock gate. **Unsigned binaries** (SHA-256 + SLSA provenance attestation only); no independent external audit. |
 | **Linux** | *Experimental* | `linux_experimental_pipe` (`grim -t png -` / `import png:-`) | Non-60-FPS RAM stdout pipes; unique `0600` zero-wiped temp fallback for `scrot` |
 | **macOS** | *Experimental* | `macos_experimental_screencapture` | Non-60-FPS capture via unique `0600` zero-wiped temp files inside `~/.machdive/tmp` |
 
 ---
 
-## v3.2.6 vs v3.2.5 Paired A/B Release-Gate Benchmarks (`N = 35` + `600s` Sustained Load)
+## v3.2.7 vs v3.2.6 Paired 3-Run A/B Release-Gate Benchmarks (`3 x 200s = 600s` per side)
 
-Generated by the maintainer on a maintainer Windows host and committed to the repository (self-measured, not an independent third-party audit). CI does **not** re-run the 600s benchmark; CI verifies `code_tree_sha256` consistency, hygiene/schema/budgets, and runs a fast `--live-runner-check`. Code Tree SHA-256: `98d11996b89c0985548dff669e44adec55fff1c63c6a44cea056c8e036bfa49e` (`48` runtime files) — **42/42 checks PASS**. Full report: [`benchmarks/results/V3_2_6_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_6_BENCHMARK_REPORT.md) | Raw JSON: [`benchmarks/results/v3.2.6-release-gate-benchmark.json`](benchmarks/results/v3.2.6-release-gate-benchmark.json). *(Historical `4.19x–151.24x vs v3.2.1` speedups are archived in [`benchmarks/results/V3_2_5_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_5_BENCHMARK_REPORT.md).)*
+Generated by the maintainer on a maintainer Windows host and committed to the repository (self-measured, not an independent third-party audit). CI does **not** re-run the 600s benchmark; CI verifies `code_tree_sha256` consistency, hygiene/schema/budgets, and runs a fast `--live-runner-check`. Code Tree SHA-256: `8a95f0e75cc07668f71aee9fd5c03a2fd1b06ff6f975cd933155bf72fb58e5cd` (`48` runtime files) — **44/44 checks PASS**. Full report: [`benchmarks/results/V3_2_7_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_7_BENCHMARK_REPORT.md) | Raw JSON: [`benchmarks/results/v3.2.7-release-gate-benchmark.json`](benchmarks/results/v3.2.7-release-gate-benchmark.json). *(Historical `4.19x–151.24x vs v3.2.1` speedups are archived in [`benchmarks/results/V3_2_5_BENCHMARK_REPORT.md`](benchmarks/results/V3_2_5_BENCHMARK_REPORT.md).)*
 
 <p align="center">
   <img src="assets/benchmark-comparison.png" alt="MachDive Paired A/B Benchmark Summary" width="96%" />
 </p>
 
-| Metric | v3.2.5 p50 | v3.2.6 p50 | v3.2.6 p95 | v3.2.6 p99 | p99 Budget | % of v3.2.5 | Gate |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `A_ttfa_bridge_ms` *(local bridge only)* | 0.086 ms | **0.071 ms** | 0.160 ms | 0.244 ms | <= 5.0 ms | 82.7% | PASS |
-| `B_tool_dispatch_start_ms` | 0.042 ms | **0.041 ms** | 0.062 ms | 0.078 ms | <= 5.0 ms | 96.9% | PASS |
-| `C_tool_round_trip_ms` | 0.600 ms | **0.523 ms** | 0.668 ms | 0.732 ms | <= 50.0 ms | 87.2% | PASS |
-| `D_observe_to_decision_ms` | 4.255 ms | **4.416 ms** | 5.140 ms | 5.882 ms | <= 120.0 ms | 103.8% | PASS |
-| `E_e2e_request_to_action_ms` | 4.290 ms | **5.031 ms** | 5.934 ms | 6.874 ms | <= 150.0 ms | 117.2% | PASS |
-| `F_barge_in_stop_ms` | 0.025 ms | **0.033 ms** | 0.073 ms | 0.086 ms | <= 15.0 ms | 130.3% | PASS |
-| `G_stream_encode_ms` | 2.481 ms | **2.403 ms** | 4.013 ms | 5.197 ms | <= 30.0 ms | 96.9% | PASS |
-| `G_frame_age_ms` | 3.000 ms | **3.000 ms** | 21.000 ms | 22.000 ms | <= 80.0 ms | 100.0% | PASS |
-| `H_loop_lag_p99_ms` (tail, `600s`) | 1.032 ms | 0.138 ms (p50) | 0.592 ms | **1.052 ms** | <= 25.0 ms | 102.0% | PASS |
-| `H_observe_throughput_per_sec` *(observe-only)* | 723.486/s | **716.413/s** | — | — | >= 0.80x | 99.0% | PASS |
-| `H_real_agent_cycle_ms` *(observe->decide->act)* | 0.895 ms | **2.264 ms** | 4.334 ms | 5.878 ms | <= 150.0 ms | — | PASS |
+| Metric | v3.2.6 med (sd) | v3.2.7 med [min..max] | v3.2.7 p99 | Allowed Max | p99 Budget | Gate |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `A_ttfa_bridge_ms` *(local bridge only)* | 0.077 (0.007) ms | **0.076** [0.072..0.084] ms | 0.147 ms | <= 0.327 ms | <= 5.0 ms | PASS |
+| `B_tool_dispatch_start_ms` | 0.036 (0.005) ms | **0.041** [0.036..0.042] ms | 0.099 ms | <= 0.286 ms | <= 5.0 ms | PASS |
+| `C_tool_round_trip_ms` | 0.553 (0.014) ms | **0.544** [0.533..0.565] ms | 0.727 ms | <= 0.803 ms | <= 50.0 ms | PASS |
+| `D_observe_to_decision_ms` | 4.234 (0.144) ms | **4.164** [4.001..4.240] ms | 5.507 ms | <= 5.081 ms | <= 120.0 ms | PASS |
+| `E_e2e_request_to_action_ms` | 4.950 (0.260) ms | **4.166** [4.070..4.591] ms | 5.340 ms | <= 5.939 ms | <= 150.0 ms | PASS |
+| `F_barge_in_stop_ms` | 0.026 (0.004) ms | **0.025** [0.024..0.027] ms | 0.076 ms | <= 0.276 ms | <= 15.0 ms | PASS |
+| `G_stream_encode_ms` | 2.106 (0.005) ms | **2.152** [2.140..2.201] ms | 4.337 ms | <= 2.527 ms | <= 30.0 ms | PASS |
+| `G_frame_age_ms` | 3.000 (0.000) ms | **3.000** [3.000..3.000] ms | 21.000 ms | <= 3.600 ms | <= 80.0 ms | PASS |
+| `H_loop_lag_p99_ms` (tail, `600s`) | 1.363 ms | 0.171 (p95 0.739) ms | **1.320 ms** | — | <= 25.0 ms | PASS |
+| `H_observe_throughput_per_sec` *(observe-only)* | 684.948/s | **691.749/s** | — | >= 0.80x | — | PASS |
+| `H_real_agent_cycle_ms` *(observe->decide->act)* | 3.550 (0.019) ms | **1.228** [1.191..1.836] ms | 3.708 ms | <= min(4.259, 1.600) ms | <= 25.0 ms | PASS |
 
 > **Honest Metric Scope:** `A_ttfa_bridge_ms` measures **local bridge event-to-audio queue latency only** (excludes external LLM inference and network TTFA). `H_observe_throughput_per_sec` (4-worker observe-only) is strictly separated from `H_real_agent_cycle_ms` (dedicated closed-loop `observe(delta_patch) -> decide -> act([hud_clear])` process).
 
-- **Sustained `600s` reliability & resources:** `streamed_fps` `58.20 -> 58.22 FPS` (60 Hz display/WGC VSync ceiling); `real_agent_cycles` `3,989 -> 3,988`; `dropped_frames` `4 -> 0`; `errors` `0 -> 0`; `peak_audio_queue_depth` `512`; `peak_rss_mb` `547.3 -> 553.7 MB` (budget `<= 768.0 MB`); CPU (single-core equiv) `122.4% -> 128.8%`.
+- **Sustained `600s` aggregate reliability & resources (`3 x 200s` per side):** `streamed_fps` `58.28 -> 58.28 FPS` (60 Hz display/WGC VSync ceiling); `real_agent_cycles` `3,989 -> 3,990`; `dropped_frames` `1 -> 1`; `errors` `0 -> 0`; `peak_audio_queue_depth` `512`; `peak_rss_mb` `551.5 -> 559.4 MB` (budget `<= 768.0 MB`); CPU (single-core equiv) `134.3% -> 135.5%`.
 
 *(Single-version `N = 5` diagnostic breakdown from `benchmarks/bench_suite.py` remains archived in [`benchmarks/results/V3_BENCHMARK_REPORT.md`](benchmarks/results/V3_BENCHMARK_REPORT.md) and [`benchmarks/results/windows-live-benchmark.json`](benchmarks/results/windows-live-benchmark.json).)*
 
@@ -60,8 +60,19 @@ Generated by the maintainer on a maintainer Windows host and committed to the re
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.6 Architecture" width="96%" />
+  <img src="assets/architecture-diagram.png" alt="MachDive v3.2.7 Architecture" width="96%" />
 </p>
+
+## What Changed in v3.2.7 ("First Baseline" — Beta)
+- **Canonical Approval Fingerprint (`H5`):** Versioned `machdive/approval/v2` encoding binds steps, effective `target_process`, `target_app`, and flags (`verify_change`, `allow_destructive`); HUD summary hash uses the same canonical data; mismatch is denied and dual-hash audited.
+- **Terminal `Revoked` State Machine (`H2`):** `Active` / `Rotating` / `Revoked` state machine under `session_transition_mutex`, conditional `rollback`, and in-lock rotate re-authentication.
+- **Durable Non-Strict In-Flight Markers & Required MCP Keys (`H3`):** Synchronous fsynced `Executing` markers convert to `409 outcome_unknown` across restarts until Admin `POST /audit/reconcile`; fixed `confirmed_outcome` validation in non-strict reconcile; required `idempotency_key` on mutating MCP tools; CLI never falls back locally after send.
+- **Server Identity & PID-Reuse Protection (`H1`):** `daemon_start_time` in `session.json` and `GET /session/whoami`, verified before sending credentials in both Python and Rust CLI.
+- **Held Keys, Pointer Gate & Clipboard Restore (`H4`):** Unconditional `release_all_held()` in `BatchActiveGuard::drop`, `verify_pointer_target` (`WindowFromPoint` + `GetAncestor`), and RAII `ClipboardRestoreGuard` in `Paste`.
+- **Single Approval Registration Site (Item 6):** `ApprovalStore::request*` restricted to `#[cfg(test)]`; sole public `register_hud_bound_request` with source-guard test.
+- **Atomic Owner-Only Key Creation & Audit Key Lifecycle (Items 9, 10):** `CreateFileW` (`CREATE_NEW` + protected SDDL) / `O_CREAT|O_EXCL 0600`, `--audit-ephemeral-key`, signed `KeyAnnounce` entries, countersigned rotation, and live 2-restart `verify-audit` verification.
+- **Residual Race Bounds & Real Agent Cycle Recovery (Items 11, 12):** `32 KiB` TCP send buffer + 1 queued chunk on `/ws/live`, `WH_KEYBOARD_LL` mismatch guard with `PinnedInputTarget { hwnd, pid, start_time }`, persistent write-behind idempotency writer (mutex dropped across `sync_data()`), recovering `H_real_agent_cycle_ms` to **`1.228 ms`** (vs `3.550 ms` paired `v3.2.6`).
+- **Beta Positioning & 3-Run Variance Perf Gate (Items 7, 13):** `4 - Beta` / `Windows | Beta`, unsigned SHA-256 + SLSA provenance honesty, no `"opt-in"` physical approval contradiction, and `>= 3` independent paired runs. *Internal review only; no independent external audit.*
 
 ## What Changed in v3.2.6
 - **Nonce IPC & Server Identity (`H1`):** Random 128-bit nonce pipe/socket names in owner-only `session.json` (`daemon_pid`, `daemon_exe`), `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, server PID/SID/exe verification (Unix `SO_PEERCRED`), and unauthenticated TCP `GET /session/whoami`.
@@ -74,7 +85,7 @@ Generated by the maintainer on a maintainer Windows host and committed to the re
 ## What Changed in v3.2.5 ("Sentinel Velocity")
 - **Target-Window Gate for `Type`/`Paste` (P0):** `verify_text_injection_target()` validates the live foreground HWND against privacy rules, optional `target_app`/`target_process`, and pinned batch focus before injection, every 16-char `Type` chunk, and `Paste` `Ctrl+V`/`Enter`.
 - **Hybrid `SHA-256 + Ed25519` Security Layer (P1):** Added `machdive_core::crypto` (`ed25519-dalek` v3 / `curve25519-dalek` 5.1.1, patching `RUSTSEC-2026-0620`, with `getrandom` 0.4 OS CSPRNG), optional asymmetric `--approval-pubkey` enforcement, SHA-256 hash-chained & Ed25519-signed `--strict-audit` WAL records (`prev_hash`, `record_hash`, `sig_ed25519`), and `keygen`, `sign-file`, `verify-sig`, `verify-audit`, and `approve --signing-key` CLI commands.
-- **Physical Human Approval Hotkeys (P1):** Non-injected `Ctrl+Alt+Shift+Y` (single-use 15s attestation) / `Ctrl+Alt+Shift+N` (deny) latches in `hooks.rs`, with opt-in `--require-physical-approval` returning HTTP `428 Precondition Required` without physical confirmation.
+- **Physical Human Approval Hotkeys (P1):** Non-injected `Ctrl+Alt+Shift+Y` (single-use 15s attestation) / `Ctrl+Alt+Shift+N` (deny) latches in `hooks.rs`; enabled by default under `DefaultSensitive` policy in v3.2.6+ (returning HTTP `428 Precondition Required` without physical confirmation; `--no-physical-approval` for dev/CI only).
 - **Bridge URL Validation & Removed Silent `TypeError` Retries (P1):** `validate_bridge_ws_url()` enforces strict `wss://`, host allowlists, and rejects `?key=`/`token=` query params (even on loopback). Removed silent `except TypeError:` retries in both sync and async bridge paths using explicit `_supports_idempotency_kwargs()` inspection.
 - **Hook Liveness Heartbeat (P1):** Added `SetTimer(500 ms)` + `WM_APP_HEARTBEAT` pump pings; Thread 4 marks hooks degraded and triggers bounded reinstall if heartbeat age exceeds `3,000 ms`.
 - **Handler-Level Session Atomicity (P1):** Transactional persist/rollback verifies `Disk == Memory` consistency across all 7 `SessionFaultMode` variants plus `FailFinalizeSync` in `handle_session_refresh` and `handle_session_rotate`, surfacing `session_persistence_degraded`.
@@ -137,18 +148,18 @@ Generated by the maintainer on a maintainer Windows host and committed to the re
 
 ## Security Posture & Release Integrity Summary
 
-| Layer | Status in `v3.2.5` |
+| Layer | Status in `v3.2.7` ("First Baseline" — Beta) |
 | :--- | :--- |
 | **Target-Window Gate (P0)** | `Type` and `Paste` verify foreground HWND against privacy rules, `target_app`/`target_process`, and pinned batch focus before every 16-char chunk, `Ctrl+V`, and `Enter`. |
 | **Hybrid `SHA-256 + Ed25519`** | Optional asymmetric `--approval-pubkey` approval verification, SHA-256 hash-chained & Ed25519-signed strict-audit WAL (`verify-audit`), and `keygen`/`sign-file`/`verify-sig` CLI tools. |
-| **Physical Approval & Hook Heartbeat** | Non-injected `Ctrl+Alt+Shift+Y/N` latches (`--require-physical-approval` -> `428`), `SetTimer`/`WM_APP_HEARTBEAT` hook liveness watchdog (`>3,000 ms` degraded/reinstall). |
+| **Physical Approval & Hook Heartbeat** | Non-injected `Ctrl+Alt+Shift+Y/N` latches enabled by default (`DefaultSensitive` policy; `--no-physical-approval` dev opt-out), `SetTimer`/`WM_APP_HEARTBEAT` hook liveness watchdog (`>3,000 ms` degraded/reinstall), and active `VK_F24` + mouse hook probe. |
 | **Native Win32 ACLs & Admin Isolation** | Zero `icacls`/`whoami` subprocess spawns (pure Win32 Security APIs). `admin_token` is never stored in `~/.machdive/session.json`; handler-level persist/rollback guarantees Disk == Memory consistency. |
 | **Durable WAL Strict Audit** | Two-phase `INTENT -> COMMITTED|FAILED` with `sync_data()`, owner-only ACL re-verification, hash chain + Ed25519 signatures, crash recovery (`unresolved_audit_transactions`), and defensive bypass for `pause`/`deny`/`revoke`/`stop`. |
 | **Untruncated Human Approvals** | `type`/`paste` previews preserve 100% of `text` with `text_len`, `text_bytes`, `text_sha256`, and `truncated: false`. Truncated previews are rejected (`422`); Cockpit disables approve until long payloads are expanded. |
 | **Fail-Closed Privacy & Mixed-DPI** | `EnumWindows` errors or stale masks (`> 250 ms`) zeroize/suppress frames (`HTTP 503`). Single-flight `window_refresh_lock` + above-normal `machdive-wincache` prevents starvation under 8-core load. |
 | **Experimental Voice Layer** | First experimental real-time voice layer, provider-agnostic by design. Strict `wss://` bridge URL allowlist, Gemini GA `models/gemini-live-1` (`setupComplete` handshake), zero silent `TypeError` retries, and instant barge-in emergency pause. |
 | **Fallback Honesty** | `fallback_daemon.py` is `experimental_restricted_fallback` (no native hooks, rejects `--strict-audit`, `HTTP 501` for unsupported ops). `MachDiveClient` refuses silent downgrade by default. |
-| **Release Integrity & Signing** | `SHA256SUMS.txt`, `PROVENANCE.json`, SLSA `actions/attest-build-provenance@v2`, no-`--clobber` release workflow, and **GitHub Immutable Releases** enabled. *(Developer GPG commit/tag signing and Windows Authenticode EV signing not yet implemented.)* |
+| **Release Integrity & Signing** | `SHA256SUMS.txt`, `PROVENANCE.json`, SLSA `actions/attest-build-provenance@v2`, no-`--clobber` release workflow, and **GitHub Immutable Releases** enabled. **Unsigned binaries:** no Ed25519 CI release signing key, developer GPG commit/tag signing, or Windows Authenticode EV signing yet. Internal review only; no independent external audit. |
 
 ---
 

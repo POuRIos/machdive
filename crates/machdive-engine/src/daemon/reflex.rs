@@ -240,9 +240,9 @@ pub async fn reflex_internal(
             settle_after: false,
             settle_quiet_ms: 60,
             return_observation: false,
-            idempotency_key: None,
-            target_process: None,
-            target_app: None,
+            idempotency_key: req.idempotency_key,
+            target_process: req.target_process,
+            target_app: req.target_app,
         },
         role,
     )

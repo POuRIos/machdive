@@ -766,18 +766,102 @@ print(json.dumps({
         _stop_daemon(proc, port, adm_tok)
 
 
+def _aggregate_runs(label: str, trials: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates N independent runs into median/min/max/stdev summaries and totals."""
+    if not trials:
+        raise ValueError("Cannot aggregate zero runs")
+    first = trials[0]
+    metric_keys = list(first["metrics"].keys())
+    run_summary: Dict[str, Any] = {}
+    agg_metrics: Dict[str, Any] = {}
+
+    for k in metric_keys:
+        p50_vals = [float(t["metrics"][k]["p50"]) for t in trials]
+        p95_vals = [float(t["metrics"][k]["p95"]) for t in trials]
+        p99_vals = [float(t["metrics"][k]["p99"]) for t in trials]
+        mean_vals = [float(t["metrics"][k]["mean"]) for t in trials]
+        stdev_vals = [float(t["metrics"][k]["stdev"]) for t in trials]
+        min_vals = [float(t["metrics"][k]["min"]) for t in trials]
+        max_vals = [float(t["metrics"][k]["max"]) for t in trials]
+        n_total = sum(int(t["metrics"][k]["n"]) for t in trials)
+        run_summary[k] = {
+            "values": [round(v, 4) for v in p50_vals],
+            "median": round(statistics.median(p50_vals), 4),
+            "min": round(min(p50_vals), 4),
+            "max": round(max(p50_vals), 4),
+            "stdev": round(statistics.stdev(p50_vals), 4) if len(p50_vals) > 1 else 0.0,
+            "p99_values": [round(v, 4) for v in p99_vals],
+            "p99_median": round(statistics.median(p99_vals), 4),
+            "p99_max": round(max(p99_vals), 4),
+        }
+        agg_metrics[k] = {
+            "n": n_total,
+            "mean": round(statistics.mean(mean_vals), 4),
+            "stdev": round(statistics.median(stdev_vals), 4),
+            "min": round(min(min_vals), 4),
+            "max": round(max(max_vals), 4),
+            "p50": round(statistics.median(p50_vals), 4),
+            "p95": round(statistics.median(p95_vals), 4),
+            "p99": round(statistics.median(p99_vals), 4),
+        }
+
+    sust_list = [t["sustained"] for t in trials]
+    winmm_cold = next((s.get("winmm_cold_flush_ms") for s in sust_list if s.get("winmm_cold_flush_ms") is not None), None)
+    agg_sustained = {
+        "duration_s": round(sum(float(s.get("duration_s", 0.0)) for s in sust_list), 2),
+        "streamed_frames": sum(int(s.get("streamed_frames", 0)) for s in sust_list),
+        "streamed_fps": round(statistics.median(float(s.get("streamed_fps", 0.0)) for s in sust_list), 2),
+        "avg_frame_bytes": int(round(statistics.median(int(s.get("avg_frame_bytes", 0)) for s in sust_list))),
+        "dropped_frames": sum(int(s.get("dropped_frames", 0)) for s in sust_list),
+        "agent_cycles": sum(int(s.get("agent_cycles", 0)) for s in sust_list),
+        "agent_cycles_per_sec": round(statistics.median(float(s.get("agent_cycles_per_sec", 0.0)) for s in sust_list), 3),
+        "observe_ops": sum(int(s.get("observe_ops", s.get("agent_cycles", 0))) for s in sust_list),
+        "observe_throughput_per_sec": round(
+            statistics.median(float(s.get("observe_throughput_per_sec", s.get("agent_cycles_per_sec", 0.0))) for s in sust_list),
+            3,
+        ),
+        "real_agent_cycles": sum(int(s.get("real_agent_cycles", 0)) for s in sust_list),
+        "real_agent_cycles_per_sec": round(
+            statistics.median(float(s.get("real_agent_cycles_per_sec", 0.0)) for s in sust_list), 3
+        ),
+        "errors": sum(int(s.get("errors", 0)) for s in sust_list),
+        "peak_audio_queue_depth": max(int(s.get("peak_audio_queue_depth", 0)) for s in sust_list),
+        "winmm_cold_flush_ms": winmm_cold,
+        "winmm_hardware_flush_ms": sust_list[0].get("winmm_hardware_flush_ms", []),
+        "rss_before_mb": sust_list[0].get("rss_before_mb", 0.0),
+        "rss_after_mb": sust_list[-1].get("rss_after_mb", 0.0),
+        "peak_rss_mb": max(float(s.get("peak_rss_mb", s.get("rss_after_mb", 0.0))) for s in sust_list),
+        "cpu_pct_single_core_equiv": round(
+            statistics.median(float(s.get("cpu_pct_single_core_equiv", 0.0)) for s in sust_list), 2
+        ),
+    }
+
+    return {
+        "label": label,
+        "version": first["version"],
+        "screen": first["screen"],
+        "capture_backend": first["capture_backend"],
+        "native_capture": first["native_capture"],
+        "runs": trials,
+        "run_summary": run_summary,
+        "metrics": agg_metrics,
+        "sustained": agg_sustained,
+    }
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     scripts_dir = repo_root / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    from verify_perf_gate import evaluate_perf_gate
+    from verify_perf_gate import evaluate_perf_gate, read_cargo_version
 
     ap = argparse.ArgumentParser(description="MachDive Paired A/B Release Gate Benchmark")
     ap.add_argument("--baseline-bin", required=True, type=Path)
     ap.add_argument("--baseline-repo", required=True, type=Path)
     ap.add_argument("--candidate-bin", required=True, type=Path)
     ap.add_argument("--candidate-repo", required=True, type=Path)
+    ap.add_argument("--runs", type=int, default=None, help="Independent paired runs (default: 3 for >=3.2.7, else 1)")
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--samples", type=int, default=35)
     ap.add_argument("--sustained-seconds", type=int, default=600)
@@ -787,20 +871,54 @@ def main() -> int:
     ap.add_argument("--no-enforce-gate", dest="enforce_gate", action="store_false")
     args = ap.parse_args()
 
+    try:
+        cand_cargo_ver = read_cargo_version(args.candidate_repo.resolve())
+        cand_cargo_tuple = tuple(int(p) for p in cand_cargo_ver.split(".")[:3])
+    except Exception:
+        cand_cargo_tuple = (0, 0, 0)
+    runs = args.runs if args.runs is not None else (3 if cand_cargo_tuple >= (3, 2, 7) else 1)
+    if runs < 1:
+        ap.error("--runs must be >= 1")
+
     manifest = collect_manifest(
         args.samples,
         args.warmup,
-        args.sustained_seconds,
+        runs * args.sustained_seconds,
         args.baseline_bin.resolve(),
         args.candidate_bin.resolve(),
         args.candidate_repo.resolve(),
     )
-    base = _run_suite_for_target(
-        "baseline", args.baseline_bin, args.baseline_repo, 17461, args.warmup, args.samples, args.sustained_seconds
-    )
-    cand = _run_suite_for_target(
-        "candidate", args.candidate_bin, args.candidate_repo, 17462, args.warmup, args.samples, args.sustained_seconds
-    )
+    manifest["independent_runs"] = runs
+    manifest["sustained_seconds_per_run"] = args.sustained_seconds
+
+    base_trials: List[Dict[str, Any]] = []
+    cand_trials: List[Dict[str, Any]] = []
+    for run_idx in range(runs):
+        base_trials.append(
+            _run_suite_for_target(
+                f"baseline_run_{run_idx + 1}",
+                args.baseline_bin,
+                args.baseline_repo,
+                17461 + 2 * run_idx,
+                args.warmup,
+                args.samples,
+                args.sustained_seconds,
+            )
+        )
+        cand_trials.append(
+            _run_suite_for_target(
+                f"candidate_run_{run_idx + 1}",
+                args.candidate_bin,
+                args.candidate_repo,
+                17462 + 2 * run_idx,
+                args.warmup,
+                args.samples,
+                args.sustained_seconds,
+            )
+        )
+
+    base = _aggregate_runs("baseline", base_trials)
+    cand = _aggregate_runs("candidate", cand_trials)
     base_ver = str(base["version"])
     cand_ver = str(cand["version"])
     base["label"] = f"v{base_ver}_baseline"
@@ -823,6 +941,7 @@ def main() -> int:
     ]
     cand_ver_tuple = tuple(int(p) for p in cand_ver.split(".")[:3]) if cand_ver else (0, 0, 0)
     is_v326_plus = cand_ver_tuple >= (3, 2, 6)
+    is_v327_plus = cand_ver_tuple >= (3, 2, 7)
     abs_p99_budgets = {
         "A_ttfa_bridge_ms": 5.0,
         "B_tool_dispatch_start_ms": 5.0,
@@ -832,26 +951,37 @@ def main() -> int:
         "F_barge_in_stop_ms": 15.0,
         "G_stream_encode_ms": 30.0,
         "G_frame_age_ms": 80.0,
-        "H_real_agent_cycle_ms": 150.0,
+        "H_real_agent_cycle_ms": 25.0 if is_v327_plus else 150.0,
         "H_loop_lag_ms": 25.0,
     }
 
     for k in required_latency_keys:
-        b_p50 = float(base["metrics"][k]["p50"])
-        c_p50 = float(cand["metrics"][k]["p50"])
+        b_rs = base["run_summary"][k]
+        c_rs = cand["run_summary"][k]
+        b_p50 = float(b_rs["median"])
+        b_sd = float(b_rs["stdev"])
+        c_p50 = float(c_rs["median"])
         b_p99 = float(base["metrics"][k]["p99"])
         c_p99 = float(cand["metrics"][k]["p99"])
         speedup = round(b_p50 / c_p50, 2) if c_p50 > 0 else 0.0
         p99_speedup = round(b_p99 / c_p99, 2) if c_p99 > 0 else 0.0
-        reg_limit = max(b_p50 * 1.30, b_p50 + 2.0)
+        if is_v327_plus:
+            reg_limit = b_p50 + max(3.0 * b_sd, b_p50 * 0.20, 0.25)
+        else:
+            reg_limit = max(b_p50 * 1.30, b_p50 + 2.0)
         p99_limit = abs_p99_budgets[k]
         comparison[k] = {
             "baseline_p50_ms": b_p50,
+            "baseline_stdev_ms": b_sd,
             "baseline_p95_ms": base["metrics"][k]["p95"],
             "baseline_p99_ms": b_p99,
             "candidate_p50_ms": c_p50,
+            "candidate_min_ms": c_rs["min"],
+            "candidate_max_ms": c_rs["max"],
+            "candidate_stdev_ms": c_rs["stdev"],
             "candidate_p95_ms": cand["metrics"][k]["p95"],
             "candidate_p99_ms": c_p99,
+            "allowed_max_p50_ms": round(reg_limit, 4),
             "speedup_x": speedup,
             "p99_speedup_x": p99_speedup,
             "pct_of_baseline": round((c_p50 / b_p50) * 100.0, 2) if b_p50 > 0 else 0.0,
@@ -883,9 +1013,17 @@ def main() -> int:
     b_cyc = float(base["sustained"].get("observe_throughput_per_sec", base["sustained"]["agent_cycles_per_sec"]))
     c_cyc = float(cand["sustained"].get("observe_throughput_per_sec", cand["sustained"]["agent_cycles_per_sec"]))
     cyc_ratio = round(c_cyc / b_cyc, 2) if b_cyc > 0 else 0.0
-    b_real_ms = float(base["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0))
-    c_real_ms = float(cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0))
+    b_real_rs = base["run_summary"].get("H_real_agent_cycle_ms", {})
+    c_real_rs = cand["run_summary"].get("H_real_agent_cycle_ms", {})
+    b_real_ms = float(b_real_rs.get("median", base["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0)))
+    b_real_sd = float(b_real_rs.get("stdev", 0.0))
+    c_real_ms = float(c_real_rs.get("median", cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p50", 0.0)))
     c_real_p99 = float(cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p99", 0.0))
+    real_limit = (
+        b_real_ms + max(3.0 * b_real_sd, b_real_ms * 0.20, 0.25)
+        if is_v327_plus
+        else max(b_real_ms * 1.30, b_real_ms + 2.0)
+    )
     real_speedup = round(b_real_ms / c_real_ms, 2) if c_real_ms > 0 else 0.0
     comparison["G_streamed_fps"] = {
         "baseline": b_fps,
@@ -901,15 +1039,22 @@ def main() -> int:
     }
     comparison["H_real_agent_cycle_ms"] = {
         "baseline_p50_ms": b_real_ms,
+        "baseline_stdev_ms": b_real_sd,
         "candidate_p50_ms": c_real_ms,
+        "candidate_min_ms": c_real_rs.get("min", c_real_ms),
+        "candidate_max_ms": c_real_rs.get("max", c_real_ms),
+        "candidate_stdev_ms": c_real_rs.get("stdev", 0.0),
         "candidate_p95_ms": cand["metrics"].get("H_real_agent_cycle_ms", {}).get("p95", 0.0),
         "candidate_p99_ms": c_real_p99,
+        "allowed_max_p50_ms": round(real_limit, 4),
+        "ceiling_p50_ms": 1.60 if is_v327_plus else None,
         "speedup_x": real_speedup,
         "meets_4x_gate": real_speedup >= 4.0,
         "meets_regression_gate": (
             b_real_ms > 0
             and c_real_ms > 0
-            and c_real_ms <= max(b_real_ms * 1.30, b_real_ms + 2.0)
+            and c_real_ms <= real_limit
+            and (not is_v327_plus or c_real_ms <= 1.60)
             and c_real_p99 <= abs_p99_budgets["H_real_agent_cycle_ms"]
         ),
     }
@@ -929,15 +1074,43 @@ def main() -> int:
         f"# MachDive v{cand_ver} vs v{base_ver} Paired A/B Benchmark Report",
         "",
         f"- **OS / Arch / CPUs:** `{manifest['os_family']}` / `{manifest['arch']}` / `{manifest['logical_cpus']}` logical CPUs",
-        f"- **Python:** `{manifest['python_version']}` | **Warm-up:** `{args.warmup}` | **Samples:** `{args.samples}` | **Sustained run:** `{args.sustained_seconds}s`",
+        f"- **Python:** `{manifest['python_version']}` | **Warm-up:** `{args.warmup}` | **Samples/run:** `{args.samples}` | **Independent runs:** `{runs} x {args.sustained_seconds}s = {runs * args.sustained_seconds}s` aggregate per side",
         f"- **Resolution:** `{cand['screen'][0]}x{cand['screen'][1]}` | **Backend:** `{cand['capture_backend']}`",
         f"- **Code Tree SHA-256:** `{manifest['code_tree_sha256']}` (`{manifest['code_tree_file_count']}` runtime files)",
         f"- **Candidate Binary SHA-256:** `{manifest['candidate_binary_sha256']}`",
         f"- **Baseline Binary SHA-256:** `{manifest['baseline_binary_sha256']}`",
-        "- **Security/Privacy:** All RBAC, ingress redaction, hardware hooks, host/origin guard, and schema validation enabled on BOTH runs.",
+        "- **Security/Privacy:** All RBAC, ingress redaction, hardware hooks, host/origin guard, and schema validation enabled on ALL runs.",
         "",
     ]
-    if is_v326_plus:
+    if is_v327_plus:
+        md_lines.extend([
+            f"## Release-Gate Metrics (Variance-Derived Regression vs v{base_ver} + Absolute p99/Ceiling/Error/Memory Budgets)",
+            "",
+            f"| Metric | v{base_ver} med (sd) | v{cand_ver} med [min..max] | v{cand_ver} p99 | Allowed Max | p99 Budget | Gate |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for k in required_latency_keys:
+            c = comparison[k]
+            label = f"`{k}` *(local bridge only)*" if k == "A_ttfa_bridge_ms" else f"`{k}`"
+            gate = "PASS" if c["meets_regression_gate"] else "FAIL"
+            md_lines.append(
+                f"| {label} | {c['baseline_p50_ms']:.3f} ({c['baseline_stdev_ms']:.3f}) ms | "
+                f"{c['candidate_p50_ms']:.3f} [{c['candidate_min_ms']:.3f}..{c['candidate_max_ms']:.3f}] ms | "
+                f"{c['candidate_p99_ms']:.3f} ms | <= {c['allowed_max_p50_ms']:.3f} ms | <= {abs_p99_budgets[k]:.1f} ms | {gate} |"
+            )
+        md_lines.append(
+            f"| `H_loop_lag_p99_ms` (tail) | {b_lag['p99']:.3f} ms | "
+            f"{c_lag['p50']:.3f} (p95 {c_lag['p95']:.3f}) ms | {c_lag['p99']:.3f} ms | - | "
+            f"<= {abs_p99_budgets['H_loop_lag_ms']:.1f} ms | {'PASS' if comparison['H_loop_lag_ms']['meets_regression_gate'] else 'FAIL'} |"
+        )
+        rc = comparison["H_real_agent_cycle_ms"]
+        md_lines.extend([
+            f"| `H_observe_throughput_per_sec` (observe-only) | {b_cyc:.3f}/s | {c_cyc:.3f}/s | - | >= 0.80x | - | {'PASS' if comparison['H_observe_throughput_per_sec']['meets_regression_gate'] else 'FAIL'} |",
+            f"| `H_real_agent_cycle_ms` (observe->decide->act) | {rc['baseline_p50_ms']:.3f} ({rc['baseline_stdev_ms']:.3f}) ms | {rc['candidate_p50_ms']:.3f} [{rc['candidate_min_ms']:.3f}..{rc['candidate_max_ms']:.3f}] ms | {rc['candidate_p99_ms']:.3f} ms | <= min({rc['allowed_max_p50_ms']:.3f}, 1.600) ms | <= {abs_p99_budgets['H_real_agent_cycle_ms']:.1f} ms | {'PASS' if rc['meets_regression_gate'] else 'FAIL'} |",
+            "",
+            "> Regression bound per metric: `median(v3.2.6) + max(3 * stdev, 0.20 * median, 0.25 ms)`. `H_real_agent_cycle_ms` additionally enforces an absolute `p50 <= 1.60 ms` and `p99 <= 25.0 ms` ceiling.",
+        ])
+    elif is_v326_plus:
         md_lines.extend([
             f"## Release-Gate Metrics (Regression vs v{base_ver} + Absolute p99/Error/Memory Budgets)",
             "",

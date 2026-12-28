@@ -40,6 +40,12 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify, Semaphore};
 pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 pub const STALE_FRAME_MS: u64 = 250;
 pub const MAX_PRIVACY_MASK_AGE_MS: u64 = 250;
+/// Item 11a: Bounded loopback TCP send buffer to shrink the window of frames already handed to the OS
+/// kernel socket buffer when a privacy policy transition fires.
+pub const STREAM_SOCKET_SNDBUF_BYTES: u32 = 32 * 1024;
+/// Item 11a: Maximum number of queued chunks allowed per privacy-gated stream writer.
+#[allow(dead_code)]
+pub const MAX_QUEUED_STREAM_CHUNKS: usize = 1;
 
 #[derive(Deserialize, Default)]
 pub struct StreamQuery {
@@ -135,6 +141,8 @@ pub struct DaemonConfig {
     pub require_physical_approval: bool,
     pub no_physical_approval: bool,
     pub audit_signing_key_path: Option<PathBuf>,
+    pub audit_prev_signing_key_path: Option<PathBuf>,
+    pub audit_ephemeral_key: bool,
     pub allow_no_ipc: bool,
     pub allow_untargeted_input: bool,
     pub allow_terminal_input: bool,
@@ -165,12 +173,17 @@ impl Default for DaemonConfig {
             require_physical_approval: false,
             no_physical_approval: false,
             audit_signing_key_path: None,
+            audit_prev_signing_key_path: None,
+            audit_ephemeral_key: false,
             allow_no_ipc: false,
             allow_untargeted_input: false,
             allow_terminal_input: false,
         }
     }
 }
+
+#[cfg(test)]
+pub type RotatePostCommitHook = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 pub struct AppState {
     pub started_at: Instant,
@@ -183,6 +196,10 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     pub strict_audit: bool,
     pub strict_tx_mutex: Arc<AsyncMutex<()>>,
+    /// Total-order serializer for session rotate, refresh, revoke, and conditional rollback (H2).
+    pub session_transition_mutex: Arc<AsyncMutex<()>>,
+    #[cfg(test)]
+    pub rotate_post_commit_hook: RotatePostCommitHook,
     pub conversation: Arc<ConversationStore>,
     pub voice_tx: broadcast::Sender<serde_json::Value>,
     pub ws_voice_subscribers: Arc<AtomicUsize>,
@@ -344,18 +361,33 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     safety.set_allow_terminal_input(cfg.allow_terminal_input);
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
-    let audit_signing_key = match cfg.audit_signing_key_path.as_ref() {
-        Some(kp_path) => Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
-            kp_path,
-        )?),
-        None => None,
-    };
     let audit = if cfg.strict_audit {
         let path = cfg
             .audit_log_path
             .clone()
             .ok_or_else(|| "--strict-audit requires --audit-log <path>".to_string())?;
-        Arc::new(AuditLog::new_strict_with_key(512, path, audit_signing_key)?)
+        let key_cfg = match (cfg.audit_signing_key_path.as_ref(), cfg.audit_ephemeral_key) {
+            (Some(kp_path), _) => {
+                let key = machdive_core::crypto::Ed25519Keypair::from_seed_file(kp_path)?;
+                let previous_key = match cfg.audit_prev_signing_key_path.as_ref() {
+                    Some(prev_path) => Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
+                        prev_path,
+                    )?),
+                    None => None,
+                };
+                machdive_core::audit::AuditSigningKeyConfig::Persistent { key, previous_key }
+            }
+            (None, true) => machdive_core::audit::AuditSigningKeyConfig::Ephemeral(
+                machdive_core::crypto::Ed25519Keypair::generate(),
+            ),
+            (None, false) => {
+                return Err(
+                    "--strict-audit requires either --audit-signing-key <seed-key-file> or --audit-ephemeral-key"
+                        .to_string(),
+                );
+            }
+        };
+        Arc::new(AuditLog::new_strict_with_config(512, path, key_cfg)?)
     } else {
         Arc::new(AuditLog::new(512, cfg.audit_log_path.clone()))
     };
@@ -455,9 +487,20 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         max_session_secs,
     ));
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))
-        .await
+    let bind_addr: std::net::SocketAddr = ([127, 0, 0, 1], cfg.port).into();
+    let sock =
+        tokio::net::TcpSocket::new_v4().map_err(|e| format!("create tcp socket failed: {e}"))?;
+    let _ = sock.set_reuseaddr(true);
+    if let Err(e) = sock.set_send_buffer_size(STREAM_SOCKET_SNDBUF_BYTES) {
+        eprintln!(
+            "[machdive] warning: set_send_buffer_size({STREAM_SOCKET_SNDBUF_BYTES}) failed: {e}"
+        );
+    }
+    sock.bind(bind_addr)
         .map_err(|e| format!("bind 127.0.0.1:{} failed: {e}", cfg.port))?;
+    let listener = sock
+        .listen(128)
+        .map_err(|e| format!("listen 127.0.0.1:{} failed: {e}", cfg.port))?;
     let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let now_s = session::now_epoch_secs();
@@ -466,6 +509,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let session_info = session::SessionInfo {
         pid: std::process::id(),
         daemon_pid: std::process::id(),
+        daemon_start_time: session::current_process_start_time(),
         daemon_exe: session::current_daemon_exe(),
         port: actual_port,
         session_id,
@@ -499,6 +543,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         audit,
         strict_audit: cfg.strict_audit,
         strict_tx_mutex: Arc::new(AsyncMutex::new(())),
+        session_transition_mutex: Arc::new(AsyncMutex::new(())),
+        #[cfg(test)]
+        rotate_post_commit_hook: Arc::new(RwLock::new(None)),
         conversation: Arc::new(ConversationStore::new()),
         voice_tx,
         ws_voice_subscribers: Arc::new(AtomicUsize::new(0)),

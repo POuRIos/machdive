@@ -3,7 +3,7 @@ use machdive_core::protocol::{DisplayInfo, Rect, UiElement, WindowInfo};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::process::Command;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -20,10 +20,10 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, GWL_STYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
-    WS_MINIMIZE,
+    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, GWL_STYLE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_MINIMIZE,
 };
 
 /// Win32 Window + UI Automation backend.
@@ -198,6 +198,62 @@ impl A11yBackend for WindowsA11y {
                 .map_err(|e| format!("EnumWindows failed: {e}"))?;
         }
         Ok(ctx.out)
+    }
+
+    fn window_at_point(&self, x: i32, y: i32) -> Result<Option<WindowInfo>, String> {
+        // SAFETY: WindowFromPoint and GetAncestor take value arguments and safely handle null HWNDs.
+        unsafe {
+            let pt = POINT { x, y };
+            let child = WindowFromPoint(pt);
+            if child.is_invalid() {
+                return Ok(None);
+            }
+            let root = GetAncestor(child, GA_ROOT);
+            let hwnd = if root.is_invalid() { child } else { root };
+            if !IsWindowVisible(hwnd).as_bool() {
+                return Ok(None);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let proc_name = query_process_name(pid);
+            let len = GetWindowTextLengthW(hwnd);
+            let title = if len > 0 {
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                if copied > 0 {
+                    String::from_utf16_lossy(&buf[..copied as usize])
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let mut rect = RECT::default();
+            let got_dwm = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut std::ffi::c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !got_dwm {
+                let _ = GetWindowRect(hwnd, &mut rect);
+            }
+            let w = (rect.right - rect.left).max(0) as u32;
+            let h = (rect.bottom - rect.top).max(0) as u32;
+            let fg = GetForegroundWindow().0 as isize;
+            let is_minimized = IsIconic(hwnd).as_bool()
+                || ((GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_MINIMIZE.0) != 0;
+            Ok(Some(WindowInfo {
+                id: hwnd.0 as u64,
+                title,
+                process_name: proc_name,
+                pid,
+                bounds: Rect::new(rect.left, rect.top, w, h),
+                is_foreground: hwnd.0 as isize == fg,
+                is_minimized,
+            }))
+        }
     }
 
     fn is_process_elevated_above_self(&self, pid: u32) -> Result<bool, String> {

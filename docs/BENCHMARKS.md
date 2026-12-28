@@ -1,53 +1,56 @@
-# MachDive v3.2.6 Benchmarks
+# MachDive v3.2.7 Benchmarks
 
 Self-measured, device-agnostic benchmark suites. All measurements are **not** independent third-party audits.
 
-## 1. Paired A/B Release-Gate Harness (`benchmarks/bench_v322_gate.py`)
+## 1. Paired 3-Run A/B Release-Gate Harness (`benchmarks/bench_v322_gate.py`)
 
 Mechanically verified by [`scripts/verify_perf_gate.py`](../scripts/verify_perf_gate.py) in CI, `MachDive Release`, and `scripts/build_release.ps1`:
 - Binds evidence cryptographically to `code_tree_sha256` (CRLF-normalized SHA-256 across all 48 runtime source files in `Cargo.toml`, `Cargo.lock`, `crates/`, `python/`, `bridges/`).
-- For `v3.2.6+`, independently enforces a **regression gate vs the previous release (`v3.2.5`) plus absolute budgets** (p99 tail latency ceilings, `errors == 0`, `peak_audio_queue_depth <= 512`, `0 < peak_rss_mb <= 768.0`). All **42/42** required checks PASS.
-- Compares untouched `v3.2.5` against `v3.2.6` on the **exact same host, OS, resolution, backend, workload, and security configuration**:
+- For `v3.2.7+`, requires **`>= 3` independent paired runs** (`3 x 200s = 600s` aggregate per side) and independently enforces a **variance-derived regression gate vs `v3.2.6`** (`median(v3.2.6) + max(3 * stdev, 0.20 * median, 0.25 ms)`) plus **absolute p99/error/memory budgets** and a tight `H_real_agent_cycle_ms` ceiling (`p50 <= 1.60 ms`, `p99 <= 25.0 ms`). All **44/44** required checks PASS.
+- Compares untouched `v3.2.6` against `v3.2.7` on the **exact same host, OS, resolution, backend, workload, and security configuration**:
 
-- **Manifest:** `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps`
-- **Code Tree SHA-256:** `98d11996b89c0985548dff669e44adec55fff1c63c6a44cea056c8e036bfa49e` (`48` runtime files)
-- **Raw JSON:** [`benchmarks/results/v3.2.6-release-gate-benchmark.json`](../benchmarks/results/v3.2.6-release-gate-benchmark.json)
-- **Report:** [`benchmarks/results/V3_2_6_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_6_BENCHMARK_REPORT.md)
+- **Manifest:** `windows` / `AMD64` / `8` logical CPUs / Python `3.13.7` / `1920x1080` / `wgc_gpu_60fps` / `3 x 200s = 600s` aggregate per side
+- **Code Tree SHA-256:** `8a95f0e75cc07668f71aee9fd5c03a2fd1b06ff6f975cd933155bf72fb58e5cd` (`48` runtime files)
+- **Raw JSON:** [`benchmarks/results/v3.2.7-release-gate-benchmark.json`](../benchmarks/results/v3.2.7-release-gate-benchmark.json)
+- **Report:** [`benchmarks/results/V3_2_7_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_7_BENCHMARK_REPORT.md)
 
-| Metric | v3.2.5 p50 | v3.2.6 p50 | v3.2.6 p95 | v3.2.6 p99 | p99 Budget | % of v3.2.5 | Gate |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `A_ttfa_bridge_ms` *(local bridge only)* | 0.086 ms | 0.071 ms | 0.160 ms | 0.244 ms | <= 5.0 ms | 82.7% | PASS |
-| `B_tool_dispatch_start_ms` | 0.042 ms | 0.041 ms | 0.062 ms | 0.078 ms | <= 5.0 ms | 96.9% | PASS |
-| `C_tool_round_trip_ms` | 0.600 ms | 0.523 ms | 0.668 ms | 0.732 ms | <= 50.0 ms | 87.2% | PASS |
-| `D_observe_to_decision_ms` | 4.255 ms | 4.416 ms | 5.140 ms | 5.882 ms | <= 120.0 ms | 103.8% | PASS |
-| `E_e2e_request_to_action_ms` | 4.290 ms | 5.031 ms | 5.934 ms | 6.874 ms | <= 150.0 ms | 117.2% | PASS |
-| `F_barge_in_stop_ms` | 0.025 ms | 0.033 ms | 0.073 ms | 0.086 ms | <= 15.0 ms | 130.3% | PASS |
-| `G_stream_encode_ms` | 2.481 ms | 2.403 ms | 4.013 ms | 5.197 ms | <= 30.0 ms | 96.9% | PASS |
-| `G_frame_age_ms` | 3.000 ms | 3.000 ms | 21.000 ms | 22.000 ms | <= 80.0 ms | 100.0% | PASS |
-| `H_loop_lag_p99_ms` (tail) | 1.032 ms | 0.138 ms | 0.592 ms | 1.052 ms | <= 25.0 ms | 102.0% | PASS |
-| `H_observe_throughput_per_sec` *(observe-only)* | 723.486/s | 716.413/s | - | - | >= 0.80x | 99.0% | PASS |
-| `H_real_agent_cycle_ms` *(observe->decide->act)* | 0.895 ms | 2.264 ms | 4.334 ms | 5.878 ms | <= 150.0 ms | - | PASS |
+| Metric | v3.2.6 med (sd) | v3.2.7 med [min..max] | v3.2.7 p99 | Allowed Max | p99 Budget | Gate |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `A_ttfa_bridge_ms` *(local bridge only, excludes LLM & network)* | 0.077 (0.007) ms | 0.076 [0.072..0.084] ms | 0.147 ms | <= 0.327 ms | <= 5.0 ms | PASS |
+| `B_tool_dispatch_start_ms` | 0.036 (0.005) ms | 0.041 [0.036..0.042] ms | 0.099 ms | <= 0.286 ms | <= 5.0 ms | PASS |
+| `C_tool_round_trip_ms` | 0.553 (0.014) ms | 0.544 [0.533..0.565] ms | 0.727 ms | <= 0.803 ms | <= 50.0 ms | PASS |
+| `D_observe_to_decision_ms` | 4.234 (0.144) ms | 4.164 [4.001..4.240] ms | 5.507 ms | <= 5.081 ms | <= 120.0 ms | PASS |
+| `E_e2e_request_to_action_ms` | 4.950 (0.260) ms | 4.166 [4.070..4.591] ms | 5.340 ms | <= 5.939 ms | <= 150.0 ms | PASS |
+| `F_barge_in_stop_ms` | 0.026 (0.004) ms | 0.025 [0.024..0.027] ms | 0.076 ms | <= 0.276 ms | <= 15.0 ms | PASS |
+| `G_stream_encode_ms` | 2.106 (0.005) ms | 2.152 [2.140..2.201] ms | 4.337 ms | <= 2.527 ms | <= 30.0 ms | PASS |
+| `G_frame_age_ms` | 3.000 (0.000) ms | 3.000 [3.000..3.000] ms | 21.000 ms | <= 3.600 ms | <= 80.0 ms | PASS |
+| `H_loop_lag_p99_ms` (tail) | 1.363 ms | 0.171 (p95 0.739) ms | 1.320 ms | - | <= 25.0 ms | PASS |
+| `H_observe_throughput_per_sec` *(observe-only)* | 684.948/s | 691.749/s | - | >= 0.80x | - | PASS |
+| `H_real_agent_cycle_ms` *(observe->decide->act)* | 3.550 (0.019) ms | **1.228** [1.191..1.836] ms | 3.708 ms | <= min(4.259, 1.600) ms | <= 25.0 ms | PASS |
 
-### Sustained 600s Diagnostic & Reliability Summary (`v3.2.6` vs `v3.2.5`)
-- **Streamed FPS (60 Hz VSync ceiling):** `58.20 -> 58.22 FPS` (`1.00x`).
-- **Real Agent Cycles (`observe(delta_patch) -> decide -> act([hud_clear])`):** `3,989 -> 3,988`.
-- **Dropped Frames:** `4 -> 0`.
-- **Errors:** **`0`** (both runs).
+> **Local-Bridge-Only Label:** `A_ttfa_bridge_ms` measures **local bridge event-to-audio queue latency only** and explicitly excludes external LLM inference and network TTFA.
+
+### Sustained Aggregate 600s Reliability Summary (`v3.2.7` vs `v3.2.6`, 3 x 200s per side)
+- **Streamed FPS (60 Hz VSync ceiling):** `58.28 -> 58.28 FPS` (`1.00x`).
+- **Real Agent Cycles (`observe(delta_patch) -> decide -> act([hud_clear])`):** `3,989 -> 3,990`.
+- **Dropped Frames:** `1 -> 1`.
+- **Errors:** **`0`** (both sides).
 - **Peak Audio Queue Depth:** **`512`** (bounded cap).
-- **Peak RSS Memory:** `547.3 MB -> 553.7 MB` (budget `<= 768.0 MB`).
-- **WinMM Hardware Reset (`warmup(3)`):** cold wake `12.63 ms`; 10-cycle warm `[10.41, 9.87, 9.83, 9.25, 10.03, 9.96, 9.56, 10.00, 9.75, 10.15] ms`.
-- **CPU (single-core equiv):** `122.4% -> 128.8%`.
+- **Peak RSS Memory:** `551.5 MB -> 559.4 MB` (budget `<= 768.0 MB`).
+- **WinMM Hardware Reset (`warmup(3)`):** cold wake `2.39 ms`; 10-cycle warm `[10.09, 15.70, 4.98, 10.53, 8.91, 11.24, 8.85, 11.13, 8.40, 11.02] ms`.
+- **CPU (single-core equiv):** `134.3% -> 135.5%`.
 
 ### Verify Locally
 ```bash
-python scripts/verify_perf_gate.py --version 3.2.6
-python scripts/verify_perf_gate.py --version 3.2.6 --live-runner-check --binary <path-to-machdive.exe>
+python scripts/verify_perf_gate.py --version 3.2.7
+python scripts/verify_perf_gate.py --version 3.2.7 --live-runner-check --binary <path-to-machdive.exe>
 ```
 
 ## 2. Benchmark Provenance & Historical 600s Runs
 - **Provenance:** Release-gate 600s benchmark JSON/Markdown artifacts are **generated by the maintainer on a maintainer Windows host and committed to the repository**. CI does **not** re-run the 600s sustained benchmark; instead, CI verifies `manifest.code_tree_sha256` consistency against the checked-out source tree, checks hygiene/schema/budgets, and executes a fast `--live-runner-check` sanity gate on the freshly built runner binary.
-- **v3.2.6 Gate Policy Change (L2):** Starting with `v3.2.6`, `scripts/verify_perf_gate.py` enforces a **regression gate vs the previous release (`v3.2.5`) plus absolute budgets** (p99 tail latency ceilings, `errors == 0`, `peak_audio_queue_depth <= 512`, `0 < peak_rss_mb <= 768.0`). The historical `>= 4.0x vs v3.2.1` speedup remains reported data rather than a permanent blocker.
+- **v3.2.7 Gate Policy Change (Item 7.2 / Item 12):** Starting with `v3.2.7`, `scripts/verify_perf_gate.py` requires **3 independent paired runs** (`3 x 200s = 600s` aggregate per side), variance-derived regression bounds, and a `1.60 ms` p50 / `25.0 ms` p99 ceiling on `H_real_agent_cycle_ms`. Historical `>= 4.0x vs v3.2.1` speedups remain reported data in `V3_2_5_BENCHMARK_REPORT.md`.
 - **Historical 600s Runs (all committed results):**
+  - `v3.2.7` vs `v3.2.6` (3 x 200s = 600s, `code_tree_sha256=8a95f0e75cc07668...`, First Baseline trust-gap hardening, `0` errors, `H_real_agent_cycle_ms` recovered to `1.228 ms`, `44/44` PASS): [`benchmarks/results/V3_2_7_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_7_BENCHMARK_REPORT.md)
   - `v3.2.6` vs `v3.2.5` (600s, `code_tree_sha256=98d11996b89c0985...`, trust layer H1–H5 + M1–M2, `0` errors, `0` dropped frames, `42/42` PASS): [`benchmarks/results/V3_2_6_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_6_BENCHMARK_REPORT.md)
   - `v3.2.5` vs `v3.2.1` (600s, `code_tree_sha256=9c6901601bc238d1...`, `ed25519-dalek 3.0.0`, `0` errors, `442,425` ops, historical `4.19x–151.24x` vs `v3.2.1`): [`benchmarks/results/V3_2_5_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_5_BENCHMARK_REPORT.md)
   - `v3.2.4` vs `v3.2.1` (600s, privacy-stream & strict gate enforcement): [`benchmarks/results/V3_2_4_BENCHMARK_REPORT.md`](../benchmarks/results/V3_2_4_BENCHMARK_REPORT.md)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "machdive"
-version = "3.2.6"
+version = "3.2.7"
 description = "Hardware-accelerated 60 FPS live-video desktop vision, hardened ReflexBus control, and universal AI agent MCP server."
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 authors = [{ name = "Pouria Omidi", email = "POuRIos@users.noreply.github.com" }]
 keywords = ["ai-agent", "computer-use", "mcp", "live-video", "desktop-automation", "dxgi"]
 classifiers = [
-  "Development Status :: 5 - Production/Stable",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
