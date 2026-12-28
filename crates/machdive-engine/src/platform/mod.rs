@@ -171,6 +171,10 @@ pub trait A11yBackend: Send + Sync {
                 && y < w.bounds.y + w.bounds.h as i32
         }))
     }
+    /// Returns the OS process creation time for `pid` to prevent PID reuse (Item 11b).
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        crate::daemon::session::query_process_start_time(pid)
+    }
     /// Returns `Ok(true)` if `pid` runs at a higher OS integrity level than MachDive (H4).
     /// Returns `Err` if integrity cannot be determined (callers must fail closed).
     fn is_process_elevated_above_self(&self, _pid: u32) -> Result<bool, String> {
@@ -226,6 +230,22 @@ pub fn create_capture_backend_with_options(
         Ok(Box::new(linux::LinuxCapturer::new(opts.display_index)?))
     }
 }
+
+#[cfg(not(windows))]
+pub fn set_pinned_kb_target(_hwnd: u64, _pid: u32) {}
+
+#[cfg(not(windows))]
+pub fn clear_pinned_kb_target() {}
+
+#[cfg(not(windows))]
+pub fn take_swallowed_mismatch_count() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+pub use windows::hooks::{
+    clear_pinned_kb_target, set_pinned_kb_target, take_swallowed_mismatch_count,
+};
 
 pub fn create_input_backend() -> Box<dyn InputBackend> {
     #[cfg(target_os = "windows")]

@@ -40,6 +40,12 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify, Semaphore};
 pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 pub const STALE_FRAME_MS: u64 = 250;
 pub const MAX_PRIVACY_MASK_AGE_MS: u64 = 250;
+/// Item 11a: Bounded loopback TCP send buffer to shrink the window of frames already handed to the OS
+/// kernel socket buffer when a privacy policy transition fires.
+pub const STREAM_SOCKET_SNDBUF_BYTES: u32 = 32 * 1024;
+/// Item 11a: Maximum number of queued chunks allowed per privacy-gated stream writer.
+#[allow(dead_code)]
+pub const MAX_QUEUED_STREAM_CHUNKS: usize = 1;
 
 #[derive(Deserialize, Default)]
 pub struct StreamQuery {
@@ -483,9 +489,18 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         max_session_secs,
     ));
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))
-        .await
+    let bind_addr: std::net::SocketAddr = ([127, 0, 0, 1], cfg.port).into();
+    let sock = tokio::net::TcpSocket::new_v4()
+        .map_err(|e| format!("create tcp socket failed: {e}"))?;
+    let _ = sock.set_reuseaddr(true);
+    if let Err(e) = sock.set_send_buffer_size(STREAM_SOCKET_SNDBUF_BYTES) {
+        eprintln!("[machdive] warning: set_send_buffer_size({STREAM_SOCKET_SNDBUF_BYTES}) failed: {e}");
+    }
+    sock.bind(bind_addr)
         .map_err(|e| format!("bind 127.0.0.1:{} failed: {e}", cfg.port))?;
+    let listener = sock
+        .listen(128)
+        .map_err(|e| format!("listen 127.0.0.1:{} failed: {e}", cfg.port))?;
     let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let now_s = session::now_epoch_secs();

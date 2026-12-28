@@ -2628,6 +2628,23 @@ impl Drop for SubGuard {
     }
 }
 
+/// Item 11a: Final-moment privacy_epoch gate immediately before handing a frame chunk to a stream sink.
+/// Returns `Err("privacy_transition")` without invoking `send_fn` if the policy epoch changed.
+pub async fn checked_stream_send<F, Fut, E>(
+    state: &AppState,
+    expected_epoch: u64,
+    send_fn: F,
+) -> Result<(), &'static str>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+{
+    if privacy_stream_epoch(state) != Ok(expected_epoch) {
+        return Err("privacy_transition");
+    }
+    send_fn().await.map_err(|_| "sink_closed")
+}
+
 pub async fn handle_mjpeg(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3052,12 +3069,28 @@ async fn ws_live_loop(
                                         } else {
                                             last_frame_seq = img.seq;
                                             last_frame_epoch = cur_epoch;
-                                            let sent_bin = tokio::time::timeout(
-                                                WS_SEND_TIMEOUT,
-                                                socket.send(Message::Binary((*img.bytes).clone())),
+                                            let bin_bytes = (*img.bytes).clone();
+                                            let sent_bin = checked_stream_send(
+                                                &state,
+                                                cur_epoch,
+                                                || async {
+                                                    tokio::time::timeout(
+                                                        WS_SEND_TIMEOUT,
+                                                        socket.send(Message::Binary(bin_bytes)),
+                                                    )
+                                                    .await
+                                                    .map_err(|_| ())
+                                                    .and_then(|r| r.map_err(|_| ()))
+                                                },
                                             )
                                             .await;
-                                            if sent_bin.map(|r| r.is_err()).unwrap_or(true) {
+                                            if sent_bin == Err("privacy_transition") {
+                                                emit_fail_closed = Some((
+                                                    state.safety.policy_epoch(),
+                                                    state.privacy_healthy.load(Ordering::Acquire),
+                                                    "privacy_transition",
+                                                ));
+                                            } else if sent_bin.is_err() {
                                                 break;
                                             }
                                         }
@@ -4505,6 +4538,57 @@ mod session_atomicity_tests {
             hud_bound_sites[0].starts_with("daemon/handlers.rs:"),
             "sole site must be daemon/handlers.rs, got {}",
             hud_bound_sites[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn item11a_privacy_stream_bounds_post_epoch_change_chunks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = Arc::new(crate::daemon::actions::tests::test_state_for_privacy(
+            Arc::new(crate::platform::create_a11y_backend()),
+        ));
+        state.privacy_healthy.store(true, Ordering::Release);
+        state.capture_healthy.store(true, Ordering::Release);
+        let initial_epoch = state.safety.policy_epoch();
+        state.privacy_publishing_paused.store(false, Ordering::Release);
+        state.privacy_mask_updated_ms.store(
+            crate::daemon::session::now_epoch_ms(),
+            Ordering::Release,
+        );
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let delivered_clone = delivered.clone();
+        let sent_after_change = Arc::new(AtomicUsize::new(0));
+        let sent_after_clone = sent_after_change.clone();
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let changed_clone = changed.clone();
+
+        // Simulate chunk 1 in flight when policy_epoch bumps.
+        let res1 = checked_stream_send(&state, initial_epoch, || async {
+            // Policy tightens while chunk 1 is inside the send call.
+            state.safety.bump_policy_epoch();
+            changed_clone.store(true, Ordering::Release);
+            delivered_clone.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), ()>(())
+        })
+        .await;
+        assert!(res1.is_ok());
+        // Attempt chunk 2 immediately after policy change -> MUST be rejected before calling sink.
+        let res2 = checked_stream_send(&state, initial_epoch, || async {
+            if changed.load(Ordering::Acquire) {
+                sent_after_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            delivered.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), ()>(())
+        })
+        .await;
+        assert!(
+            res2.is_err(),
+            "chunk after policy_epoch change must be dropped before reaching sink"
+        );
+        assert_eq!(sent_after_change.load(Ordering::SeqCst), 0);
+        assert!(
+            sent_after_change.load(Ordering::SeqCst) <= crate::daemon::MAX_QUEUED_STREAM_CHUNKS
         );
     }
 }

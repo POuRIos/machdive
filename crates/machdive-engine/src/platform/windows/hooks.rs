@@ -18,12 +18,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer,
-    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
-    LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
-    WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, KillTimer, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Unique non-zero tag stamped into `dwExtraInfo` on every MachDive `SendInput` event.
@@ -61,6 +61,44 @@ static PHYSICAL_MODS: AtomicU8 = AtomicU8::new(0);
 static PHYSICAL_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
 static LAST_PHYSICAL_MOUSE_X: AtomicI32 = AtomicI32::new(0);
 static LAST_PHYSICAL_MOUSE_Y: AtomicI32 = AtomicI32::new(0);
+static PINNED_KB_HWND: AtomicU64 = AtomicU64::new(0);
+static PINNED_KB_PID: AtomicU32 = AtomicU32::new(0);
+static PINNED_KB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_SWALLOWED_MISMATCH: AtomicU64 = AtomicU64::new(0);
+
+/// Pins the expected foreground HWND + PID while keyboard injection is in flight (Item 11b).
+pub fn set_pinned_kb_target(hwnd: u64, pid: u32) {
+    PINNED_KB_HWND.store(hwnd, Ordering::Release);
+    PINNED_KB_PID.store(pid, Ordering::Release);
+    PINNED_KB_ACTIVE.store(hwnd != 0 || pid != 0, Ordering::Release);
+}
+
+/// Clears the foreground pin (MUST be called BEFORE `release_all_held()` so cleanup key-ups pass).
+pub fn clear_pinned_kb_target() {
+    PINNED_KB_ACTIVE.store(false, Ordering::Release);
+    PINNED_KB_HWND.store(0, Ordering::Release);
+    PINNED_KB_PID.store(0, Ordering::Release);
+}
+
+/// Atomically returns and resets the count of marked injected events swallowed due to focus mismatch.
+pub fn take_swallowed_mismatch_count() -> u64 {
+    HOOK_SWALLOWED_MISMATCH.swap(0, Ordering::AcqRel)
+}
+
+/// Pure testable guard deciding whether a MachDive-injected keyboard event should be swallowed (Item 11b).
+pub fn should_swallow_injected_kb(
+    extra_info: usize,
+    pinned_active: bool,
+    pinned_hwnd: u64,
+    pinned_pid: u32,
+    fg_hwnd: u64,
+    fg_pid: u32,
+) -> bool {
+    if extra_info != MACHDIVE_INPUT_MAGIC || !pinned_active {
+        return false;
+    }
+    (pinned_hwnd != 0 && fg_hwnd != pinned_hwnd) || (pinned_pid != 0 && fg_pid != pinned_pid)
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -518,6 +556,25 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
             // Swallow our harmless uniquely-tagged probe so no desktop app sees it.
             return LRESULT(1);
         }
+        // Item 11b: Last-moment foreground guard for MachDive-injected keyboard events.
+        if kb.dwExtraInfo == MACHDIVE_INPUT_MAGIC && PINNED_KB_ACTIVE.load(Ordering::Acquire) {
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let mut fg_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+            }
+            if should_swallow_injected_kb(
+                kb.dwExtraInfo,
+                true,
+                PINNED_KB_HWND.load(Ordering::Acquire),
+                PINNED_KB_PID.load(Ordering::Acquire),
+                fg_hwnd.0 as u64,
+                fg_pid,
+            ) {
+                HOOK_SWALLOWED_MISMATCH.fetch_add(1, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+        }
         let is_injected = (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)).0 != 0
             || kb.dwExtraInfo == MACHDIVE_INPUT_MAGIC;
 
@@ -600,6 +657,47 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item11b_swallows_marked_injected_kb_on_foreground_mismatch() {
+        // Matching foreground passes.
+        assert!(!should_swallow_injected_kb(
+            MACHDIVE_INPUT_MAGIC,
+            true,
+            100,
+            200,
+            100,
+            200
+        ));
+        // Unmarked events are never swallowed by the pin guard.
+        assert!(!should_swallow_injected_kb(0, true, 100, 200, 999, 888));
+        // Inactive pin allows marked events (e.g., release_all_held cleanup).
+        assert!(!should_swallow_injected_kb(
+            MACHDIVE_INPUT_MAGIC,
+            false,
+            100,
+            200,
+            999,
+            888
+        ));
+        // HWND change or PID change while pin active MUST swallow.
+        assert!(should_swallow_injected_kb(
+            MACHDIVE_INPUT_MAGIC,
+            true,
+            100,
+            200,
+            101,
+            200
+        ));
+        assert!(should_swallow_injected_kb(
+            MACHDIVE_INPUT_MAGIC,
+            true,
+            100,
+            200,
+            100,
+            201
+        ));
+    }
 
     #[test]
     fn desktop_lock_classifier_fails_closed_on_api_error_and_unknown() {

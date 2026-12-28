@@ -11,6 +11,31 @@ use machdive_core::security::{act_request_fingerprint, sha256_hex, ApprovalStepP
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+struct PinnedKbGuard;
+impl PinnedKbGuard {
+    fn activate(hwnd: u64, pid: u32) -> Self {
+        let _ = crate::platform::take_swallowed_mismatch_count();
+        crate::platform::set_pinned_kb_target(hwnd, pid);
+        Self
+    }
+}
+impl Drop for PinnedKbGuard {
+    fn drop(&mut self) {
+        crate::platform::clear_pinned_kb_target();
+    }
+}
+
+fn check_hook_swallowed_after_injection(state: &AppState) -> Result<(), String> {
+    crate::platform::clear_pinned_kb_target();
+    if crate::platform::take_swallowed_mismatch_count() > 0 {
+        state.input.release_all_held();
+        return Err(
+            "Aborted keyboard input: input_target_focus_changed_during_injection".to_string(),
+        );
+    }
+    Ok(())
+}
+
 struct BatchActiveGuard<'a> {
     safety: &'a SafetyGuard,
     input: &'a dyn crate::platform::InputBackend,
@@ -1587,7 +1612,17 @@ async fn execute_single_step(
                     has_valid_approval,
                 )?;
                 let s: String = chunk.iter().collect();
+                let fg_pid = state
+                    .a11y
+                    .try_list_windows()
+                    .ok()
+                    .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
+                    .map(|w| w.pid)
+                    .unwrap_or(0);
+                let _pin = PinnedKbGuard::activate(expected_hwnd.unwrap_or(0), fg_pid);
                 state.input.type_text(&s)?;
+                drop(_pin);
+                check_hook_swallowed_after_injection(state)?;
             }
             if *enter && !state.safety.is_stopped() {
                 check_auth_epoch(state, auth_epoch)?;
@@ -1640,7 +1675,17 @@ async fn execute_single_step(
                 &mut expected_hwnd,
                 has_valid_approval,
             )?;
+            let fg_pid = state
+                .a11y
+                .try_list_windows()
+                .ok()
+                .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
+                .map(|w| w.pid)
+                .unwrap_or(0);
+            let _pin = PinnedKbGuard::activate(expected_hwnd.unwrap_or(0), fg_pid);
             state.input.press_combo("ctrl+v")?;
+            drop(_pin);
+            check_hook_swallowed_after_injection(state)?;
             if *enter {
                 interruptible_sleep(state, 6).await?;
                 check_auth_epoch(state, auth_epoch)?;
@@ -1681,7 +1726,17 @@ async fn execute_single_step(
                 has_valid_approval,
             )?;
             *batch_focused_hwnd = expected_hwnd;
+            let fg_pid = state
+                .a11y
+                .try_list_windows()
+                .ok()
+                .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
+                .map(|w| w.pid)
+                .unwrap_or(0);
+            let _pin = PinnedKbGuard::activate(expected_hwnd.unwrap_or(0), fg_pid);
             state.input.press_combo(combo)?;
+            drop(_pin);
+            check_hook_swallowed_after_injection(state)?;
             Ok(None)
         }
         ActionStep::KeyDown {

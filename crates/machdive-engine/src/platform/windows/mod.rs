@@ -1,6 +1,6 @@
 mod a11y;
 mod capture;
-mod hooks;
+pub mod hooks;
 mod hud;
 mod input;
 
