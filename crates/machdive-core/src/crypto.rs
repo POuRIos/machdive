@@ -144,10 +144,7 @@ impl Ed25519Keypair {
         }
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("key");
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
         let tmp_path = parent.join(format!(
             ".{name}.tmp.{}.{}",
             std::process::id(),
@@ -380,8 +377,7 @@ mod tests {
                 0,
                 "hook must inspect file BEFORE any seed bytes are written"
             );
-            verify_owner_only_acl(p)
-                .expect("key file must already have owner-only ACL at 0 bytes");
+            verify_owner_only_acl(p).expect("key file must already have owner-only ACL at 0 bytes");
         })
         .unwrap();
         assert!(hook_ran);

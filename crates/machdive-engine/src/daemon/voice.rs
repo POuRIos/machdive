@@ -1,7 +1,4 @@
-use crate::daemon::actions::{
-    act_internal, act_requires_capture,
-    ActValidationError,
-};
+use crate::daemon::actions::{act_internal, act_requires_capture, ActValidationError};
 use crate::daemon::handlers::{build_status, observe_internal};
 use crate::daemon::pipeline::get_cached_windows_for_metadata;
 use crate::daemon::{ensure_capture_active, AppState};

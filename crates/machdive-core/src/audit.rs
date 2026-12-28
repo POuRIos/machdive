@@ -1336,10 +1336,7 @@ impl AuditLog {
                             )
                         })?;
                         let got_prev_kid = ka.prev_key_id.as_deref().ok_or_else(|| {
-                            format!(
-                                "WAL line {} key rotation missing prev_key_id",
-                                line_idx + 1
-                            )
+                            format!("WAL line {} key rotation missing prev_key_id", line_idx + 1)
                         })?;
                         let csig = ka.prev_key_countersig.as_deref().ok_or_else(|| {
                             format!(
@@ -1583,8 +1580,7 @@ mod tests {
             .unwrap();
             log3.record(AuditCategory::Auth, "admin", "ok", "after-rotate");
         }
-        let verified_count =
-            AuditLog::verify_wal_chain(&wal, Some(&k2.public_key_hex())).unwrap();
+        let verified_count = AuditLog::verify_wal_chain(&wal, Some(&k2.public_key_hex())).unwrap();
         assert!(verified_count >= 6);
 
         // Tampering with prev_key_countersig on the rotation record MUST fail verify_wal_chain.

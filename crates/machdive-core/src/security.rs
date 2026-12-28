@@ -100,8 +100,7 @@ pub fn canonical_approval_steps(
                 } => {
                     let eff_proc =
                         normalize_target_process(target_process.as_deref()).or(batch_proc.clone());
-                    let eff_app =
-                        normalize_target_app(target_app.as_deref()).or(batch_app.clone());
+                    let eff_app = normalize_target_app(target_app.as_deref()).or(batch_app.clone());
                     *target_process = eff_proc;
                     *target_app = eff_app;
                 }

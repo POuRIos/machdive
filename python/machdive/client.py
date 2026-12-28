@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + verified owner-only local IPC client for MachDive v3.2.6."""
+"""Zero-dependency HTTP/1.1 keep-alive (TCP_NODELAY) + verified owner-only local IPC client for MachDive v3.2.7."""
 
 from __future__ import annotations
 
@@ -700,7 +700,7 @@ def find_native_binary() -> Optional[Path]:
 
 
 class MachDiveClient:
-    """Persistent HTTP/1.1 keep-alive + verified owner-only local IPC client for MachDive v3.2.6 (Sentinel Trust).
+    """Persistent HTTP/1.1 keep-alive + verified owner-only local IPC client for MachDive v3.2.7 (Sentinel Trust).
 
     Security invariant: Admin tokens are NEVER read from `~/.machdive/session.json`.
     Pass `token=` explicitly or set the `MACHDIVE_ADMIN_TOKEN` environment variable.
@@ -1477,7 +1477,9 @@ class MachDiveClient:
         allow_destructive: bool = False,
         max_fires: int = 1,
         return_observation: bool = False,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        idem_key = idempotency_key or str(uuid.uuid4())
         return self._request(
             "POST",
             "/reflex",
@@ -1488,8 +1490,10 @@ class MachDiveClient:
                 "allow_destructive": allow_destructive,
                 "max_fires": max_fires,
                 "return_observation": return_observation,
+                "idempotency_key": idem_key,
             },
             timeout=(timeout_ms / 1000.0) + 10.0,
+            idempotency_key=idem_key,
         )
 
     def events(self, since_id: int = 0, limit: int = 40) -> Dict[str, Any]:

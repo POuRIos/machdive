@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         env:
           MACHDIVE_BIN: ${{ github.workspace }}\target\release\machdive.exe
-        run: python -m unittest tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py tests/test_v324_privacy_and_gate.py tests/test_v325_hardening.py tests/test_v326_trust_fixes.py -v
+        run: python -m unittest tests/test_python_sdk.py tests/test_voice_providers.py tests/test_v322_audit_fixes.py tests/test_v323_ruthless_audit.py tests/test_v324_privacy_and_gate.py tests/test_v325_hardening.py tests/test_v326_trust_fixes.py tests/test_v327_trust_gaps.py -v
       - name: Run live runner-side performance sanity gate
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -91,7 +91,7 @@ jobs:
       - name: Verify release-gate performance evidence (code_tree_sha256 + regression/budget gates)
         run: python scripts/verify_perf_gate.py
       - name: Run Python fallback security parity, voice runtime, provider contract, and gate tests
-        run: python -m unittest tests/test_fallback_parity.py tests/test_voice_runtime.py tests/test_provider_contracts.py tests/test_v324_privacy_and_gate.py tests/test_v325_hardening.py tests/test_v326_trust_fixes.py -v
+        run: python -m unittest tests/test_fallback_parity.py tests/test_voice_runtime.py tests/test_provider_contracts.py tests/test_v324_privacy_and_gate.py tests/test_v325_hardening.py tests/test_v326_trust_fixes.py tests/test_v327_trust_gaps.py -v
 
   security-audit:
     runs-on: ubuntu-latest

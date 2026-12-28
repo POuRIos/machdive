@@ -370,11 +370,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             (Some(kp_path), _) => {
                 let key = machdive_core::crypto::Ed25519Keypair::from_seed_file(kp_path)?;
                 let previous_key = match cfg.audit_prev_signing_key_path.as_ref() {
-                    Some(prev_path) => {
-                        Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
-                            prev_path,
-                        )?)
-                    }
+                    Some(prev_path) => Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
+                        prev_path,
+                    )?),
                     None => None,
                 };
                 machdive_core::audit::AuditSigningKeyConfig::Persistent { key, previous_key }
@@ -490,11 +488,13 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     ));
 
     let bind_addr: std::net::SocketAddr = ([127, 0, 0, 1], cfg.port).into();
-    let sock = tokio::net::TcpSocket::new_v4()
-        .map_err(|e| format!("create tcp socket failed: {e}"))?;
+    let sock =
+        tokio::net::TcpSocket::new_v4().map_err(|e| format!("create tcp socket failed: {e}"))?;
     let _ = sock.set_reuseaddr(true);
     if let Err(e) = sock.set_send_buffer_size(STREAM_SOCKET_SNDBUF_BYTES) {
-        eprintln!("[machdive] warning: set_send_buffer_size({STREAM_SOCKET_SNDBUF_BYTES}) failed: {e}");
+        eprintln!(
+            "[machdive] warning: set_send_buffer_size({STREAM_SOCKET_SNDBUF_BYTES}) failed: {e}"
+        );
     }
     sock.bind(bind_addr)
         .map_err(|e| format!("bind 127.0.0.1:{} failed: {e}", cfg.port))?;

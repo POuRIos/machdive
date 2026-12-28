@@ -395,7 +395,11 @@ mod tests {
             };
             let resp = dispatch_mcp_request(&state, req, Role::Admin).await;
             let result = resp.result.expect("tools/call must return result");
-            assert_eq!(result["isError"], json!(true), "{tool} must reject missing idempotency_key");
+            assert_eq!(
+                result["isError"],
+                json!(true),
+                "{tool} must reject missing idempotency_key"
+            );
             let text = result["content"][0]["text"].as_str().unwrap_or("");
             assert!(
                 text.contains("idempotency_key_required"),

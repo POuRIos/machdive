@@ -206,8 +206,8 @@ impl IdempotencyWriter {
     }
 
     fn append_sync(&self, ts: &IdempotencyTombstone) -> Result<(), String> {
-        let line = serde_json::to_string(ts)
-            .map_err(|e| format!("idempotency serialize failed: {e}"))?;
+        let line =
+            serde_json::to_string(ts).map_err(|e| format!("idempotency serialize failed: {e}"))?;
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.tx
             .send(WriterCmd::AppendSync(line, ack_tx))
@@ -265,7 +265,11 @@ fn scoped_hash_key(role_scope: &str, key_hash: &str) -> String {
     format!("{role_scope}:h:{key_hash}")
 }
 
-fn append_tombstone_file_durable(path: &Path, ts: &IdempotencyTombstone, sync: bool) -> Result<(), String> {
+fn append_tombstone_file_durable(
+    path: &Path,
+    ts: &IdempotencyTombstone,
+    sync: bool,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("idempotency dir create failed: {e}"))?;
@@ -279,8 +283,8 @@ fn append_tombstone_file_durable(path: &Path, ts: &IdempotencyTombstone, sync: b
     if is_new {
         let _ = crate::security::restrict_owner_only(path, false);
     }
-    let line = serde_json::to_string(ts)
-        .map_err(|e| format!("idempotency serialize failed: {e}"))?;
+    let line =
+        serde_json::to_string(ts).map_err(|e| format!("idempotency serialize failed: {e}"))?;
     writeln!(f, "{line}").map_err(|e| format!("idempotency write failed: {e}"))?;
     if sync {
         f.flush()
@@ -306,7 +310,10 @@ fn load_tombstones_file(path: &Path, now: u64) -> HashMap<String, IdempotencyTom
             continue;
         }
         if let Ok(ts) = serde_json::from_str::<IdempotencyTombstone>(&line) {
-            if ts.expires_at_ms > now || ts.state == ActionTxLifecycle::Executing || ts.state == ActionTxLifecycle::OutcomeUnknown {
+            if ts.expires_at_ms > now
+                || ts.state == ActionTxLifecycle::Executing
+                || ts.state == ActionTxLifecycle::OutcomeUnknown
+            {
                 let sk = scoped_hash_key(&ts.role_scope, &ts.key_hash);
                 map.insert(sk, ts);
             }

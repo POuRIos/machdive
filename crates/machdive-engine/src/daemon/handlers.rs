@@ -398,11 +398,11 @@ pub async fn handle_session_refresh(
     };
 
     if let Some(rc) = receipt {
-        if let Err(err) = state.audit.finalize_transaction(
-            rc,
-            true,
-            &format!("expires_in_secs={committed_rem}"),
-        ) {
+        if let Err(err) =
+            state
+                .audit
+                .finalize_transaction(rc, true, &format!("expires_in_secs={committed_rem}"))
+        {
             // Conditional rollback: only revert if no revoke or newer epoch transition occurred (H2).
             let rolled_back = state.tokens.rollback(snapshot);
             if !rolled_back {
@@ -3070,10 +3070,8 @@ async fn ws_live_loop(
                                             last_frame_seq = img.seq;
                                             last_frame_epoch = cur_epoch;
                                             let bin_bytes = (*img.bytes).clone();
-                                            let sent_bin = checked_stream_send(
-                                                &state,
-                                                cur_epoch,
-                                                || async {
+                                            let sent_bin =
+                                                checked_stream_send(&state, cur_epoch, || async {
                                                     tokio::time::timeout(
                                                         WS_SEND_TIMEOUT,
                                                         socket.send(Message::Binary(bin_bytes)),
@@ -3081,9 +3079,8 @@ async fn ws_live_loop(
                                                     .await
                                                     .map_err(|_| ())
                                                     .and_then(|r| r.map_err(|_| ()))
-                                                },
-                                            )
-                                            .await;
+                                                })
+                                                .await;
                                             if sent_bin == Err("privacy_transition") {
                                                 emit_fail_closed = Some((
                                                     state.safety.policy_epoch(),
@@ -4429,7 +4426,10 @@ mod session_atomicity_tests {
         let r1 = t1.await.unwrap();
         let r2 = t2.await.unwrap();
         let ok_count = [r1, r2].iter().filter(|s| s.is_success()).count();
-        assert_eq!(ok_count, 1, "expected strictly 1 rotate winner, got {r1:?} and {r2:?}");
+        assert_eq!(
+            ok_count, 1,
+            "expected strictly 1 rotate winner, got {r1:?} and {r2:?}"
+        );
         assert!(
             [r1, r2].contains(&StatusCode::UNAUTHORIZED),
             "expected losing rotate to return 401"
@@ -4551,11 +4551,12 @@ mod session_atomicity_tests {
         state.privacy_healthy.store(true, Ordering::Release);
         state.capture_healthy.store(true, Ordering::Release);
         let initial_epoch = state.safety.policy_epoch();
-        state.privacy_publishing_paused.store(false, Ordering::Release);
-        state.privacy_mask_updated_ms.store(
-            crate::daemon::session::now_epoch_ms(),
-            Ordering::Release,
-        );
+        state
+            .privacy_publishing_paused
+            .store(false, Ordering::Release);
+        state
+            .privacy_mask_updated_ms
+            .store(crate::daemon::session::now_epoch_ms(), Ordering::Release);
         let delivered = Arc::new(AtomicUsize::new(0));
         let delivered_clone = delivered.clone();
         let sent_after_change = Arc::new(AtomicUsize::new(0));

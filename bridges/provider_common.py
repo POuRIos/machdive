@@ -1,5 +1,5 @@
 """Shared strict tool schemas, async dispatch, health telemetry, and bidirectional PCM16 audio I/O
-for MachDive v3.2.6 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
+for MachDive v3.2.7 voice bridges (first experimental real-time voice layer, provider-agnostic by design).
 
 Security & reliability invariants:
 - Zero `allow_destructive` anywhere in schemas or forwarded payloads.

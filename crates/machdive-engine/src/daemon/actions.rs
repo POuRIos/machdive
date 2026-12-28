@@ -686,7 +686,11 @@ pub async fn act_internal_with_epoch(
 
     let wal_receipt = if state.strict_audit && has_sensitive {
         let detail = if let Some(ref k) = idem_key {
-            format!("steps={} hash={} idem={k}", req.steps.len(), &req_hash[..12])
+            format!(
+                "steps={} hash={} idem={k}",
+                req.steps.len(),
+                &req_hash[..12]
+            )
         } else {
             format!("steps={} hash={}", req.steps.len(), &req_hash[..12])
         };
@@ -722,12 +726,9 @@ pub async fn act_internal_with_epoch(
             .approvals
             .consume_in_epoch(tok, &approval_fp, auth_epoch)
         {
-            state.audit.record(
-                AuditCategory::Approval,
-                role.as_str(),
-                "denied",
-                e.clone(),
-            );
+            state
+                .audit
+                .record(AuditCategory::Approval, role.as_str(), "denied", e.clone());
             if let Some(rc) = wal_receipt {
                 let _ = state.audit.finalize_transaction(rc, false, &e);
             }
@@ -1658,7 +1659,11 @@ async fn execute_single_step(
                 has_valid_approval,
             )?;
             let prev = if *restore_clipboard {
-                state.input.get_clipboard_text().ok().filter(|s| !s.is_empty())
+                state
+                    .input
+                    .get_clipboard_text()
+                    .ok()
+                    .filter(|s| !s.is_empty())
             } else {
                 None
             };
@@ -2967,9 +2972,9 @@ pub(crate) mod tests {
             switch_on_list_after: None,
             list_calls: Arc::new(AtomicUsize::new(0)),
         }));
-        state
-            .approvals
-            .set_physical_approval_policy(machdive_core::security::PhysicalApprovalPolicy::DisabledDev);
+        state.approvals.set_physical_approval_policy(
+            machdive_core::security::PhysicalApprovalPolicy::DisabledDev,
+        );
 
         let steps = vec![ActionStep::Type {
             text: "hi".into(),
@@ -2978,19 +2983,18 @@ pub(crate) mod tests {
             target_process: None,
         }];
         let state_arc = Arc::new(state);
-        let (view_notepad, _, _sum_notepad) =
-            crate::daemon::handlers::register_approval_request(
-                &state_arc,
-                &steps,
-                "test".into(),
-                60,
-                Role::Operator,
-                "http",
-                Some("notepad.exe"),
-                None,
-                false,
-            )
-            .unwrap();
+        let (view_notepad, _, _sum_notepad) = crate::daemon::handlers::register_approval_request(
+            &state_arc,
+            &steps,
+            "test".into(),
+            60,
+            Role::Operator,
+            "http",
+            Some("notepad.exe"),
+            None,
+            false,
+        )
+        .unwrap();
         let fp_notepad = view_notepad.steps_hash.clone();
         let tok = state_arc
             .approvals
@@ -3017,7 +3021,10 @@ pub(crate) mod tests {
         match res {
             Err(ActValidationError::Forbidden(msg)) => {
                 assert!(msg.contains(&fp_notepad), "expected stored hash in {msg}");
-                assert!(msg.contains("submitted_hash="), "expected submitted hash in {msg}");
+                assert!(
+                    msg.contains("submitted_hash="),
+                    "expected submitted hash in {msg}"
+                );
             }
             other => panic!("Expected Forbidden mismatch error, got {other:?}"),
         }
@@ -3264,7 +3271,9 @@ pub(crate) mod tests {
                     "expected outcome_unknown message, got: {msg}"
                 );
             }
-            other => panic!("expected Conflict(outcome_unknown) after mid-batch crash, got {other:?}"),
+            other => {
+                panic!("expected Conflict(outcome_unknown) after mid-batch crash, got {other:?}")
+            }
         }
         // Fake injector MUST NOT have been invoked a second time.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3404,9 +3413,7 @@ pub(crate) mod tests {
         let clicks = Arc::new(AtomicUsize::new(0));
         let clipboard = Arc::new(parking_lot::Mutex::new(Some("original_clip".to_string())));
 
-        let mut st = test_state_for_privacy(Arc::new(Box::new(FakePointA11y {
-            fg: fg.clone(),
-        })));
+        let mut st = test_state_for_privacy(Arc::new(Box::new(FakePointA11y { fg: fg.clone() })));
         st.input = Arc::new(Box::new(TrackingInput {
             releases: releases.clone(),
             clicks: clicks.clone(),
