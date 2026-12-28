@@ -381,8 +381,11 @@ class FallbackState:
         now = datetime.datetime.now(datetime.timezone.utc)
         expires = now + datetime.timedelta(seconds=max(0, self.expires_mono - time.monotonic()))
         max_exp = now + datetime.timedelta(seconds=max(0, self.max_expires_mono - time.monotonic()))
+        from machdive.client import _query_process_start_time
         return {
             "pid": os.getpid(),
+            "daemon_pid": os.getpid(),
+            "daemon_start_time": _query_process_start_time(os.getpid()) or 0,
             "port": self.port,
             "session_id": self.session_id,
             "token": self.operator_token,
@@ -555,7 +558,13 @@ def main() -> None:
                 self._send_json(200, {"ok": True})
                 return
             if path == "/session/whoami":
-                self._send_json(200, {"ok": True, "session_id": state.session_id, "daemon_pid": os.getpid()})
+                from machdive.client import _query_process_start_time
+                self._send_json(200, {
+                    "ok": True,
+                    "session_id": state.session_id,
+                    "daemon_pid": os.getpid(),
+                    "daemon_start_time": _query_process_start_time(os.getpid()) or 0,
+                })
                 return
             required = "admin" if path == "/approval/pending" else (
                 "operator" if path == "/approval/status" else "observer"

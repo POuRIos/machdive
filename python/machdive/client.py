@@ -1033,28 +1033,52 @@ class MachDiveClient:
         raise MachDiveError("Timed out waiting for MachDive daemon to become healthy")
 
     def refresh_session(self) -> Dict[str, Any]:
-        """Renews non-admin tokens via POST /session/refresh using verified server identity (H1)."""
+        """Renews non-admin tokens via POST /session/refresh using verified IPC or verified TCP (H1)."""
         self._load_session()
         if not self._port or not self._refresh_token:
             raise MachDiveError("No refresh_token available in session.json")
-        # H1: Always verify /session/whoami (session_id, daemon_pid, daemon_start_time) before transmitting refresh_token.
-        self._verify_tcp_whoami(timeout=3.0)
         body = json.dumps({"refresh_token": self._refresh_token}).encode("utf-8")
-        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=5.0)
-        try:
-            conn.request(
-                "POST",
-                "/session/refresh",
-                body=body,
-                headers={"Content-Type": "application/json", "Connection": "close"},
-            )
-            resp = conn.getresponse()
-            raw = resp.read()
-            if resp.status >= 400:
-                raise MachDiveError(f"HTTP {resp.status} on /session/refresh: {raw.decode('utf-8', 'replace')}")
-            data = json.loads(raw.decode("utf-8"))
-        finally:
-            conn.close()
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        data: Optional[Dict[str, Any]] = None
+        if self._ipc_path and self._ipc_disabled_port != self._port:
+            ipc: Optional[_LocalIpcHttpConn] = None
+            try:
+                ipc = self._checkout_ipc_conn(timeout=5.0)
+                status, _resp_headers, raw, _keep = ipc.request(
+                    "POST", "/session/refresh", body=body, headers=headers, timeout=5.0
+                )
+                if status >= 400:
+                    raise MachDiveError(
+                        f"HTTP {status} on /session/refresh: {raw.decode('utf-8', 'replace')}"
+                    )
+                data = json.loads(raw.decode("utf-8"))
+            except _LocalIpcUnavailable:
+                if ipc is not None:
+                    ipc.close()
+                raise MachDiveError(
+                    f"ipc_server_identity_mismatch: expected IPC endpoint unavailable: {self._ipc_path}"
+                )
+            finally:
+                if ipc is not None:
+                    ipc.close()
+        if data is None:
+            # H1: Always verify /session/whoami (session_id, daemon_pid, daemon_start_time) before transmitting refresh_token.
+            self._verify_tcp_whoami(timeout=3.0)
+            conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=5.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/session/refresh",
+                    body=body,
+                    headers=headers,
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    raise MachDiveError(f"HTTP {resp.status} on /session/refresh: {raw.decode('utf-8', 'replace')}")
+                data = json.loads(raw.decode("utf-8"))
+            finally:
+                conn.close()
         self._refresh_token = data.get("refresh_token", self._refresh_token)
         if self.role != "admin" and self._explicit_token is None:
             key = "observer_token" if self.role == "observer" else "operator_token"
