@@ -194,7 +194,12 @@ def evaluate_perf_gate(
             return (0, 0, 0)
 
     is_v326_plus = _ver_tuple(expected_version) >= (3, 2, 6)
-    expected_base_ver = "3.2.5" if is_v326_plus else REQUIRED_BASELINE_VERSION
+    is_v327_plus = _ver_tuple(expected_version) >= (3, 2, 7)
+    expected_base_ver = (
+        "3.2.6"
+        if is_v327_plus
+        else ("3.2.5" if is_v326_plus else REQUIRED_BASELINE_VERSION)
+    )
 
     # 1. Version & environment parity checks
     cand_ver = str(cand.get("version", ""))
@@ -299,7 +304,38 @@ def evaluate_perf_gate(
         "H_loop_lag_ms": 25.0,
     }
 
-    if is_v326_plus:
+    if is_v327_plus:
+        ind_runs = int(manifest.get("independent_runs", 0) or 0)
+        b_runs = base.get("runs") or []
+        c_runs = cand.get("runs") or []
+        record(
+            "independent_runs_count",
+            ind_runs >= 3 and len(b_runs) >= 3 and len(c_runs) >= 3,
+            f"manifest={ind_runs} base_runs={len(b_runs)} cand_runs={len(c_runs)} min=3",
+        )
+        b_rs = base.get("run_summary") or {}
+        c_rs = cand.get("run_summary") or {}
+        for k in REQUIRED_LATENCY_P50_METRICS:
+            b_entry = b_rs.get(k) or {}
+            c_entry = c_rs.get(k) or {}
+            b_med = float(b_entry.get("median", (base_metrics.get(k) or {}).get("p50", 0.0)) or 0.0)
+            b_sd = float(b_entry.get("stdev", 0.0) or 0.0)
+            c_med = float(c_entry.get("median", (cand_metrics.get(k) or {}).get("p50", 0.0)) or 0.0)
+            c_p99 = float((cand_metrics.get(k) or {}).get("p99", 0.0) or 0.0)
+            allowed_delta = max(3.0 * b_sd, b_med * 0.20, 0.25)
+            max_reg_p50 = b_med + allowed_delta
+            max_p99 = ABSOLUTE_P99_BUDGETS_MS[k]
+            record(
+                f"regression_{k}",
+                b_med > 0.0 and c_med > 0.0 and c_med <= max_reg_p50,
+                f"base_med={b_med:.4f}ms(sd={b_sd:.4f}) cand_med={c_med:.4f}ms max={max_reg_p50:.4f}ms",
+            )
+            record(
+                f"budget_p99_{k}",
+                c_p99 > 0.0 and c_p99 <= max_p99,
+                f"cand_p99={c_p99:.4f}ms max={max_p99:.1f}ms",
+            )
+    elif is_v326_plus:
         for k in REQUIRED_LATENCY_P50_METRICS:
             b_p50 = float((base_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
             c_p50 = float((cand_metrics.get(k) or {}).get("p50", 0.0) or 0.0)
@@ -365,7 +401,28 @@ def evaluate_perf_gate(
         b_real_p50 = float((base_metrics.get("H_real_agent_cycle_ms") or {}).get("p50", 0.0) or 0.0)
         c_real_p50 = float((cand_metrics.get("H_real_agent_cycle_ms") or {}).get("p50", 0.0) or 0.0)
         c_real_p99 = float((cand_metrics.get("H_real_agent_cycle_ms") or {}).get("p99", 0.0) or 0.0)
-        if is_v326_plus:
+        if is_v327_plus:
+            b_rs_real = (base.get("run_summary") or {}).get("H_real_agent_cycle_ms") or {}
+            b_med = float(b_rs_real.get("median", b_real_p50) or 0.0)
+            b_sd = float(b_rs_real.get("stdev", 0.0) or 0.0)
+            allowed_real = max(3.0 * b_sd, b_med * 0.20, 0.25)
+            max_real = b_med + allowed_real
+            record(
+                "regression_H_real_agent_cycle_ms",
+                b_med > 0.0 and c_real_p50 > 0.0 and c_real_p50 <= max_real,
+                f"base_med={b_med:.4f}ms(sd={b_sd:.4f}) cand_p50={c_real_p50:.4f}ms max={max_real:.4f}ms",
+            )
+            record(
+                "ceiling_p50_H_real_agent_cycle_ms",
+                c_real_p50 > 0.0 and c_real_p50 <= 1.60,
+                f"cand_p50={c_real_p50:.4f}ms max=1.6000ms",
+            )
+            record(
+                "budget_p99_H_real_agent_cycle_ms",
+                c_real_p99 > 0.0 and c_real_p99 <= 25.0,
+                f"cand_p99={c_real_p99:.4f}ms max=25.0ms",
+            )
+        elif is_v326_plus:
             max_real = max(b_real_p50 * 1.30, b_real_p50 + 2.0)
             record(
                 "regression_H_real_agent_cycle_ms",
