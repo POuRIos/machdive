@@ -967,13 +967,19 @@ pub async fn handle_audit_reconcile(
             if err.contains("not found") {
                 if !matches!(
                     req.confirmed_outcome.as_str(),
-                    "committed" | "rolled_back" | "aborted" | "not_executed"
+                    "confirmed_committed"
+                        | "confirmed_aborted"
+                        | "unknown_acknowledged"
+                        | "committed"
+                        | "rolled_back"
+                        | "aborted"
+                        | "not_executed"
                 ) {
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json!({
                             "ok": false,
-                            "error": format!("Invalid confirmed_outcome '{}'; expected committed, rolled_back, aborted, or not_executed", req.confirmed_outcome),
+                            "error": format!("Invalid confirmed_outcome '{}'; expected confirmed_committed, confirmed_aborted, or unknown_acknowledged", req.confirmed_outcome),
                             "audit_sink": state.audit.sink_status()
                         })),
                     )

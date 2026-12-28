@@ -54,8 +54,8 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait_for_session(port: int, pid: int, timeout: float = 10.0) -> Dict[str, Any]:
-    sp = session_file_path()
+def _wait_for_session(port: int, pid: int, timeout: float = 10.0, home_dir: Path | None = None) -> Dict[str, Any]:
+    sp = (home_dir / ".machdive" / "session.json") if home_dir is not None else session_file_path()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if sp.is_file():
@@ -264,7 +264,7 @@ class TestV327TrustGaps(unittest.TestCase):
                     cmd.extend(["--audit-prev-signing-key", str(prev_key)])
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
                 try:
-                    sess = _wait_for_session(port, proc.pid)
+                    sess = _wait_for_session(port, proc.pid, home_dir=Path(td))
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
                     body = json.dumps({"action": "clear", "idempotency_key": idem_key}).encode("utf-8")
                     conn.request(
@@ -351,7 +351,7 @@ class TestV327TrustGaps(unittest.TestCase):
                     env=env,
                 )
                 try:
-                    sess = _wait_for_session(port, proc.pid)
+                    sess = _wait_for_session(port, proc.pid, home_dir=Path(td))
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
                     act_body = json.dumps(
                         {"steps": [{"op": "hud_clear"}], "idempotency_key": "live-crash-key"}
@@ -373,7 +373,7 @@ class TestV327TrustGaps(unittest.TestCase):
 
                     conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
                     rec_body = json.dumps(
-                        {"tx_id": "tx-live-crash-1", "confirmed_outcome": "committed"}
+                        {"tx_id": "tx-live-crash-1", "confirmed_outcome": "confirmed_committed"}
                     ).encode("utf-8")
                     conn2.request(
                         "POST",

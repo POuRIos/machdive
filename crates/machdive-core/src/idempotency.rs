@@ -799,10 +799,11 @@ impl IdempotencyStore {
         tx_id: &str,
         confirmed_outcome: &str,
     ) -> Result<bool, String> {
-        let next_state = if confirmed_outcome == "committed" {
-            ActionTxLifecycle::ResultDelivered
-        } else {
-            ActionTxLifecycle::Failed
+        let next_state = match confirmed_outcome {
+            "committed" | "confirmed_committed" | "unknown_acknowledged" => {
+                ActionTxLifecycle::ResultDelivered
+            }
+            _ => ActionTxLifecycle::Failed,
         };
         let now = now_ms();
         let (found, writer_opt, persist_path, updated_ts) = {
