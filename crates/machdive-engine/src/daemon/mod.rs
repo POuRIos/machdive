@@ -135,6 +135,8 @@ pub struct DaemonConfig {
     pub require_physical_approval: bool,
     pub no_physical_approval: bool,
     pub audit_signing_key_path: Option<PathBuf>,
+    pub audit_prev_signing_key_path: Option<PathBuf>,
+    pub audit_ephemeral_key: bool,
     pub allow_no_ipc: bool,
     pub allow_untargeted_input: bool,
     pub allow_terminal_input: bool,
@@ -165,6 +167,8 @@ impl Default for DaemonConfig {
             require_physical_approval: false,
             no_physical_approval: false,
             audit_signing_key_path: None,
+            audit_prev_signing_key_path: None,
+            audit_ephemeral_key: false,
             allow_no_ipc: false,
             allow_untargeted_input: false,
             allow_terminal_input: false,
@@ -351,18 +355,35 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     safety.set_allow_terminal_input(cfg.allow_terminal_input);
 
     let launch_policy = Arc::new(LaunchPolicy::new(cfg.launch_allowlist));
-    let audit_signing_key = match cfg.audit_signing_key_path.as_ref() {
-        Some(kp_path) => Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
-            kp_path,
-        )?),
-        None => None,
-    };
     let audit = if cfg.strict_audit {
         let path = cfg
             .audit_log_path
             .clone()
             .ok_or_else(|| "--strict-audit requires --audit-log <path>".to_string())?;
-        Arc::new(AuditLog::new_strict_with_key(512, path, audit_signing_key)?)
+        let key_cfg = match (cfg.audit_signing_key_path.as_ref(), cfg.audit_ephemeral_key) {
+            (Some(kp_path), _) => {
+                let key = machdive_core::crypto::Ed25519Keypair::from_seed_file(kp_path)?;
+                let previous_key = match cfg.audit_prev_signing_key_path.as_ref() {
+                    Some(prev_path) => {
+                        Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
+                            prev_path,
+                        )?)
+                    }
+                    None => None,
+                };
+                machdive_core::audit::AuditSigningKeyConfig::Persistent { key, previous_key }
+            }
+            (None, true) => machdive_core::audit::AuditSigningKeyConfig::Ephemeral(
+                machdive_core::crypto::Ed25519Keypair::generate(),
+            ),
+            (None, false) => {
+                return Err(
+                    "--strict-audit requires either --audit-signing-key <seed-key-file> or --audit-ephemeral-key"
+                        .to_string(),
+                );
+            }
+        };
+        Arc::new(AuditLog::new_strict_with_config(512, path, key_cfg)?)
     } else {
         Arc::new(AuditLog::new(512, cfg.audit_log_path.clone()))
     };

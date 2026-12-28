@@ -463,6 +463,9 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let allow_untargeted_input = has_flag(args, "--allow-untargeted-input");
     let allow_terminal_input = has_flag(args, "--allow-terminal-input");
     let audit_signing_key_path = get_arg(args, "--audit-signing-key").map(std::path::PathBuf::from);
+    let audit_prev_signing_key_path =
+        get_arg(args, "--audit-prev-signing-key").map(std::path::PathBuf::from);
+    let audit_ephemeral_key = has_flag(args, "--audit-ephemeral-key");
 
     run_daemon(DaemonConfig {
         port,
@@ -487,6 +490,8 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         require_physical_approval,
         no_physical_approval,
         audit_signing_key_path,
+        audit_prev_signing_key_path,
+        audit_ephemeral_key,
         allow_no_ipc,
         allow_untargeted_input,
         allow_terminal_input,
@@ -520,7 +525,34 @@ fn make_embedded_state(
         let path = audit_log_path
             .clone()
             .ok_or_else(|| "--strict-audit requires --audit-log <path>".to_string())?;
-        Arc::new(AuditLog::new_strict(512, path)?)
+        let cli_args: Vec<String> = std::env::args().collect();
+        let audit_signing_key_path =
+            get_arg(&cli_args, "--audit-signing-key").map(std::path::PathBuf::from);
+        let audit_prev_signing_key_path =
+            get_arg(&cli_args, "--audit-prev-signing-key").map(std::path::PathBuf::from);
+        let audit_ephemeral_key = has_flag(&cli_args, "--audit-ephemeral-key");
+        let key_cfg = match (audit_signing_key_path, audit_ephemeral_key) {
+            (Some(kpath), _) => {
+                let key = machdive_core::crypto::Ed25519Keypair::from_seed_file(&kpath)?;
+                let previous_key = match audit_prev_signing_key_path {
+                    Some(ppath) => Some(machdive_core::crypto::Ed25519Keypair::from_seed_file(
+                        &ppath,
+                    )?),
+                    None => None,
+                };
+                machdive_core::audit::AuditSigningKeyConfig::Persistent { key, previous_key }
+            }
+            (None, true) => machdive_core::audit::AuditSigningKeyConfig::Ephemeral(
+                machdive_core::crypto::Ed25519Keypair::generate(),
+            ),
+            (None, false) => {
+                return Err(
+                    "--strict-audit requires either --audit-signing-key <seed-key-file> or --audit-ephemeral-key"
+                        .to_string(),
+                );
+            }
+        };
+        Arc::new(AuditLog::new_strict_with_config(512, path, key_cfg)?)
     } else {
         Arc::new(AuditLog::new(512, audit_log_path))
     };
@@ -1063,9 +1095,14 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
     let kp = machdive_core::crypto::Ed25519Keypair::generate();
     let pub_hex = kp.public_key_hex();
     if let Some(prefix) = get_arg(args, "--out") {
+        let force = has_flag(args, "--force");
         let key_path = std::path::PathBuf::from(format!("{prefix}.key"));
         let pub_path = std::path::PathBuf::from(format!("{prefix}.pub"));
-        kp.write_seed_file_secure(&key_path)?;
+        if force {
+            kp.write_seed_file_secure_force(&key_path)?;
+        } else {
+            kp.write_seed_file_secure(&key_path)?;
+        }
         std::fs::write(&pub_path, format!("{pub_hex}\n"))
             .map_err(|e| format!("Failed to write public key {}: {e}", pub_path.display()))?;
         println!(

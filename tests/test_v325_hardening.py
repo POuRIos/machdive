@@ -307,7 +307,8 @@ class TestV325Hardening(unittest.TestCase):
                         "target_app": "Notepad",
                         "target_process": "notepad.exe",
                     },
-                ]
+                ],
+                "idempotency_key": "v325-p0-target-check",
             },
         )
         self.assertEqual(len(args["steps"]), 2)
@@ -384,6 +385,7 @@ class TestV325Hardening(unittest.TestCase):
                     "--audit-log",
                     str(wal_path),
                     "--strict-audit",
+                    "--audit-ephemeral-key",
                     "--approval-pubkey",
                     str(f"{prefix}.pub"),
                     "--require-physical-approval",

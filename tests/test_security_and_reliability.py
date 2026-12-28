@@ -543,7 +543,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             env = os.environ.copy()
             env["MACHDIVE_ADMIN_TOKEN"] = _secrets.token_hex(32)
             fail_proc = subprocess.run(
-                [str(native), "daemon", "--port", "17438", "--fps", "15", "--audit-log", str(bad_sink), "--strict-audit"],
+                [str(native), "daemon", "--port", "17438", "--fps", "15", "--audit-log", str(bad_sink), "--strict-audit", "--audit-ephemeral-key"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -565,7 +565,7 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
             else:
                 os.chmod(insecure_sink, 0o644)
             insecure_proc = subprocess.run(
-                [str(native), "daemon", "--port", "17439", "--fps", "15", "--audit-log", str(insecure_sink), "--strict-audit"],
+                [str(native), "daemon", "--port", "17439", "--fps", "15", "--audit-log", str(insecure_sink), "--strict-audit", "--audit-ephemeral-key"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -608,6 +608,16 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                 conn.close()
                 return resp.status, data
 
+            strict_key_prefix = Path(td) / "strict_audit_key"
+            kg = subprocess.run(
+                [str(native), "keygen", "--out", str(strict_key_prefix)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(kg.returncode, 0, f"keygen failed: {kg.stderr}")
+
             def start_strict_daemon(adm_tok_val: str, label: str) -> tuple[subprocess.Popen[bytes], dict]:
                 e = os.environ.copy()
                 e["MACHDIVE_ADMIN_TOKEN"] = adm_tok_val
@@ -624,6 +634,8 @@ class TestMachDiveSecurityAndReliability(unittest.TestCase):
                         "--audit-log",
                         str(wal_path),
                         "--strict-audit",
+                        "--audit-signing-key",
+                        str(f"{strict_key_prefix}.key"),
                         "--no-physical-approval",
                     ],
                     stdout=subprocess.PIPE,
