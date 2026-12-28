@@ -43,22 +43,22 @@ Internal review only; no independent external audit.
   - **11b:** Added `WH_KEYBOARD_LL` foreground mismatch guard swallowing marked `MACHDIVE_INPUT_MAGIC` events on focus change; pinned full `PinnedInputTarget { hwnd, pid, start_time }` across `Type`, `Paste`, `Press`, `KeyDown`, and `KeyUp` (releasing held keys on any HWND, PID, or start-time mismatch).
 - **Item 12 — Real Agent Cycle Recovery (`crates/machdive-core/src/idempotency.rs`):**
   - Replaced per-call open/close on non-sensitive completion tombstones with a persistent `BufWriter<File>` + background `IdempotencyWriter` thread (`Arc<IdempotencyWriter>`). Kept synchronous `sync_data()` strictly for durable in-flight markers and reconciliation, **releasing the `IdempotencyStore` mutex across disk `sync_data()`**.
-  - Recovered `H_real_agent_cycle_ms` 3-run median from `3.444 ms` (`v3.2.6` paired baseline; `2.264 ms` single-run archived) down to **`1.188 ms`** (`2.90x` faster, `p99 = 3.913 ms`).
+  - Recovered `H_real_agent_cycle_ms` 3-run median from `3.550 ms` (`v3.2.6` paired baseline; `2.264 ms` single-run archived) down to **`1.228 ms`** (`2.89x` faster, `p99 = 3.708 ms`).
 
 #### 2. Paired 3-Run A/B Release-Gate Benchmark (`v3.2.7` vs `v3.2.6`, `3 x 200s = 600s` per side)
-- **Code Tree SHA-256:** `714083cbbe698f10222c71679137fc84972e2088282272bcb2bf9b4267c99523` (`48` runtime files) — **44/44 required checks PASSED**
-- `A_ttfa_bridge_ms` *(local bridge only, excludes LLM & network)*: `0.081 ms` (sd `0.003`) -> `0.079 ms` `[0.073..0.084]` (p99 `0.195 ms`, budget `<= 5.0 ms`)
-- `B_tool_dispatch_start_ms`: `0.041 ms` (sd `0.003`) -> `0.041 ms` `[0.040..0.041]` (p99 `0.098 ms`, budget `<= 5.0 ms`)
-- `C_tool_round_trip_ms`: `0.532 ms` (sd `0.008`) -> `0.548 ms` `[0.548..0.584]` (p99 `0.733 ms`, budget `<= 50.0 ms`)
-- `D_observe_to_decision_ms`: `4.065 ms` (sd `0.115`) -> `4.267 ms` `[4.059..4.276]` (p99 `5.086 ms`, budget `<= 120.0 ms`)
-- `E_e2e_request_to_action_ms`: `5.043 ms` (sd `0.182`) -> `4.304 ms` `[4.086..4.461]` (p99 `5.738 ms`, budget `<= 150.0 ms`)
-- `F_barge_in_stop_ms`: `0.027 ms` (sd `0.003`) -> `0.029 ms` `[0.025..0.029]` (p99 `0.061 ms`, budget `<= 15.0 ms`)
-- `G_stream_encode_ms`: `2.094 ms` (sd `0.007`) -> `2.146 ms` `[2.119..2.177]` (p99 `4.391 ms`, budget `<= 30.0 ms`)
+- **Code Tree SHA-256:** `8a95f0e75cc07668f71aee9fd5c03a2fd1b06ff6f975cd933155bf72fb58e5cd` (`48` runtime files) — **44/44 required checks PASSED**
+- `A_ttfa_bridge_ms` *(local bridge only, excludes LLM & network)*: `0.077 ms` (sd `0.007`) -> `0.076 ms` `[0.072..0.084]` (p99 `0.147 ms`, budget `<= 5.0 ms`)
+- `B_tool_dispatch_start_ms`: `0.036 ms` (sd `0.005`) -> `0.041 ms` `[0.036..0.042]` (p99 `0.099 ms`, budget `<= 5.0 ms`)
+- `C_tool_round_trip_ms`: `0.553 ms` (sd `0.014`) -> `0.544 ms` `[0.533..0.565]` (p99 `0.727 ms`, budget `<= 50.0 ms`)
+- `D_observe_to_decision_ms`: `4.234 ms` (sd `0.144`) -> `4.164 ms` `[4.001..4.240]` (p99 `5.507 ms`, budget `<= 120.0 ms`)
+- `E_e2e_request_to_action_ms`: `4.950 ms` (sd `0.260`) -> `4.166 ms` `[4.070..4.591]` (p99 `5.340 ms`, budget `<= 150.0 ms`)
+- `F_barge_in_stop_ms`: `0.026 ms` (sd `0.004`) -> `0.025 ms` `[0.024..0.027]` (p99 `0.076 ms`, budget `<= 15.0 ms`)
+- `G_stream_encode_ms`: `2.106 ms` (sd `0.005`) -> `2.152 ms` `[2.140..2.201]` (p99 `4.337 ms`, budget `<= 30.0 ms`)
 - `G_frame_age_ms`: `3.000 ms` (sd `0.000`) -> `3.000 ms` `[3.000..3.000]` (p99 `21.000 ms`, budget `<= 80.0 ms`)
-- `H_loop_lag_p99_ms` (tail, `600s` aggregate): `1.329 ms` -> `1.297 ms` (p50 `0.170 ms`, budget `<= 25.0 ms`)
-- `H_observe_throughput_per_sec` *(observe-only)*: `688.711/s` -> `693.375/s` (`1.01x`, `416,666` total ops)
-- `H_real_agent_cycle_ms` *(closed-loop observe->decide->act)*: `3.444 ms` (sd `0.007`) -> **`1.188 ms`** `[1.161..1.665]` (p99 `3.913 ms`, ceiling `<= 1.600 ms`, p99 budget `<= 25.0 ms`, `3,989` cycles)
-- Sustained reliability (`600s` aggregate): `streamed_fps` `58.30 -> 58.21 FPS`, `dropped_frames` `1 -> 2`, `errors` **`0`**, `peak_audio_queue_depth` `512`, `peak_rss_mb` `558.15 MB` (budget `<= 768.0 MB`).
+- `H_loop_lag_p99_ms` (tail, `600s` aggregate): `1.363 ms` -> `1.320 ms` (p50 `0.171 ms`, budget `<= 25.0 ms`)
+- `H_observe_throughput_per_sec` *(observe-only)*: `684.948/s` -> `691.749/s` (`1.01x`)
+- `H_real_agent_cycle_ms` *(closed-loop observe->decide->act)*: `3.550 ms` (sd `0.019`) -> **`1.228 ms`** `[1.191..1.836]` (p99 `3.708 ms`, ceiling `<= 1.600 ms`, p99 budget `<= 25.0 ms`, `3,990` cycles)
+- Sustained reliability (`600s` aggregate): `streamed_fps` `58.28 -> 58.28 FPS`, `dropped_frames` `1 -> 1`, `errors` **`0`**, `peak_audio_queue_depth` `512`, `peak_rss_mb` `559.4 MB` (budget `<= 768.0 MB`).
 
 #### 3. Remaining Honest Limits (H1–H5 are NOT claimed "closed")
 - **Same-user trust boundary (`H1` / Item 4 / Item 10):** `session.json` and the Ed25519 audit signing key live on the same machine under the same OS user (protected by owner-only ACL). A same-user process with debugger/memory/disk access can rewrite `session.json` or forge future audit records; signatures are **tamper-evident**, not preventive. `session.json` signing was intentionally skipped because the same-user threat boundary covers both the file and local key material.

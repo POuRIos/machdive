@@ -166,3 +166,15 @@ Clean `$env:TEMP\machdive-link-shim` after builds during cache cleanup.
 - **Canceled-Future In-Flight Leaks (`A-06`):** Always wrap `idempotency.try_begin()` in an RAII drop guard (`TxCompletionGuard` / `VoiceTxGuard`) calling `abort_if_non_terminal()` and waking waiters on drop.
 - **Overlapped Win32 Named Pipe Timeouts (`A-08`):** Synchronous `ReadFile`/`WriteFile` on Windows Named Pipes can hang indefinitely on a stalled server; use `FILE_FLAG_OVERLAPPED`, a persistent manual-reset event, `WaitForSingleObject`, and `CancelIoEx`.
 - **Parallel JPEG Panic-Safety (`A-03`):** Always wrap worker closures in `catch_unwind` with an RAII `RemainingGuard` so a panic never deadlocks the caller on the condvar.
+
+---
+
+## 8. v3.2.7 ("First Baseline") Trust-Gap & Release Lessons
+
+- **Non-Strict Idempotency Reconcile Validation Mismatch (`H3`):** Live end-to-end testing caught `handle_audit_reconcile` checking `committed|rolled_back|aborted|not_executed` on its fallback branch while `reconcile_transaction` validated `confirmed_committed|confirmed_aborted|unknown_acknowledged` first — leaving no valid string to reconcile a non-strict `outcome_unknown` marker over HTTP. Always align fallback outcome validators with the primary validator.
+- **Mutex Held Across `sync_data()` (`Item 12`):** Holding the `IdempotencyStore` mutex across durable `sync_data()` inflated `H_real_agent_cycle_ms` under concurrent workers. Using a persistent `BufWriter<File>` + `Arc<IdempotencyWriter>` background writer and dropping the mutex before `append_sync` recovered closed-loop cycle latency from `3.444 ms` to `~1.19 ms` (`2.90x`).
+- **Win32 Atomic Owner-Only Key Creation (`Item 9`):** `CreateFileW` with `CREATE_NEW` and protected SDDL `D:P(A;;FA;;;{sid})` must pass `FILE_SHARE_READ` (not `FILE_SHARE_NONE`) so same-owner `GetNamedSecurityInfoW` can verify the 0-byte file ACL while open before writing seed bytes.
+- **Full Window Identity Pinning (`Item 11b`):** Pin `PinnedInputTarget { hwnd, pid, start_time }` (not just HWND or process name) across keyboard steps and wrap `Type`/`Paste`/`Press`/`KeyDown`/`KeyUp` in `PinnedKbGuard` so `WH_KEYBOARD_LL` swallows marked `MACHDIVE_INPUT_MAGIC` events on focus drift.
+- **Linux `0755` Parent Dir Trap in Strict-Audit Tests (`Item 10`):** Calling `write_seed_file_secure` inside a temp dir creates that dir under default Linux umask `0755`, causing `AuditLog::new_strict_with_config` to fail closed. Place strict WAL test files in a dedicated fresh subdirectory (e.g., `dir.join("wal").join("audit.jsonl")`) so `ensure_secure_sink_path` creates it with mode `0700`.
+- **PowerShell 5.1 Binary Pipeline Mangling:** `git archive v3.2.6 | tar -x` corrupts binary tar streams in Windows PowerShell 5.1. Always use `git archive --format=zip -o <path> <tag>` followed by `Expand-Archive`.
+- **Variance-Derived 3-Run Perf Gate (`Item 7.2`):** Single-run benchmarks miss host jitter; `v3.2.7+` requires `>= 3` independent paired runs (`3 x 200s = 600s` aggregate per side) and `median(v3.2.6) + max(3 * stdev, 0.20 * median, 0.25 ms)` plus a `1.60 ms` p50 / `25.0 ms` p99 ceiling on `H_real_agent_cycle_ms`.
