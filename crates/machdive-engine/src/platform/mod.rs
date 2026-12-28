@@ -143,6 +143,9 @@ pub trait InputBackend: Send + Sync {
     fn key_event(&self, key: &str, down: bool) -> Result<(), String>;
     fn get_clipboard_text(&self) -> Result<String, String>;
     fn set_clipboard_text(&self, text: &str) -> Result<(), String>;
+    fn clear_clipboard(&self) -> Result<(), String> {
+        self.set_clipboard_text("")
+    }
     fn release_all_held(&self);
 }
 
@@ -156,6 +159,17 @@ pub trait A11yBackend: Send + Sync {
     /// Checked window enumeration for fail-closed ingress privacy masking.
     fn try_list_windows(&self) -> Result<Vec<WindowInfo>, String> {
         Ok(self.list_windows())
+    }
+    /// Resolves the top-most visible window under virtual screen coordinates `(x, y)` (H4 5b).
+    fn window_at_point(&self, x: i32, y: i32) -> Result<Option<WindowInfo>, String> {
+        let wins = self.try_list_windows()?;
+        Ok(wins.into_iter().find(|w| {
+            !w.is_minimized
+                && x >= w.bounds.x
+                && x < w.bounds.x + w.bounds.w as i32
+                && y >= w.bounds.y
+                && y < w.bounds.y + w.bounds.h as i32
+        }))
     }
     /// Returns `Ok(true)` if `pid` runs at a higher OS integrity level than MachDive (H4).
     /// Returns `Err` if integrity cannot be determined (callers must fail closed).

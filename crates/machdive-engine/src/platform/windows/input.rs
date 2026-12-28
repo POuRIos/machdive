@@ -420,6 +420,21 @@ impl InputBackend for WindowsInput {
         }
     }
 
+    fn clear_clipboard(&self) -> Result<(), String> {
+        // SAFETY: Standard Win32 OpenClipboard / EmptyClipboard / CloseClipboard sequence.
+        unsafe {
+            for _ in 0..8 {
+                if OpenClipboard(None).is_ok() {
+                    let _ = EmptyClipboard();
+                    let _ = CloseClipboard();
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err("OpenClipboard busy".to_string())
+        }
+    }
+
     fn release_all_held(&self) {
         let vks: Vec<u16> = self.held_vks.lock().drain().collect();
         for vk in vks {

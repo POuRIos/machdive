@@ -11,10 +11,16 @@ use machdive_core::security::{act_request_fingerprint, sha256_hex, ApprovalStepP
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-struct BatchActiveGuard<'a>(&'a SafetyGuard);
+struct BatchActiveGuard<'a> {
+    safety: &'a SafetyGuard,
+    input: &'a dyn crate::platform::InputBackend,
+}
 impl<'a> Drop for BatchActiveGuard<'a> {
     fn drop(&mut self) {
-        self.0.set_batch_active(false);
+        // H4 (5a): Always release any keys or mouse buttons left held when a batch exits
+        // (success, error, abort, or panic) so modifiers never leak into later batches.
+        self.input.release_all_held();
+        self.safety.set_batch_active(false);
     }
 }
 
@@ -746,7 +752,10 @@ pub async fn act_internal_with_epoch(
         )));
     }
     state.safety.set_batch_active(true);
-    let _active_guard = BatchActiveGuard(&state.safety);
+    let _active_guard = BatchActiveGuard {
+        safety: &state.safety,
+        input: state.input.as_ref().as_ref(),
+    };
 
     let t_batch = Instant::now();
     let mut results = Vec::with_capacity(req.steps.len());
@@ -878,7 +887,7 @@ pub async fn act_internal_with_epoch(
             auth_epoch,
             req.target_process.as_deref(),
             req.target_app.as_deref(),
-            has_sensitive || req.approval_token.is_some(),
+            req.approval_token.is_some(),
         )
         .await;
         let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
@@ -1203,6 +1212,8 @@ fn verify_input_target(
 
     if let Some(pinned) = *expected_hwnd {
         if fg_hwnd != pinned {
+            // H4 (5a): Release held modifiers immediately on foreground change.
+            state.input.release_all_held();
             return Err(format!(
                 "Aborted keyboard input: foreground window changed mid-step (expected hwnd={pinned}, got hwnd={fg_hwnd})"
             ));
@@ -1211,6 +1222,110 @@ fn verify_input_target(
         *expected_hwnd = Some(fg_hwnd);
     }
     Ok(())
+}
+
+/// H4 (5b): Gates pointer actions against elevated windows, privacy blocklist/allowlist,
+/// sensitive target denylist (unless approved), and optional batch `target_process`.
+fn verify_pointer_target(
+    state: &AppState,
+    x: i32,
+    y: i32,
+    batch_target_process: Option<&str>,
+    batch_target_app: Option<&str>,
+    has_valid_approval: bool,
+) -> Result<(), String> {
+    let win_opt = state
+        .a11y
+        .window_at_point(x, y)
+        .map_err(|e| format!("Blocked pointer input: window_at_point failed ({e})"))?;
+    let Some(win) = win_opt else {
+        if batch_target_process
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+            && !has_valid_approval
+        {
+            return Err(
+                "Blocked pointer input: no window under target coordinates to satisfy target_process"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    };
+    if state.safety.is_window_blocked(&win) {
+        return Err(format!(
+            "Blocked pointer input to privacy-redacted window '{}'",
+            win.process_name
+        ));
+    }
+    match state.a11y.is_process_elevated_above_self(win.pid) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(format!(
+                "Blocked pointer input to elevated window '{}' (pid={})",
+                win.process_name, win.pid
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "Blocked pointer input: could not verify target integrity level ({e})"
+            ));
+        }
+    }
+    if SafetyGuard::is_sensitive_keyboard_target(&win.process_name)
+        && !state.safety.allow_terminal_input()
+        && !has_valid_approval
+    {
+        return Err(format!(
+            "Blocked pointer input to sensitive target '{}': requires single-use human approval",
+            win.process_name
+        ));
+    }
+    if let Some(rp) = batch_target_process
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !win.process_name.eq_ignore_ascii_case(rp) && !has_valid_approval {
+            return Err(format!(
+                "Blocked pointer input: window '{}' under ({x},{y}) does not match batch target_process '{rp}'",
+                win.process_name
+            ));
+        }
+    }
+    if let Some(ra) = batch_target_app.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = ra.to_lowercase();
+        if !win.title.to_lowercase().contains(&needle)
+            && !win.process_name.to_lowercase().contains(&needle)
+            && !has_valid_approval
+        {
+            return Err(format!(
+                "Blocked pointer input: window '{}' ({}) under ({x},{y}) does not match batch target_app '{ra}'",
+                win.title, win.process_name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// H4 (5c): RAII guard restoring previous clipboard contents (or clearing if empty)
+/// on every exit path from a Paste step, including aborts and panics.
+struct ClipboardRestoreGuard<'a> {
+    input: &'a dyn crate::platform::InputBackend,
+    previous: Option<String>,
+    active: bool,
+}
+
+impl<'a> Drop for ClipboardRestoreGuard<'a> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(ref old) = self.previous {
+            let _ = self.input.set_clipboard_text(old);
+        } else {
+            let _ = self.input.clear_clipboard();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1257,6 +1372,16 @@ async fn execute_single_step(
             Ok(None)
         }
         ActionStep::Move { x, y, smooth_ms } => {
+            if batch_target_process.is_some() || batch_target_app.is_some() {
+                verify_pointer_target(
+                    state,
+                    *x,
+                    *y,
+                    batch_target_process,
+                    batch_target_app,
+                    has_valid_approval,
+                )?;
+            }
             if *smooth_ms > 0 {
                 let (sx, sy) = state.input.get_cursor_pos();
                 let steps = (*smooth_ms / 12).clamp(4, 30);
@@ -1279,12 +1404,30 @@ async fn execute_single_step(
             Ok(None)
         }
         ActionStep::Hover { x, y, duration_ms } => {
+            if batch_target_process.is_some() || batch_target_app.is_some() {
+                verify_pointer_target(
+                    state,
+                    *x,
+                    *y,
+                    batch_target_process,
+                    batch_target_app,
+                    has_valid_approval,
+                )?;
+            }
             state.input.move_mouse(*x, *y)?;
             state.safety.record_synthetic_cursor(*x, *y);
             interruptible_sleep(state, *duration_ms).await?;
             Ok(None)
         }
         ActionStep::Click { x, y } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             *batch_focused_hwnd = None;
             state.hud.click_ripple(*x, *y);
             state.input.click(*x, *y, "left", 1)?;
@@ -1292,29 +1435,69 @@ async fn execute_single_step(
             Ok(None)
         }
         ActionStep::RClick { x, y } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.hud.click_ripple(*x, *y);
             state.input.click(*x, *y, "right", 1)?;
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
         }
         ActionStep::DblClick { x, y } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.hud.click_ripple(*x, *y);
             state.input.click(*x, *y, "left", 2)?;
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
         }
         ActionStep::TripleClick { x, y } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.hud.click_ripple(*x, *y);
             state.input.click(*x, *y, "left", 3)?;
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
         }
         ActionStep::MouseDown { x, y, button } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.input.mouse_button(*x, *y, button, true)?;
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
         }
         ActionStep::MouseUp { x, y, button } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.input.mouse_button(*x, *y, button, false)?;
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
@@ -1326,6 +1509,22 @@ async fn execute_single_step(
             to_y,
             duration_ms,
         } => {
+            verify_pointer_target(
+                state,
+                *from_x,
+                *from_y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
+            verify_pointer_target(
+                state,
+                *to_x,
+                *to_y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.input.mouse_button(*from_x, *from_y, "left", true)?;
             state.safety.record_synthetic_cursor(*from_x, *from_y);
             let steps = (*duration_ms / 12).clamp(5, 30);
@@ -1346,6 +1545,14 @@ async fn execute_single_step(
             Ok(None)
         }
         ActionStep::Scroll { x, y, delta } => {
+            verify_pointer_target(
+                state,
+                *x,
+                *y,
+                batch_target_process,
+                batch_target_app,
+                has_valid_approval,
+            )?;
             state.input.scroll(*x, *y, *delta)?;
             state.safety.record_synthetic_cursor(*x, *y);
             Ok(None)
@@ -1414,11 +1621,16 @@ async fn execute_single_step(
                 has_valid_approval,
             )?;
             let prev = if *restore_clipboard {
-                state.input.get_clipboard_text().ok()
+                state.input.get_clipboard_text().ok().filter(|s| !s.is_empty())
             } else {
                 None
             };
             state.input.set_clipboard_text(text)?;
+            let mut clip_guard = ClipboardRestoreGuard {
+                input: state.input.as_ref().as_ref(),
+                previous: prev,
+                active: *restore_clipboard,
+            };
             interruptible_sleep(state, 6).await?;
             check_auth_epoch(state, auth_epoch)?;
             verify_input_target(
@@ -1441,9 +1653,14 @@ async fn execute_single_step(
                 )?;
                 state.input.press_combo("enter")?;
             }
-            if let Some(old) = prev {
+            if clip_guard.active {
                 let _ = interruptible_sleep(state, 20).await;
-                let _ = state.input.set_clipboard_text(&old);
+                if let Some(ref old) = clip_guard.previous {
+                    let _ = state.input.set_clipboard_text(old);
+                } else {
+                    let _ = state.input.clear_clipboard();
+                }
+                clip_guard.active = false;
             }
             *batch_focused_hwnd = expected_hwnd;
             Ok(None)
@@ -3007,5 +3224,311 @@ pub(crate) mod tests {
         assert_eq!(rec.state, ActionTxLifecycle::ResultDelivered);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h4_held_keys_released_pointer_gated_and_clipboard_restored_on_abort() {
+        use crate::platform::{A11yBackend, InputBackend};
+        use machdive_core::protocol::{DisplayInfo, UiElement, WindowInfo};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct TrackingInput {
+            releases: Arc<AtomicUsize>,
+            clicks: Arc<AtomicUsize>,
+            clipboard: Arc<parking_lot::Mutex<Option<String>>>,
+        }
+        impl InputBackend for TrackingInput {
+            fn get_cursor_pos(&self) -> (i32, i32) {
+                (10, 10)
+            }
+            fn is_escape_pressed(&self) -> bool {
+                false
+            }
+            fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+                Ok(())
+            }
+            fn mouse_button(&self, _x: i32, _y: i32, _b: &str, _d: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn click(&self, _x: i32, _y: i32, _b: &str, _c: u32) -> Result<(), String> {
+                self.clicks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn scroll(&self, _x: i32, _y: i32, _d: i32) -> Result<(), String> {
+                Ok(())
+            }
+            fn type_text(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn press_combo(&self, _c: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn key_event(&self, _k: &str, _d: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_clipboard_text(&self) -> Result<String, String> {
+                Ok(self.clipboard.lock().clone().unwrap_or_default())
+            }
+            fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
+                *self.clipboard.lock() = Some(text.to_string());
+                Ok(())
+            }
+            fn clear_clipboard(&self) -> Result<(), String> {
+                *self.clipboard.lock() = None;
+                Ok(())
+            }
+            fn release_all_held(&self) {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct FakePointA11y {
+            fg: Arc<AtomicUsize>,
+        }
+        impl A11yBackend for FakePointA11y {
+            fn foreground_hwnd_id(&self) -> u64 {
+                self.fg.load(Ordering::SeqCst) as u64
+            }
+            fn list_displays(&self) -> Vec<DisplayInfo> {
+                vec![]
+            }
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                let fg = self.fg.load(Ordering::SeqCst) as u64;
+                vec![
+                    WindowInfo {
+                        id: 20,
+                        title: "Notes".into(),
+                        process_name: "notepad.exe".into(),
+                        pid: 200,
+                        bounds: Rect::new(0, 0, 500, 500),
+                        is_foreground: fg == 20,
+                        is_minimized: false,
+                    },
+                    WindowInfo {
+                        id: 30,
+                        title: "Command Prompt".into(),
+                        process_name: "cmd.exe".into(),
+                        pid: 300,
+                        bounds: Rect::new(600, 0, 500, 500),
+                        is_foreground: fg == 30,
+                        is_minimized: false,
+                    },
+                ]
+            }
+            fn list_elements(&self, _: Option<&str>, _: usize) -> Vec<UiElement> {
+                vec![]
+            }
+            fn focus_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn minimize_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn maximize_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn restore_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn close_window(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn launch_app(&self, _: &str, _: &[String]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let fg = Arc::new(AtomicUsize::new(20));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let clipboard = Arc::new(parking_lot::Mutex::new(Some("original_clip".to_string())));
+
+        let mut st = test_state_for_privacy(Arc::new(Box::new(FakePointA11y {
+            fg: fg.clone(),
+        })));
+        st.input = Arc::new(Box::new(TrackingInput {
+            releases: releases.clone(),
+            clicks: clicks.clone(),
+            clipboard: clipboard.clone(),
+        }));
+        let state_arc = Arc::new(st);
+
+        // 5a: Batch ending on KeyDown("ctrl") MUST call release_all_held() via BatchActiveGuard.
+        let r_hold = act_internal(
+            &state_arc,
+            ActBatchRequest {
+                steps: vec![ActionStep::KeyDown {
+                    key: "ctrl".into(),
+                    target_app: None,
+                    target_process: Some("notepad.exe".into()),
+                }],
+                verify_change: false,
+                allow_destructive: false,
+                approval_token: None,
+                settle_after: false,
+                settle_quiet_ms: 50,
+                return_observation: false,
+                idempotency_key: Some("h4-5a-hold".into()),
+                target_process: Some("notepad.exe".into()),
+                target_app: None,
+            },
+            Role::Operator,
+        )
+        .await
+        .unwrap();
+        assert!(r_hold.ok);
+        assert!(
+            releases.load(Ordering::SeqCst) >= 1,
+            "BatchActiveGuard must release held keys on normal exit"
+        );
+
+        // 5b: Click onto sensitive cmd.exe at (700, 100) without approval MUST be blocked.
+        let r_sens = act_internal(
+            &state_arc,
+            ActBatchRequest {
+                steps: vec![ActionStep::Click { x: 700, y: 100 }],
+                verify_change: false,
+                allow_destructive: false,
+                approval_token: None,
+                settle_after: false,
+                settle_quiet_ms: 50,
+                return_observation: false,
+                idempotency_key: Some("h4-5b-sens".into()),
+                target_process: None,
+                target_app: None,
+            },
+            Role::Operator,
+        )
+        .await;
+        assert!(r_sens.is_ok() && !r_sens.unwrap().ok);
+        assert_eq!(clicks.load(Ordering::SeqCst), 0);
+
+        // 5b (target_process mismatch): Click onto cmd.exe while batch target_process="notepad.exe" blocked.
+        let r_mismatch = act_internal(
+            &state_arc,
+            ActBatchRequest {
+                steps: vec![ActionStep::Click { x: 700, y: 100 }],
+                verify_change: false,
+                allow_destructive: false,
+                approval_token: None,
+                settle_after: false,
+                settle_quiet_ms: 50,
+                return_observation: false,
+                idempotency_key: Some("h4-5b-mismatch".into()),
+                target_process: Some("notepad.exe".into()),
+                target_app: None,
+            },
+            Role::Operator,
+        )
+        .await;
+        assert!(r_mismatch.is_ok() && !r_mismatch.unwrap().ok);
+        assert_eq!(clicks.load(Ordering::SeqCst), 0);
+
+        // 5b (matching target): Click onto notepad.exe at (100, 100) succeeds.
+        let r_ok_click = act_internal(
+            &state_arc,
+            ActBatchRequest {
+                steps: vec![ActionStep::Click { x: 100, y: 100 }],
+                verify_change: false,
+                allow_destructive: false,
+                approval_token: None,
+                settle_after: false,
+                settle_quiet_ms: 50,
+                return_observation: false,
+                idempotency_key: Some("h4-5b-ok".into()),
+                target_process: Some("notepad.exe".into()),
+                target_app: None,
+            },
+            Role::Operator,
+        )
+        .await
+        .unwrap();
+        assert!(r_ok_click.ok);
+        assert_eq!(clicks.load(Ordering::SeqCst), 1);
+
+        // 5c: Paste with empty clipboard and mid-paste emergency stop clears clipboard on abort.
+        *clipboard.lock() = None;
+        fg.store(20, Ordering::SeqCst);
+        let mut pinned = Some(20u64);
+        state_arc.safety.set_manual_pause(true);
+        let _ = execute_single_step(
+            &state_arc,
+            &ActionStep::Paste {
+                text: "TOP_SECRET_VALUE".into(),
+                enter: false,
+                restore_clipboard: true,
+                target_app: None,
+                target_process: Some("notepad.exe".into()),
+            },
+            None,
+            &mut pinned,
+            state_arc.tokens.token_epoch(),
+            Some("notepad.exe"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            clipboard.lock().clone(),
+            None,
+            "ClipboardRestoreGuard must clear pasted secret when previous clipboard was empty"
+        );
+
+        // 5c (restore existing clipboard on mid-paste abort).
+        *clipboard.lock() = Some("original_clip".to_string());
+        let mut pinned2 = Some(20u64);
+        let _ = execute_single_step(
+            &state_arc,
+            &ActionStep::Paste {
+                text: "TOP_SECRET_VALUE".into(),
+                enter: false,
+                restore_clipboard: true,
+                target_app: None,
+                target_process: Some("notepad.exe".into()),
+            },
+            None,
+            &mut pinned2,
+            state_arc.tokens.token_epoch(),
+            Some("notepad.exe"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            clipboard.lock().as_deref(),
+            Some("original_clip"),
+            "ClipboardRestoreGuard must restore previous clipboard on abort"
+        );
+
+        // 5c (sensitive foreground blocks Paste and secret text is never logged in audit).
+        state_arc.safety.set_manual_pause(false);
+        fg.store(30, Ordering::SeqCst);
+        let mut pinned3 = Some(30u64);
+        let paste_sens = execute_single_step(
+            &state_arc,
+            &ActionStep::Paste {
+                text: "TOP_SECRET_VALUE".into(),
+                enter: false,
+                restore_clipboard: true,
+                target_app: None,
+                target_process: Some("cmd.exe".into()),
+            },
+            None,
+            &mut pinned3,
+            state_arc.tokens.token_epoch(),
+            Some("cmd.exe"),
+            None,
+            false,
+        )
+        .await;
+        assert!(paste_sens.is_err());
+        let audit_entries = state_arc.audit.since(0, 100);
+        for entry in audit_entries {
+            assert!(
+                !entry.detail.contains("TOP_SECRET_VALUE"),
+                "pasted secret must never appear in audit log"
+            );
+        }
     }
 }
