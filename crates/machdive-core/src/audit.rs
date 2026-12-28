@@ -1512,7 +1512,7 @@ mod tests {
             std::process::id(),
             now_ms()
         ));
-        let wal = dir.join("audit.jsonl");
+        let wal = dir.join("wal").join("audit.jsonl");
         let _ = fs::remove_dir_all(&dir);
 
         let k1 = Ed25519Keypair::generate();
