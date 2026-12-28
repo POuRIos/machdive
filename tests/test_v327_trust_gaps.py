@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,50 @@ def _find_native_bin() -> Path | None:
             return p
     found = shutil.which("machdive")
     return Path(found) if found else None
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_for_session(port: int, pid: int, timeout: float = 10.0) -> Dict[str, Any]:
+    sp = session_file_path()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if sp.is_file():
+            try:
+                data = json.loads(sp.read_text(encoding="utf-8"))
+                if data.get("port") == port and data.get("pid") == pid:
+                    return data
+            except Exception:
+                pass
+        time.sleep(0.05)
+    raise RuntimeError(f"Daemon pid={pid} did not publish session.json on port {port}")
+
+
+def _stop_daemon(proc: subprocess.Popen[bytes], port: int, adm_tok: str) -> None:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+        conn.request(
+            "POST",
+            "/stop",
+            body=b"{}",
+            headers={"Authorization": f"Bearer {adm_tok}", "Content-Type": "application/json"},
+        )
+        conn.getresponse().read()
+        conn.close()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=4.0)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 class TestV327TrustGaps(unittest.TestCase):
@@ -190,6 +236,170 @@ class TestV327TrustGaps(unittest.TestCase):
             r2 = subprocess.run([str(native), "keygen", "--out", str(k2)], capture_output=True, text=True, timeout=10)
             self.assertEqual(r2.returncode, 0, r2.stderr)
 
+            k1_key, k1_pub = Path(f"{k1}.key"), Path(f"{k1}.pub")
+            k2_key, k2_pub = Path(f"{k2}.key"), Path(f"{k2}.pub")
+            if not k1_key.is_file():
+                k1_key, k1_pub = k1, Path(f"{k1}.pub")
+            if not k2_key.is_file():
+                k2_key, k2_pub = k2, Path(f"{k2}.pub")
+
+            def _run_daemon_step(key_path: Path, prev_key: Path | None, idem_key: str) -> None:
+                port = _free_port()
+                cmd = [
+                    str(native),
+                    "daemon",
+                    "--port",
+                    str(port),
+                    "--fps",
+                    "15",
+                    "--idle-stop-secs",
+                    "0",
+                    "--audit-log",
+                    str(wal),
+                    "--strict-audit",
+                    "--audit-signing-key",
+                    str(key_path),
+                ]
+                if prev_key is not None:
+                    cmd.extend(["--audit-prev-signing-key", str(prev_key)])
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                try:
+                    sess = _wait_for_session(port, proc.pid)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    body = json.dumps({"action": "clear", "idempotency_key": idem_key}).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/hud",
+                        body=body,
+                        headers={
+                            "Authorization": f"Bearer {sess['tokens']['operator']}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    conn.close()
+                    self.assertEqual(resp.status, 200, f"/hud failed: {resp.status} {raw!r}")
+                finally:
+                    _stop_daemon(proc, port, env["MACHDIVE_ADMIN_TOKEN"])
+
+            # 3) Run daemon with k1, restart with k1, then rotate to k2 countersigned by k1.
+            _run_daemon_step(k1_key, None, "item10-r1")
+            _run_daemon_step(k1_key, None, "item10-r2")
+            _run_daemon_step(k2_key, k1_key, "item10-r3")
+
+            ver_ok = subprocess.run(
+                [str(native), "verify-audit", str(wal), "--pubkey", str(k2_pub)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(ver_ok.returncode, 0, f"verify-audit failed: {ver_ok.stdout} {ver_ok.stderr}")
+
+            # 4) Remove the k2 key_announce entry and confirm verify-audit rejects the broken chain.
+            lines = wal.read_text(encoding="utf-8").splitlines()
+            k2_pub_hex = k2_pub.read_text(encoding="utf-8").strip().lower()
+            filtered = [ln for ln in lines if not ("key_announce" in ln and k2_pub_hex[:16] in ln.lower())]
+            self.assertLess(len(filtered), len(lines), "expected k2 key_announce entry in WAL")
+            tampered = Path(td) / "wal" / "audit-tampered.jsonl"
+            tampered.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+            ver_bad = subprocess.run(
+                [str(native), "verify-audit", str(tampered), "--pubkey", str(k2_pub)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertNotEqual(ver_bad.returncode, 0, "verify-audit must fail when k2 key_announce is missing")
+
+    def test_h3_live_persisted_executing_marker_returns_409_until_reconciled(self) -> None:
+        native = _find_native_bin()
+        if native is None:
+            self.skipTest("No native machdive binary built")
+        port = _free_port()
+        with tempfile.TemporaryDirectory() as td:
+            old_home = os.environ.get("USERPROFILE")
+            old_home_u = os.environ.get("HOME")
+            os.environ["USERPROFILE"] = td
+            os.environ["HOME"] = td
+            adm_tok = secrets.token_hex(32)
+            env = os.environ.copy()
+            env["MACHDIVE_ADMIN_TOKEN"] = adm_tok
+            try:
+                sp_dir = Path(td) / ".machdive"
+                sp_dir.mkdir(parents=True, exist_ok=True)
+                now_ms = int(time.time() * 1000)
+                key_hash = hashlib.sha256(b"live-crash-key").hexdigest()
+                marker = {
+                    "role_scope": "operator",
+                    "key_hash": key_hash,
+                    "payload_hash": "deadbeef",
+                    "state": "executing",
+                    "tx_id": "tx-live-crash-1",
+                    "created_epoch": 1,
+                    "timestamp_ms": now_ms,
+                    "expires_at_ms": now_ms + 86_400_000,
+                }
+                (sp_dir / f"idempotency-{port}.jsonl").write_text(
+                    json.dumps(marker) + "\n", encoding="utf-8"
+                )
+                proc = subprocess.Popen(
+                    [str(native), "daemon", "--port", str(port), "--fps", "15", "--idle-stop-secs", "0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                )
+                try:
+                    sess = _wait_for_session(port, proc.pid)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    act_body = json.dumps(
+                        {"steps": [{"op": "hud_clear"}], "idempotency_key": "live-crash-key"}
+                    ).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/act",
+                        body=act_body,
+                        headers={
+                            "Authorization": f"Bearer {sess['tokens']['operator']}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    conn.close()
+                    self.assertEqual(resp.status, 409, f"Expected 409 outcome_unknown, got {resp.status}: {raw}")
+                    self.assertIn("outcome_unknown", raw.lower())
+
+                    conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    rec_body = json.dumps(
+                        {"tx_id": "tx-live-crash-1", "confirmed_outcome": "committed"}
+                    ).encode("utf-8")
+                    conn2.request(
+                        "POST",
+                        "/audit/reconcile",
+                        body=rec_body,
+                        headers={
+                            "Authorization": f"Bearer {adm_tok}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp2 = conn2.getresponse()
+                    raw2 = resp2.read().decode("utf-8", errors="replace")
+                    conn2.close()
+                    self.assertEqual(resp2.status, 200, f"Expected 200 reconcile, got {resp2.status}: {raw2}")
+                finally:
+                    _stop_daemon(proc, port, adm_tok)
+            finally:
+                if old_home is None:
+                    os.environ.pop("USERPROFILE", None)
+                else:
+                    os.environ["USERPROFILE"] = old_home
+                if old_home_u is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home_u
+
     def test_item7_2_variance_perf_gate_requires_three_runs_and_enforces_ceiling(self) -> None:
         def _sample_report(runs_n: int, c_real_p50: float, c_obs_p50: float) -> Dict[str, Any]:
             def _mk_metrics(real_p50: float, obs_p50: float) -> Dict[str, Any]:
@@ -321,6 +531,7 @@ class TestV327TrustGaps(unittest.TestCase):
         m = re.search(r"^## .*v3\.2\.7.*$", changelog, re.MULTILINE)
         if m:
             self.assertNotIn("approved", m.group(0).lower())
+            self.assertIn("Internal review only; no independent external audit.", changelog)
 
 
 if __name__ == "__main__":
